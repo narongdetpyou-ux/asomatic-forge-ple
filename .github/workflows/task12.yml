@@ -111,11 +111,26 @@ jobs:
           cat > bridge.py <<'PY'
           import asyncio,websockets,serve,taskbridge
           from pathlib import Path
+          original_tool=serve.run_tool
+          seen=set()
+          async def tracked(session,fn):
+              key=(fn.get('name'),str(fn.get('arguments')))
+              repeat=key in seen
+              seen.add(key)
+              name=key[0] if key[0] in ('read_file','write_file','bash') else 'other'
+              answer=await original_tool(session,fn)
+              failed=answer.startswith('error:') or (name=='bash' and not answer.startswith('exit code 0\n'))
+              with open('tool-events','a') as f:
+                  print(name,int(repeat),int(failed),file=f)
+              return answer
+          serve.run_tool=tracked
           async def solve(s):
               Path('started').touch()
               s.deadline=__import__('time').monotonic()+600
               serve.WRAP_UP_SEC=60
-              return await serve.solve(s)
+              answer=await serve.solve(s)
+              Path('returned').touch()
+              return answer
           async def main():
               async def handle(ws): await taskbridge._session(ws,solve)
               async with websockets.serve(handle,'127.0.0.1',8911,ping_interval=None,max_size=16777216):
@@ -143,6 +158,17 @@ jobs:
           print('Task reached agent',Path('started').exists(),'model responses',model.count('total time ='))
           for tag in ['no space left','permission denied','not installed','no module named','failed to build','invalid choice','unrecognized arguments','not found','timeout','error response from daemon','traceback','missing','harbor failed','no matching distribution','connection refused']:
               if tag in log: print('Diagnostic',tag)
+          import zipfile
+          calls=Path('tool-events')
+          events=[line.split() for line in calls.read_text().splitlines()] if calls.exists() else []
+          print('Agent returned',Path('returned').exists())
+          for tool in ('read_file','write_file','bash','other'):
+              rows=[e for e in events if e[0]==tool]
+              print('Tool',tool,'calls',len(rows),'repeated',sum(int(e[1]) for e in rows),'errors',sum(int(e[2]) for e in rows))
+          zips=[p for p in Path('run/artifacts').rglob('submission.zip') if p.is_file() and not p.is_symlink()]
+          print('Exported ZIP count',len(zips),'recognized ZIP',sum(zipfile.is_zipfile(p) for p in zips))
+          for tag in ['would count 0 on the server','the server would refuse','could not be written','deliverables were not copied','copying its deliverables out failed','artifacts: none','artifacts: 1 task','no files','empty','no gradable']:
+              if tag in log: print('Review',tag)
           p=Path('run/results.json')
           if not p.exists(): sys.exit('NOT EVALUATED')
           r=json.loads(p.read_text())['tasks'][0]
