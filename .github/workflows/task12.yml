@@ -1,0 +1,158 @@
+name: PLE 12 CPU pilot
+on:
+  push:
+    branches: [pilot/ple-task12-cpu]
+    paths: [.github/workflows/task12.yml]
+permissions: {}
+concurrency: ple-task12-local
+jobs:
+  trial:
+    if: github.repository == 'narongdetpyou-ux/asomatic-forge-ple' && github.actor == 'narongdetpyou-ux'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      TASK: frame-extension-method
+      DATA: cff3e546812e6528c2671ee3a513136254361d78
+      KIT: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+    steps:
+      - name: Verify HF access and stage only task 12
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          cd "$RUNNER_TEMP"
+          umask 077
+          python3 -I - <<'PY'
+          import os,json,hashlib,tomllib,time,sys
+          from pathlib import Path
+          from urllib.request import Request,build_opener,HTTPRedirectHandler
+          from urllib.parse import quote,urlsplit
+          from urllib.error import HTTPError
+          token=os.environ.pop('HF_TOKEN','').strip()
+          if not token: sys.exit('Secret absent')
+          class Hub(HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,url):
+                  if urlsplit(url).scheme!='https': raise ValueError()
+                  new=super().redirect_request(req,fp,code,msg,headers,url)
+                  if new and urlsplit(url).netloc=='huggingface.co':
+                      new.add_unredirected_header('Authorization','Bearer '+token)
+                  return new
+          opener=build_opener(Hub())
+          def fetch(path):
+              req=Request('https://huggingface.co/'+path)
+              req.add_unredirected_header('Authorization','Bearer '+token)
+              for n in range(3):
+                  try:
+                      with opener.open(req,timeout=90) as res: return res.read()
+                  except HTTPError as e:
+                      if e.code in (401,403,404) or n==2: sys.exit('HF HTTP '+str(e.code))
+                  except Exception:
+                      if n==2: sys.exit('HF transport failed')
+                  time.sleep(3*(n+1))
+          repo='google/physical-engineerings-last-exam'
+          rev=os.environ['DATA']
+          base='tasks/'+os.environ['TASK']+'/'
+          def get(name): return fetch('datasets/'+repo+'/resolve/'+rev+'/'+quote(name))
+          try:
+              meta=tomllib.loads(get(base+'task.toml').decode())
+              if meta['metadata']['grading']!='checks': sys.exit('Unexpected grading mode')
+              print('Gated task access confirmed',flush=True)
+              env=meta.get('environment',{})
+              print('Task CPU and memory MB',int(env.get('cpus',2)),int(env.get('memory_mb',4096)))
+              rows=json.loads(fetch('api/datasets/'+repo+'/revision/'+rev))['siblings']
+              digest=hashlib.sha256()
+              names=sorted(x['rfilename'] for x in rows if x['rfilename'].startswith(base))
+              for name in names:
+                  if '..' in Path(name).parts: sys.exit('Invalid path')
+                  p=Path(name); p.parent.mkdir(exist_ok=True,parents=True)
+                  data=get(name); p.write_bytes(data)
+                  digest.update((hashlib.sha256(data).hexdigest()+'  '+name[len(base):]+'\n').encode())
+              if not Path(base+'instruction.md').stat().st_size: sys.exit('Missing instruction')
+              print('Staged',len(names),'files. Task digest',digest.hexdigest())
+          except Exception as e: sys.exit('Staging failed: '+type(e).__name__)
+          PY
+      - name: Prepare pinned PLE, Harbor and local CPU model
+        run: |
+          set -eo pipefail
+          cd "$RUNNER_TEMP"
+          test -z "$HF_TOKEN"
+          df -h .
+          docker version --format '{{.Server.Version}}'
+          docker compose version
+          git init -q ple
+          git -C ple fetch --depth=1 https://github.com/google-research/ple.git "$KIT"
+          git -C ple checkout -q --detach FETCH_HEAD
+          test "$(git -C ple rev-parse HEAD)" = "$KIT"
+          python3 -m venv tools
+          tools/bin/pip -q install uv==0.11.23
+          export PATH="$PWD/tools/bin:$HOME/.local/bin:$PATH"
+          uv tool install --quiet --python 3.12 harbor==0.20.0 --with websockets
+          uv venv --python 3.12 venv
+          uv pip install --quiet --python venv/bin/python -r ple/sample_submissions/minimal/requirements.txt pyyaml python-dotenv
+          curl -fsSL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-ubuntu-x64.tar.gz -o cpu.tgz
+          echo '9dfd06783e12d2d03db426fa77497f380acea847b8b3ce1c24b9d6b11b401e9b  cpu.tgz' | sha256sum -c -
+          mkdir ll
+          tar xzf cpu.tgz --strip-components=1 -C ll
+          curl -fsSL --retry 3 https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf -o q.gguf
+          echo '6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e  q.gguf' | sha256sum -c -
+          cd ple
+          ../venv/bin/python eval/run.py --help >/dev/null
+          harbor --version
+      - name: Run Minimal with local Qwen on the real task and grade in Docker
+        run: |
+          set -eo pipefail
+          cd "$RUNNER_TEMP"
+          umask 077
+          export PATH="$PWD/tools/bin:$HOME/.local/bin:$PATH"
+          ll/llama-server -m q.gguf -t 4 -c 16384 --parallel 1 --host 127.0.0.1 --port 8091 --jinja --temp 0 --seed 42 --no-webui >model.log 2>&1 &
+          model=$!
+          for i in {1..60}; do curl -sf http://127.0.0.1:8091/health >/dev/null && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8091/health >/dev/null
+          echo 'CPU model ready'
+          cat > bridge.py <<'PY'
+          import asyncio,websockets,serve,taskbridge
+          from pathlib import Path
+          async def solve(s):
+              Path('started').touch()
+              s.deadline=__import__('time').monotonic()+600
+              serve.WRAP_UP_SEC=60
+              return await serve.solve(s)
+          async def main():
+              async def handle(ws): await taskbridge._session(ws,solve)
+              async with websockets.serve(handle,'127.0.0.1',8911,ping_interval=None,max_size=16777216):
+                  Path('ready').touch()
+                  await asyncio.Future()
+          asyncio.run(main())
+          PY
+          export OPENAI_BASE_URL=http://127.0.0.1:8091/v1 OPENAI_API_KEY=local-only MODEL_NAME=q.gguf MAX_OUTPUT_TOKENS=1536
+          PYTHONPATH="$PWD/ple/sample_submissions/minimal" venv/bin/python bridge.py >bridge.log 2>&1 &
+          agent=$!
+          trap 'kill "$model" "$agent" 2>/dev/null || true' EXIT
+          for i in {1..30};do test -f ready && break; sleep 1; done
+          test -f ready
+          cd ple
+          echo 'Local bridge ready. Starting evaluator.'
+          rc=0
+          timeout -k 30 21m ../venv/bin/python -u eval/run.py --url ws://127.0.0.1:8911 --model qwen2.5-1.5b-instruct-q4_k_m --name minimal-cpu --tasks "$TASK" --tasks-dir "$RUNNER_TEMP/tasks" --trials 1 --attempts 1 --no-export --out "$RUNNER_TEMP/run" > ../private.log 2>&1 || rc=$?
+          echo "Evaluator exit $rc"
+          cd ..
+          python3 -I - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json,os,sys
+          from pathlib import Path
+          log=Path('private.log').read_text(errors='replace').lower()
+          model=Path('model.log').read_text(errors='replace')
+          print('Task reached agent',Path('started').exists(),'model responses',model.count('total time ='))
+          for tag in ['no space left','permission denied','not installed','no module named','failed to build','invalid choice','unrecognized arguments','not found','timeout','error response from daemon','traceback','missing','harbor failed','no matching distribution','connection refused']:
+              if tag in log: print('Diagnostic',tag)
+          p=Path('run/results.json')
+          if not p.exists(): sys.exit('NOT EVALUATED')
+          r=json.loads(p.read_text())['tasks'][0]
+          assert r['id']==os.environ['TASK']
+          kind=r['kind']
+          print('Status',kind if kind in ['ok','image','evaluator','harness','checks failed','no reward','no trial','harbor failed','not started','task error'] else 'other')
+          usage=r.get('tokens') or {}
+          print('Seconds',float(r.get('seconds') or 0),'input',int(usage.get('input',0)),'output',int(usage.get('output',0)))
+          if not r['measured']: sys.exit('NOT EVALUATED')
+          print('Measured development score',float(r['score']))
+          if not Path('started').exists() or not (usage.get('output') or 'total time =' in model): sys.exit('No verified inference')
+          PY
+          exit "$rc"
