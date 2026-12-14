@@ -17,25 +17,72 @@ on:
         description: "Dev task ids, comma-separated (dev mode only)"
         default: roof-deck-design
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - .github/workflows/ple-run.yml
       - tools/aistudio_proxy.yaml
+      - submission.yaml
 
 permissions:
   contents: read
 
-concurrency:
-  group: ple-run
-  cancel-in-progress: false
+env:
+  PLE_REV: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
 
 jobs:
+  preflight:
+    name: PLE configuration (no model)
+    if: github.event_name == 'pull_request' && github.event.action != 'labeled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GIT_LFS_SKIP_SMUDGE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+          persist-credentials: false
+      - name: Validate submission and proxy configuration
+        run: |
+          git init -q ple
+          git -C ple sparse-checkout set kit
+          git -C ple fetch -q --depth=1 https://github.com/google-research/ple.git "$PLE_REV"
+          git -C ple checkout -q --detach FETCH_HEAD
+          test "$(git -C ple rev-parse HEAD)" = "$PLE_REV"
+          python3 -m venv "$RUNNER_TEMP/ple-preflight"
+          python="$RUNNER_TEMP/ple-preflight/bin/python"
+          "$python" -m pip install PyYAML==6.0.2 python-dotenv==1.1.1 websockets==15.0.1
+          (cd ple && "$python" -m kit validate ../entry)
+          "$python" - <<'PY'
+          from pathlib import Path
+
+          import yaml
+
+          root = Path("entry")
+          submission = yaml.safe_load((root / "submission.yaml").read_text())
+          proxy = yaml.safe_load((root / "tools/aistudio_proxy.yaml").read_text())
+          namespace, model = submission["model_api"].split("/", 1)
+          aliases = {item["model_name"] for item in proxy["model_list"]}
+          required = {model, f"{model}-judge"}
+          if namespace != "google-cloud" or not required <= aliases:
+              raise SystemExit(f"Submission requires Google model aliases {sorted(required)}")
+          print(f"Validated model aliases: {', '.join(sorted(required))}")
+          PY
+
   run:
-    name: PLE ${{ inputs.mode || 'check' }}
+    name: PLE ${{ inputs.mode || 'dev' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      github.event.label.name == 'run-ple-dev' &&
+      github.event.pull_request.head.repo.full_name == github.repository)
+    concurrency:
+      group: ple-live-run
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      PLE_REV: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
-      MODE: ${{ inputs.mode || 'check' }}
+      MODE: ${{ inputs.mode || 'dev' }}
       TASKS: ${{ inputs.tasks || 'roof-deck-design' }}
       MODEL_PROXY_URL: http://localhost:4000
       JUDGE_MODEL: gemini-3.8-flash
@@ -51,6 +98,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: entry
+          persist-credentials: false
           # the kit measures the whole git history against the 1 GiB limit
           fetch-depth: 0
 
@@ -112,41 +160,44 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: uv run python eval/run.py ../entry --tasks "$TASKS" --trials 1
 
-      - name: Show the proxy and kit logs
-        if: always()
-        run: |
-          if [ -f proxy.log ]; then
-            echo "::group::proxy.log (last 150 lines)"
-            tail -n 150 proxy.log
-            echo "::endgroup::"
-          fi
-          for f in "$HOME"/.cache/plebench/*/*.log; do
-            [ -f "$f" ] || continue
-            echo "::group::${f#"$HOME"/.cache/plebench/} (last 80 lines)"
-            tail -n 80 "$f"
-            echo "::endgroup::"
-          done
-
       - name: Remove secrets from the files to upload
-        if: always()
+        id: redact
+        if: always() && !cancelled()
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           python3 - <<'PY'
-          import os, pathlib
-          secrets = [os.environ.get(k, "") for k in ("GEMINI_API_KEY", "HF_TOKEN", "MODEL_PROXY_KEY")]
-          secrets = [s.encode() for s in secrets if len(s) >= 8]
+          import os
+          from pathlib import Path
+
+          keys = ("GEMINI_API_KEY", "HF_TOKEN", "MODEL_PROXY_KEY")
+          secrets = [os.environ[key].encode() for key in keys if os.environ.get(key)]
+
+          def fail_walk(error):
+              raise error
+
+          def files_to_scrub(root):
+              if root.is_symlink():
+                  raise ValueError("Refusing to upload a symbolic link")
+              if root.is_file():
+                  yield root
+              elif root.is_dir():
+                  for directory, subdirs, files in os.walk(root, onerror=fail_walk):
+                      directory = Path(directory)
+                      if any((directory / name).is_symlink() for name in subdirs + files):
+                          raise ValueError("Refusing to upload a symbolic link")
+                      yield from (directory / name for name in files)
+
           changed = 0
-          for root in map(pathlib.Path, ("ple/runs", "entry/artifacts", "proxy.log")):
-              paths = [root] if root.is_file() else list(root.rglob("*")) if root.is_dir() else []
-              for path in paths:
-                  if not path.is_file() or path.is_symlink():
-                      continue
+          for root in map(Path, ("ple/runs", "entry/artifacts", "proxy.log")):
+              for path in files_to_scrub(root):
+                  if not path.is_file():
+                      raise ValueError("Refusing to upload a non-regular file")
                   data = path.read_bytes()
                   clean = data
-                  for s in secrets:
-                      clean = clean.replace(s, b"[REDACTED]")
+                  for secret in secrets:
+                      clean = clean.replace(secret, b"[REDACTED]")
                   if clean != data:
                       path.write_bytes(clean)
                       changed += 1
@@ -154,7 +205,7 @@ jobs:
           PY
 
       - name: Upload the results
-        if: always()
+        if: always() && !cancelled() && steps.redact.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: ple-${{ env.MODE }}-${{ github.run_number }}
