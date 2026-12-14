@@ -14,8 +14,8 @@ This is the primary competition repository for Physical-Engineering’s Last Exa
 
 The task's MCP tools (documents, spreadsheets, email, CAD) are offered to every seat; the planner and the verifier get only the tools that do not appear to change anything.
 
-- Model: `google-cloud/gemini-3.8-flash`, set in `submission.yaml`. For local and GitHub Actions runs, `tools/aistudio_proxy.yaml` serves that name from Google AI Studio with the `GEMINI_API_KEY` secret.
-- GitHub Actions: the **PLE run** workflow runs `kit check`, and in `dev` mode the chosen dev tasks, and uploads the results. Live runs need the repository secrets `GEMINI_API_KEY` and `HF_TOKEN`. Pull requests check configuration without calling the model. A maintainer can explicitly start a pre-merge pilot on a same-repository PR by adding `run-ple-dev`.
+- Model: `google-cloud/gemma-4-26b`, set in `submission.yaml`. For local and GitHub Actions runs, `tools/aistudio_proxy.yaml` routes that name to `gemma-4-26b-a4b-it` on Google AI Studio with the `GEMINI_API_KEY` secret.
+- GitHub Actions: the **PLE run** workflow runs either `kit check` or the chosen dev tasks with one attempt each, and uploads the results. Live runs need the repository secrets `GEMINI_API_KEY` and `HF_TOKEN`. Pull requests check configuration without calling the model. A maintainer can explicitly start a pre-merge pilot on a same-repository PR by adding `run-ple-dev`.
 - Offline check, without Docker or a model: `python3 tools/offline_check.py`, with the packages in `requirements.txt`.
 - Trial runs, submission steps and the role mapping (Thai): [README.th.md](README.th.md).
 - License: Apache 2.0, derived from [google-research/ple](https://github.com/google-research/ple); see [LICENSE](LICENSE).
