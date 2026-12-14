@@ -1,0 +1,18 @@
+# LiteLLM proxy for local and GitHub Actions runs only. It serves the entry's
+# google-cloud model name from Google AI Studio (the Gemini Developer API) with
+# GEMINI_API_KEY, in place of kit/model_proxy's Vertex AI backend; docs/models.md
+# allows any proxy that serves the same model names. eval/run.py asks this proxy
+# for the judge as <JUDGE_MODEL>-judge, so that name is served too.
+# Keep model_name in step with model_api in submission.yaml.
+
+model_list:
+  - {model_name: gemini-3.8-flash, litellm_params: {model: gemini/gemini-3.8-flash, api_key: os.environ/GEMINI_API_KEY}}
+  - {model_name: gemini-3.8-flash-judge, litellm_params: {model: gemini/gemini-3.8-flash, api_key: os.environ/GEMINI_API_KEY}}
+
+litellm_settings:
+  drop_params: true
+  num_retries: 3
+  request_timeout: 1800
+
+general_settings:
+  master_key: os.environ/MODEL_PROXY_KEY

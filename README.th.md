@@ -45,35 +45,33 @@ harness สำหรับการแข่ง Physical-Engineering's Last Exam
 
 ชุดโปรแกรมเดิม (`team.py`, `.codex/agents`) ไม่ได้อยู่ในโฟลเดอร์นี้ ยังใช้กับงานตรวจเอกสารจริงได้ตามเดิม
 
-## ลองรัน 3 งาน
+## รันบน GitHub Actions (ไม่ต้องมีคอม)
 
-ต้องมี Docker (พื้นที่ว่างอย่างน้อย 10 GB บวกพื้นที่ภาพของงาน), [uv](https://docs.astral.sh/uv/), `gcloud` ที่ผูกกับโปรเจกต์ Google Cloud ซึ่งเปิดใช้ Vertex AI (ถ้าใช้ Claude ผ่าน Vertex AI อาจต้องกดเปิดใช้โมเดลใน Model Garden ก่อน) และ token อ่านของ Hugging Face หลังกดยอมรับเงื่อนไขของ [ชุดงาน](https://huggingface.co/datasets/google/physical-engineerings-last-exam)
+workflow **PLE run** (`.github/workflows/ple-run.yml`) รันบนเครื่องของ GitHub ซึ่งฟรีสำหรับ repo สาธารณะ และเรียกโมเดล `gemini-3.8-flash` ด้วย key ของ AI Studio ผ่านตัวกลางใน `tools/aistudio_proxy.yaml` เอกสารของผู้จัดอนุญาตให้ใช้ตัวกลางแบบนี้ ถ้าตัวกลางใช้ชื่อโมเดลเดียวกับที่ผู้จัดกำหนด
 
-บน Windows ให้รันทุกอย่างใน WSL 2 เก็บโฟลเดอร์ไว้ใต้ `~` (ไม่ใช่ `/mnt/c`) และตั้ง Docker Desktop ให้ใช้ได้อย่างน้อย 6 CPU กับหน่วยความจำ 16 GB
+ก่อนรัน ต้องมีรหัสลับของ repo สองตัว ตั้งที่ Settings → Secrets and variables → Actions:
+- `GEMINI_API_KEY`: key ของ AI Studio
+- `HF_TOKEN`: token ชนิด Read ของ Hugging Face หลังกดยอมรับเงื่อนไขของ [ชุดงาน](https://huggingface.co/datasets/google/physical-engineerings-last-exam)
 
-```bash
-# ครั้งแรกครั้งเดียว
-uv tool install harbor==0.20.0 --with websockets
-git clone https://github.com/google-research/ple ~/ple
+วิธีรัน ทำจากมือถือหรือเบราว์เซอร์ได้:
+1. เปิดแท็บ **Actions** ของ repo แล้วเลือก **PLE run**
+2. กด **Run workflow** แล้วเลือก branch `main`
+3. ช่อง `mode`: `check` ตรวจความพร้อมอย่างเดียว ใช้คำขอโมเดลไม่กี่ครั้ง / `dev` ตรวจแล้วรันงานในช่อง `tasks`
+4. ช่อง `tasks`: ชื่องานคั่นด้วยจุลภาค เช่น `roof-deck-design`
+5. รอจนรันจบ แล้วโหลดผลจากหัวข้อ **Artifacts** ท้ายหน้าการรัน (`ple-<mode>-<เลขรอบ>`): `ple/runs/` มีคะแนนใน `results.json` และ log ส่วน `entry/artifacts/` มีไฟล์งาน
 
-# เอา repo นี้ลงเครื่อง
-git clone https://github.com/narongdetpyou-ux/asomatic-forge-ple ~/asomatic-forge-ple
-git -C ~/asomatic-forge-ple config core.autocrlf input
+ข้อจำกัดของทางนี้:
+- เครื่องของ GitHub มี 4 CPU หน่วยความจำ 16 GB ดิสก์ว่างราว 14 GB (workflow ลบโปรแกรมที่ไม่ใช้ออกก่อนเพื่อเพิ่มพื้นที่) และรันได้ไม่เกิน 6 ชั่วโมงต่อครั้ง workflow จึงรันทีละงาน และหยุดงานที่ 330 นาทีเพื่อเหลือเวลาอัปโหลดผล
+- โควตาฟรีของ AI Studio นับรวมทั้งโปรเจกต์ ถ้าเกินจะเห็นรหัส 429 ใน log ของงาน
+- ไฟล์ผลที่อัปโหลดถูกลบรหัสลับออกก่อน เก็บไว้ 14 วัน และใครที่ล็อกอิน GitHub ก็โหลดได้ เพราะ repo นี้เป็นสาธารณะ
+- workflow ไม่ commit ไฟล์งานลง repo ตอนส่งจริงต้องรันครบ 29 งานแล้วเอา `artifacts/` เข้า repo
+- pull request ที่แก้ workflow นี้หรือ `tools/aistudio_proxy.yaml` จะรันโหมด `check` ให้อัตโนมัติ
 
-# เปิดตัวกลางเรียกโมเดล (คิดเงินกับโปรเจกต์ Google Cloud ที่ตั้งไว้)
-cd ~/ple
-gcloud auth application-default login
-export VERTEXAI_PROJECT=<รหัสโปรเจกต์> MODEL_PROXY_KEY=$(openssl rand -hex 24)
-kit/model_proxy/start.sh &
-export MODEL_PROXY_URL=http://localhost:4000
-export HF_TOKEN=<token ของ Hugging Face>
+## รันบนคอมของตัวเอง (ทางเลือก)
 
-# ตรวจความพร้อม (ตอนนี้ยังไม่มี artifacts/ จึงยังขึ้นว่าไม่พร้อมส่ง ซึ่งเป็นปกติ)
-uv run python -m kit check ../asomatic-forge-ple
+ถ้ามีคอมภายหลัง ทำตามขั้นใน `.github/workflows/ple-run.yml` ได้ทีละขั้น ต้องมี Docker (พื้นที่ว่างอย่างน้อย 10 GB บวกพื้นที่ภาพของงาน), [uv](https://docs.astral.sh/uv/), Harbor (`uv tool install harbor==0.20.0 --with websockets`) และค่า `GEMINI_API_KEY` กับ `HF_TOKEN` ในเครื่อง บน Windows ให้รันทุกอย่างใน WSL 2 เก็บโฟลเดอร์ไว้ใต้ `~` (ไม่ใช่ `/mnt/c`) และตั้ง Docker Desktop ให้ใช้ได้อย่างน้อย 6 CPU กับหน่วยความจำ 16 GB
 
-# ลอง 3 งาน
-uv run python eval/run.py ../asomatic-forge-ple --tasks roof-deck-design,lv-cable-sizing,fill-compaction-acceptance
-```
+## งานที่แนะนำให้ลองก่อน
 
 | งาน | สาขา / การให้คะแนน | ลองเพื่อดูอะไร |
 |---|---|---|
@@ -81,16 +79,15 @@ uv run python eval/run.py ../asomatic-forge-ple --tasks roof-deck-design,lv-cabl
 | `lv-cable-sizing` | ไฟฟ้า / สคริปต์และ LLM | ข้อบังคับเรื่องพิกัดกระแสและแรงดันตก |
 | `fill-compaction-acceptance` | โยธา / rubric | งานตรวจรับที่ทีมเดิมถนัด และการใช้เครื่องมือ MCP ของโจทย์ |
 
-- งานที่สามรันในสภาพแวดล้อมที่มีแอปเอกสาร อีเมล และสเปรดชีต ภาพของมันใหญ่ราว 17 GB และสร้างครั้งแรกนานอย่างน้อยหนึ่งชั่วโมง ถ้าเครื่องไม่พอ ให้ลองสองงานแรกก่อน
-- แต่ละงานมีเวลาสูงสุด 6 ชั่วโมง ชุดที่ทำคะแนนพื้นฐานได้ดีที่สุดในรายงานของผู้จัดใช้เฉลี่ยราว 1 ชั่วโมงและ 17 ดอลลาร์ต่องาน สามงานจึงอาจราว 50 ดอลลาร์ ตัวเลขนี้เป็นการประมาณ ไม่ใช่ราคาของ harness นี้
-- ดูความคืบหน้าด้วย `tail -f runs/<run>/attempt1/harbor.log` ผลและคะแนนอยู่ใน `~/ple/runs/` และไฟล์งานถูกส่งออกไปที่ `~/asomatic-forge-ple/artifacts/`
+- งานที่สามรันในสภาพแวดล้อมที่มีแอปเอกสาร อีเมล และสเปรดชีต ภาพของมันใหญ่ราว 17 GB และสร้างครั้งแรกนานอย่างน้อยหนึ่งชั่วโมง บนเครื่องของ GitHub อาจมีพื้นที่ไม่พอ ให้ลองสองงานแรกก่อน
+- แต่ละงานมีเวลาสูงสุด 6 ชั่วโมง
 
-ถ้าอยากลองแบบถูกก่อน เปลี่ยน `model_api` ใน `submission.yaml` เป็นโมเดลที่ถูกกว่า เช่น `google-cloud/gemini-3.8-flash` (รายชื่อทั้งหมด: `uv run python -m kit models`) แต่ `artifacts/` ที่ส่งจริงต้องมาจากโมเดลเดียวกับที่ประกาศตอนส่ง
+โมเดลตอนนี้คือ `google-cloud/gemini-3.8-flash` เพราะ AI Studio ให้ใช้ด้วย key ฟรี ถ้าเปลี่ยนโมเดล ต้องแก้ให้ตรงกันสามที่: `model_api` ใน `submission.yaml`, `model_name` ใน `tools/aistudio_proxy.yaml` และ `JUDGE_MODEL` ใน workflow และ `artifacts/` ที่ส่งจริงต้องมาจากโมเดลเดียวกับที่ประกาศตอนส่ง
 
 ## ก่อนส่งจริง
 
-1. เลือกโมเดลให้ตรงกติกา: repo ทางการระบุ 11 ตัว แต่สรุปหน้า Kaggle บอกให้เลือกจาก 8 ตัว ต้องเช็กหน้า Rules บน Kaggle ก่อน
-2. รันครบ 29 งานด้วย `eval/run.py` (ไม่ใส่ `--tasks`) ด้วยโมเดลที่จะส่ง
+1. เช็กว่าโมเดลตรงกติกา: repo ทางการระบุ 11 ตัว แต่สรุปหน้า Kaggle บอกให้เลือกจาก 8 ตัว ต้องเช็กหน้า Rules บน Kaggle ว่า `gemini-3.8-flash` อยู่ในนั้น
+2. รันครบ 29 งานด้วย `eval/run.py` ด้วยโมเดลที่จะส่ง
 3. ห้ามแก้ไฟล์ใน `artifacts/` ด้วยมือ ห้ามใส่คำตอบตายตัวหรือแยกทางตามชื่องาน ห้ามให้ harness อ่านไฟล์ grader หรือไฟล์อ้างอิงของโจทย์
 4. commit ทั้ง harness และ `artifacts/` แล้วรัน `kit check` จนขึ้น `ready to submit`
 5. push ขึ้น repo นี้ (เป็นสาธารณะอยู่แล้ว) ลองเปิดลิงก์ repo ในหน้าต่างไม่ระบุตัวตนว่ายังเห็นไฟล์ แล้วเขียน write-up บน Kaggle
@@ -120,6 +117,8 @@ uv venv -q .venv && uv pip install -q --python .venv/bin/python -r requirements.
 |---|---|
 | `README.md` | ภาพรวมภาษาอังกฤษของ repo และ harness |
 | `.github/workflows/main.yml` | Forge CI เดิม ตรวจไฟล์และตัวอย่างทางการ ไม่ได้ build harness หรือรันโจทย์ และไม่จำเป็นต่อการส่ง |
+| `.github/workflows/ple-run.yml` | workflow PLE run: `kit check` และรันงานชุดพัฒนาบนเครื่องของ GitHub |
+| `tools/aistudio_proxy.yaml` | ตัวกลางที่ให้ชื่อโมเดลของผู้จัดชี้ไปที่ key ของ AI Studio |
 | `serve.py` | ตัว harness: คำสั่งสามหน้าที่ การเลือกสาขา เครื่องมือ MCP และการแบ่งเวลา |
 | `taskbridge.py` | ตัวช่วยคุยตามโปรโตคอลของผู้จัด (ไม่ได้แก้) |
 | `submission.yaml` | ชื่อ entry โมเดล คำสั่งติดตั้งและเปิดเซิร์ฟเวอร์ |

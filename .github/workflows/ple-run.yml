@@ -1,0 +1,149 @@
+name: PLE run
+
+# Runs the official kit check, and in dev mode the chosen dev tasks, on a
+# GitHub-hosted runner, with the model served from Google AI Studio through
+# tools/aistudio_proxy.yaml. Needs the repository secrets GEMINI_API_KEY and
+# HF_TOKEN. Results are uploaded as a workflow artifact; nothing is committed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check: kit check only. dev: kit check, then the dev tasks below"
+        type: choice
+        options: [check, dev]
+        default: check
+      tasks:
+        description: "Dev task ids, comma-separated (dev mode only)"
+        default: roof-deck-design
+  pull_request:
+    paths:
+      - .github/workflows/ple-run.yml
+      - tools/aistudio_proxy.yaml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ple-run
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: PLE ${{ inputs.mode || 'check' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      PLE_REV: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+      MODE: ${{ inputs.mode || 'check' }}
+      TASKS: ${{ inputs.tasks || 'roof-deck-design' }}
+      MODEL_PROXY_URL: http://localhost:4000
+      JUDGE_MODEL: gemini-3.8-flash
+    steps:
+      - name: Check that the secrets are set
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          test -n "$GEMINI_API_KEY" || { echo "::error::Add the repository secret GEMINI_API_KEY"; exit 1; }
+          test -n "$HF_TOKEN" || { echo "::error::Add the repository secret HF_TOKEN"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+
+      - name: Fetch the pinned PLE kit
+        run: |
+          git init -q ple
+          git -C ple fetch -q --depth=1 https://github.com/google-research/ple.git "$PLE_REV"
+          git -C ple checkout -q --detach FETCH_HEAD
+          test "$(git -C ple rev-parse HEAD)" = "$PLE_REV"
+
+      - name: Free disk space for task images
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker system prune -af > /dev/null
+          df -h /
+
+      - name: Install uv and Harbor
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets
+
+      - name: List the Gemini models this key can use
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          curl -sf -H "x-goog-api-key: $GEMINI_API_KEY" \
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200" \
+            | python3 -c 'import json, sys; print("\n".join(sorted(m["name"] for m in json.load(sys.stdin).get("models", []) if "gemini" in m["name"])))'
+
+      - name: Start the model proxy (Google AI Studio)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          key=$(openssl rand -hex 24)
+          echo "::add-mask::$key"
+          echo "MODEL_PROXY_KEY=$key" >> "$GITHUB_ENV"
+          MODEL_PROXY_KEY="$key" nohup uv run --no-project --python 3.11 \
+            --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config entry/tools/aistudio_proxy.yaml --host 0.0.0.0 --port 4000 \
+            > proxy.log 2>&1 &
+          for _ in $(seq 60); do
+            curl -sf http://localhost:4000/health/liveliness > /dev/null && break
+            sleep 5
+          done
+          curl -sf http://localhost:4000/health/liveliness
+
+      - name: kit check
+        working-directory: ple
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: uv run python -m kit check ../entry
+
+      - name: Run the dev tasks
+        if: env.MODE == 'dev'
+        timeout-minutes: 330
+        working-directory: ple
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: uv run python eval/run.py ../entry --tasks "$TASKS" --trials 1
+
+      - name: Remove secrets from the files to upload
+        if: always()
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          secrets = [os.environ.get(k, "") for k in ("GEMINI_API_KEY", "HF_TOKEN", "MODEL_PROXY_KEY")]
+          secrets = [s.encode() for s in secrets if len(s) >= 8]
+          changed = 0
+          for root in map(pathlib.Path, ("ple/runs", "entry/artifacts", "proxy.log")):
+              paths = [root] if root.is_file() else list(root.rglob("*")) if root.is_dir() else []
+              for path in paths:
+                  if not path.is_file() or path.is_symlink():
+                      continue
+                  data = path.read_bytes()
+                  clean = data
+                  for s in secrets:
+                      clean = clean.replace(s, b"[REDACTED]")
+                  if clean != data:
+                      path.write_bytes(clean)
+                      changed += 1
+          print(f"files with a secret removed: {changed}")
+          PY
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-${{ env.MODE }}-${{ github.run_number }}
+          path: |
+            ple/runs/
+            entry/artifacts/
+            proxy.log
+          if-no-files-found: ignore
+          retention-days: 14
