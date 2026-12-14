@@ -6,8 +6,19 @@
 # Keep model_name in step with model_api in submission.yaml.
 
 model_list:
-  - {model_name: gemma-4-26b, litellm_params: {model: gemini/gemma-4-26b-a4b-it, api_key: os.environ/GEMINI_API_KEY}}
-  - {model_name: gemma-4-26b-judge, litellm_params: {model: gemini/gemma-4-26b-a4b-it, api_key: os.environ/GEMINI_API_KEY}}
+  - model_name: gemma-4-26b
+    litellm_params: &aistudio_gemma
+      model: gemini/gemma-4-26b-a4b-it
+      api_key: os.environ/GEMINI_API_KEY
+      # Gemma uses a thinking level. The pinned LiteLLM would translate the
+      # OpenAI reasoning_effort to a numeric budget for this provider model.
+      additional_drop_params: [reasoning_effort]
+      extra_body:
+        generationConfig:
+          thinkingConfig:
+            thinkingLevel: HIGH
+  - model_name: gemma-4-26b-judge
+    litellm_params: *aistudio_gemma
 
 litellm_settings:
   drop_params: true
