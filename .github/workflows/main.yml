@@ -46,12 +46,13 @@ jobs:
                   count += 1
           print(f'Python files checked: {count}. PLE evaluation is separate.')
           PY
-      - name: Run unittest suite when available
+      - name: Run synthetic controls and any existing tests
         run: |
+          python3 -m venv "$RUNNER_TEMP/test-env"
+          "$RUNNER_TEMP/test-env/bin/python" -m pip install -q -r requirements.txt
+          "$RUNNER_TEMP/test-env/bin/python" -m unittest -v test_forge
           if [ -d tests ]; then
-            python3 -m unittest discover -s tests -v
-          else
-            echo '::notice::No tests directory yet. Only repository checks ran.'
+            "$RUNNER_TEMP/test-env/bin/python" -m unittest discover -s tests -v
           fi
 
   ple:
@@ -65,6 +66,10 @@ jobs:
     steps:
       - name: Fetch pinned Google Research kit
         run: |
+          git init "$RUNNER_TEMP/entry"
+          git -C "$RUNNER_TEMP/entry" fetch --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C "$RUNNER_TEMP/entry" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/entry" rev-parse HEAD)" = "$GITHUB_SHA"
           git init .
           git sparse-checkout init --cone
           git sparse-checkout set kit sample_submissions
@@ -74,12 +79,14 @@ jobs:
       - name: Install validation dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/kit-env"
-          "$RUNNER_TEMP/kit-env/bin/python" -m pip install PyYAML==6.0.2 python-dotenv==1.1.1 websockets==15.0.1
+          "$RUNNER_TEMP/kit-env/bin/python" -m pip install PyYAML==6.0.2 python-dotenv==1.1.1 websockets==15.0.1 httpx==0.28.1
           echo "$RUNNER_TEMP/kit-env/bin" >> "$GITHUB_PATH"
       - name: Validate official samples and reject an invalid configuration
         run: |
           python -m kit models | tee "$RUNNER_TEMP/models.txt"
           grep -q '^google-cloud/' "$RUNNER_TEMP/models.txt"
+          python -m kit validate "$RUNNER_TEMP/entry"
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/kit-env/bin/python" "$RUNNER_TEMP/entry/protocol_probe.py"
           python -m kit validate sample_submissions/minimal
           python -m kit validate sample_submissions/plan-verify
           mkdir "$RUNNER_TEMP/invalid"
@@ -88,4 +95,4 @@ jobs:
             echo 'Invalid configuration unexpectedly accepted'
             exit 1
           fi
-          echo "PLE $PLE_REV: two samples accepted, empty configuration rejected. No inference or grading." >> "$GITHUB_STEP_SUMMARY"
+          echo "PLE $PLE_REV: candidate and two samples accepted, empty configuration rejected. No inference or grading." >> "$GITHUB_STEP_SUMMARY"

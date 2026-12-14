@@ -15,7 +15,7 @@ jobs:
       DATA: cff3e546812e6528c2671ee3a513136254361d78
       KIT: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
     steps:
-      - name: Verify candidate revision and run synthetic controls without secrets
+      - name: Verify Phase 2 candidate and run synthetic controls without secrets
         run: |
           set -eu
           git init -q .
@@ -109,6 +109,7 @@ jobs:
           cd ple
           ../venv/bin/python eval/run.py --help >/dev/null
           ../venv/bin/python -m kit validate "$GITHUB_WORKSPACE"
+          PYTHONPATH="$PWD" ../venv/bin/python "$GITHUB_WORKSPACE/protocol_probe.py"
           harbor --version
       - name: Run Forge with local Qwen on the real task and grade in Docker
         run: |
