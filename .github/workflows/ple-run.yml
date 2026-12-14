@@ -1,6 +1,6 @@
 name: PLE run
 
-# Runs the official kit check, and in dev mode the chosen dev tasks, on a
+# Runs the official kit check or the chosen dev tasks on a
 # GitHub-hosted runner, with the model served from Google AI Studio through
 # tools/aistudio_proxy.yaml. Needs the repository secrets GEMINI_API_KEY and
 # HF_TOKEN. Results are uploaded as a workflow artifact; nothing is committed.
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check: kit check only. dev: kit check, then the dev tasks below"
+        description: "check: kit check only. dev: run the dev tasks below with one attempt each"
         type: choice
         options: [check, dev]
         default: check
@@ -85,7 +85,7 @@ jobs:
       MODE: ${{ inputs.mode || 'dev' }}
       TASKS: ${{ inputs.tasks || 'roof-deck-design' }}
       MODEL_PROXY_URL: http://localhost:4000
-      JUDGE_MODEL: gemini-3.8-flash
+      JUDGE_MODEL: gemma-4-26b
     steps:
       - name: Check that the secrets are set
         env:
@@ -121,13 +121,13 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets
 
-      - name: List the Gemini models this key can use
+      - name: Verify the Google API model ID
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           curl -sf -H "x-goog-api-key: $GEMINI_API_KEY" \
-            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200" \
-            | python3 -c 'import json, sys; print("\n".join(sorted(m["name"] for m in json.load(sys.stdin).get("models", []) if "gemini" in m["name"])))'
+            "https://generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it" \
+            | python3 -c 'import json, sys; m = json.load(sys.stdin); assert m["name"] == "models/gemma-4-26b-a4b-it"; print(m["name"])'
 
       - name: Start the model proxy (Google AI Studio)
         env:
@@ -147,6 +147,7 @@ jobs:
           curl -sf http://localhost:4000/health/liveliness
 
       - name: kit check
+        if: env.MODE == 'check'
         working-directory: ple
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -158,7 +159,7 @@ jobs:
         working-directory: ple
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: uv run python eval/run.py ../entry --tasks "$TASKS" --trials 1
+        run: uv run python eval/run.py ../entry --tasks "$TASKS" --trials 1 --attempts 1
 
       - name: Remove secrets from the files to upload
         id: redact
