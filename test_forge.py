@@ -111,6 +111,27 @@ class Controls(unittest.TestCase):
         self.reg.inspect(data, "v2")
         self.assertIsNone(self.reg.restore("v1"))
 
+    def test_changed_fact_requires_new_downstream_work(self):
+        p = Contract("demo", "x.zip", ("a.txt", "b.txt", "other.txt"),
+                     ("demo",), (("a.txt", "b.txt"),))
+        reg = Register(p, "v")
+        files = {"a.txt": b"20", "b.txt": b"uses 20", "other.txt": b"separate"}
+        data = pack(files)
+        reg.inspect(data, "v")
+        reg.checkpoint(data, "v")
+        changed = pack({**files, "a.txt": b"30"})
+        self.assertEqual(reg.inspect(changed, "v").pending, ("b.txt",))
+        self.assertEqual(reg.inspect(changed, "v").status, "NOT EVALUATED")
+        self.assertEqual(set(reg.accepted), {"a.txt", "other.txt"})
+        self.assertEqual(reg.inspect(data, "v").status, "PASS")
+        repaired = pack({**files, "a.txt": b"30", "b.txt": b"uses 30"})
+        self.assertEqual(reg.inspect(repaired, "v").status, "PASS")
+
+    def test_duplicate_field_is_ambiguous(self):
+        p = Contract("demo", "/app/out.json", ("out.json",), ("demo",))
+        report = Register(p, "v").inspect(b'{"n":1,"n":2}', "v")
+        self.assertEqual(report.status, "FAIL")
+
     def test_revision_binding(self):
         data = pack(FILES)
         self.reg.inspect(data, "v1")
@@ -188,6 +209,21 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(actor.stats["rollbacks"], 1)
         session.inventory = {"/app/source.csv": ["new", "changed"]}
         self.assertIn("Incomplete", await actor.close())
+
+    async def test_failed_calculation_cannot_be_signed_off(self):
+        session = Session()
+        old = session.exec
+
+        async def broken(command, timeout_sec=0):
+            if "hashlib" in command:
+                return await old(command)
+            return dict(exit_code=1, output="calculation failed")
+
+        session.exec = broken
+        actor = Forge(session, simulated())
+        self.assertIn("Unconfirmed", await actor.run())
+        self.assertEqual(actor.stats["action_errors"], 2)
+        self.assertEqual(actor.stats["reviewed"], 0)
 
     async def test_empty_review(self):
         actor = Forge(Session(), simulated(""))

@@ -140,7 +140,10 @@ def freeze(instruction, wd, docs, dirs, obj):
             if path.basename(n) not in inputs or (n in suggested and re.search(
                     r"submit|produce|deliver|contain|write|include|output", line, re.I)):
                 parts.append(n)
-        parts = list(dict.fromkeys(parts))[:32]
+        parts = list(dict.fromkeys(parts))
+        if len(parts) > 32:
+            unknown.append("member count exceeds inspection plan")
+            parts = parts[:32]
         if not parts:
             unknown.append("no anchored member names")
     else:
@@ -166,6 +169,8 @@ def freeze(instruction, wd, docs, dirs, obj):
                 links.append(Link(a, b, *fields))
             else:
                 unknown.append("incomplete interface keys")
+    if edges and set(parts) - {x for edge in edges for x in edge}:
+        unknown.append("some handoffs not mapped")
     if len(parts) > 1 and not edges:
         # Without documented independence invalidate conservatively as a group.
         edges = list(zip(parts, parts[1:] + parts[:1]))
@@ -374,12 +379,14 @@ class Forge:
         v, reason = obj.get("verdict"), obj.get("reason")
         if v not in ("PASS", "FAIL", "NOT EVALUATED") or not isinstance(reason, str) or not reason.strip():
             return Review(report.revision, "NOT EVALUATED", "review did not supply evidence")
-        if v == "PASS" and (len(parts) > 8000 or any(
+        if v == "PASS" and (self.stats["sources"] and not self.stats["analyses"]):
+            return Review(report.revision, "NOT EVALUATED", "no verified calculation output")
+        if v == "PASS" and (len(parts) > 8000 or len(prompt)>34000 or any(
                 k.endswith((".xlsx", ".pdf", ".docx", ".pptx")) for k in files)):
             return Review(report.revision, "NOT EVALUATED", "incomplete file visibility")
         return Review(report.revision, v, clip(reason, 900))
 
-    async def assemble(self, files):
+    async def assemble(self, files, produced=None):
         reg = self.register
         plan = reg.plan
         if not files:
@@ -396,7 +403,7 @@ class Forge:
             self.feedback = "Delivery bytes do not match. Rewrite the target."
             return None
         source = await self.read_sources()
-        report = reg.inspect(observed, source)
+        report = reg.inspect(observed, source, produced=produced)
         self.stats["invalidations"] += len(report.invalidated)
         if source != reg.source:
             self.stats["source_changes"] += 1
@@ -445,7 +452,7 @@ class Forge:
                         continue
                     files[part] = answer
                     # A partial checkpoint can survive cancellation. The gate remains closed.
-                    result = await self.assemble(files)
+                    result = await self.assemble(files, produced=part)
                 except (taskbridge.TaskError, OSError, RuntimeError) as exc:
                     self.stats["action_errors"] += 1
                     self.feedback = f"Operation failed ({type(exc).__name__}), retry from evidence."
@@ -465,8 +472,8 @@ class Forge:
                 continue
             report, data = result
             reg.checkpoint(data, reg.source)
-            if report.problems:
-                self.feedback = clip(str(report.problems), 1200)
+            if report.problems or reg.recheck:
+                self.feedback = clip(str(report.problems + report.unknown), 1200)
                 continue
             review = await self.review(context, report, files)
             candidate = reg.checkpoint(data, reg.source, review)
@@ -501,8 +508,8 @@ class Forge:
         self.stats["unresolved"] = len(final.unknown)
         self.stats["review_pass"] = int(bool(candidate.review and candidate.review.verdict == "PASS"))
         self.stats["checks_pass"] = int(final.status == "PASS")
-        self.stats["reviewed"] = int(candidate.reviewed)
-        label = "Reviewed candidate" if candidate.reviewed else "Unconfirmed candidate"
+        self.stats["reviewed"] = int(candidate.reviewed and final.status == "PASS")
+        label = "Reviewed candidate" if self.stats["reviewed"] else "Unconfirmed candidate"
         reason = candidate.review.reason if candidate.review else "No completed review"
         remaining = "; ".join(final.problems + final.unknown)
         return (f"{label} at {reg.plan.target}. Internal checks: {final.status}. "

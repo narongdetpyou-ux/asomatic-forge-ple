@@ -54,3 +54,16 @@ Full 29-task testing, paid APIs, hidden evaluation and submission are out of sco
 taskbridge.py is an unmodified copy of Google's sample_submissions/minimal/taskbridge.py
 at the kit commit above. Copyright 2026 Google LLC, Apache-2.0, see GOOGLE-LICENSE.
 Project license selection remains with the repository owner.
+
+## CI and local protocol check
+
+The general CI job runs the suite at the repository root. From a pinned kit
+checkout, with the dependencies above plus PyYAML and python-dotenv installed:
+
+    PYTHONPATH="$PWD" python /path/to/asomatic-forge-ple/protocol_probe.py
+
+This starts the actual server and a loopback HTTP model fixture. The official
+kit validates WebSocket messages. A temporary directory holds synthetic input
+and output files. The result only establishes protocol compatibility for this
+scenario. No LLM inference, Docker grading, or evidence from a hidden task is
+involved. The CPU pilot runs separately with its own restricted workflow.

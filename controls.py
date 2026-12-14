@@ -60,6 +60,13 @@ def reject_constant(value):
     raise ValueError("invalid numeric literal")
 
 
+def strict_object(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("ambiguous duplicate JSON field")
+    return result
+
+
 def rows(name, data):
     if name.lower().endswith(".csv"):
         reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig")), strict=True)
@@ -71,7 +78,7 @@ def rows(name, data):
             raise ValueError("missing or ragged rows")
         return records
     if name.lower().endswith(".json"):
-        obj = json.loads(data, parse_float=Decimal, parse_constant=reject_constant)
+        obj = json.loads(data, parse_float=Decimal, parse_constant=reject_constant, object_pairs_hook=strict_object)
         if not isinstance(obj, (dict, list)) or not obj:
             raise ValueError("expected nonempty JSON object or array")
         return obj if isinstance(obj, list) else [obj]
@@ -182,6 +189,7 @@ class Inspection:
     invalidated: tuple[str, ...]
     observed: tuple[str, ...]
     unknown: tuple[str, ...]
+    pending: tuple[str, ...]
 
     @property
     def status(self):
@@ -217,22 +225,29 @@ class Register:
         self.best = None
         self.current = None
         self.history = []
+        self.recheck = set()
 
     def observe(self, files):
         now = {k: digest(v) for k, v in files.items()}
         dirty = {k for k in self.hashes.keys() | now.keys() if self.hashes.get(k) != now.get(k)}
+        changed = dirty.copy()
         while True:
             downstream = {b for a, b in self.plan.handoffs if a in dirty}
             if downstream <= dirty:
                 break
             dirty.update(downstream)
         invalid = sorted(dirty.intersection(self.accepted))
+        # A syntax pass cannot re-establish a dependency after its producer changed.
+        # Fresh content, re-production against current inputs, or an exact
+        # return to a known revision is required for downstream components.
+        self.recheck.update(set(invalid) - changed)
+        self.recheck.difference_update(changed)
         for k in invalid:
             del self.accepted[k]
         self.hashes = now
         return tuple(invalid)
 
-    def inspect(self, data: bytes, source: str) -> Inspection:
+    def inspect(self, data: bytes, source: str, produced=None) -> Inspection:
         self.current = None
         problems, passed, unknown = [], [], list(self.plan.unresolved)
         if source != self.source:
@@ -248,6 +263,11 @@ class Register:
         if not files:
             problems.append("missing deliverable")
         invalidated = self.observe(files)
+        if produced in self.plan.parts and produced in files:
+            self.recheck.discard(produced)
+        if self.best and source == self.best.source and data == self.best.data:
+            self.recheck = set(self.best.report.pending)
+        unknown.extend("recheck " + name for name in sorted(self.recheck))
         if not self.plan.parts or not self.plan.requirements:
             unknown.append("incomplete acceptance plan")
         if self.plan.archive and files.keys() - set(self.plan.parts):
@@ -262,7 +282,7 @@ class Register:
             except (ValueError, SyntaxError, csv.Error, RuntimeError, zipfile.BadZipFile,
                     InvalidOperation, zlib.error, EOFError, OSError):
                 problems.append("invalid " + name)
-        blocked = set(self.plan.parts) - set(passed)
+        blocked = (set(self.plan.parts) - set(passed)) | self.recheck
         for link in self.plan.links:
             try:
                 link.check(files)
@@ -275,7 +295,7 @@ class Register:
             self.accepted = {k: self.hashes[k] for k in passed if k not in blocked}
         revision = digest((digest(repr(self.plan).encode()) + source + digest(data)).encode())
         record = Inspection(revision, tuple(problems), tuple(passed), invalidated,
-                            tuple(sorted(files)), tuple(unknown))
+                            tuple(sorted(files)), tuple(unknown), tuple(sorted(self.recheck)))
         self.history.append(record)
         self.current = record
         return record
@@ -287,6 +307,9 @@ class Register:
                 or source != self.source or not report.passed):
             return None
         candidate = Candidate(source, data, report, review)
+        # Do not erase a recorded review by checkpointing identical bytes.
+        if self.best and self.best.data == data and self.best.review and not review:
+            return self.best
         if self.best is None or candidate.rank >= self.best.rank:
             self.best = candidate
         return candidate
