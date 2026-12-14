@@ -1,0 +1,91 @@
+name: Forge CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: forge-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Repository checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify exact SHA-1 revision
+        run: |
+          git init --object-format=sha1 .
+          git fetch --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse --show-object-format)" = sha1
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD | grep -Ex '[0-9a-f]{40}'
+          echo "Verified SHA-1: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check tracked files and Python syntax
+        run: |
+          python3 -I - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          files = subprocess.check_output(['git', 'ls-files', '-z']).split(b'\0')
+          count = 0
+          for raw in filter(None, files):
+              path = Path(os.fsdecode(raw))
+              if path.is_symlink():
+                  raise SystemExit(f'Symlink detected: {path}')
+              if path.name in {'.env', 'credentials.json', 'id_rsa', 'id_ed25519'} or path.suffix in {'.pem', '.p12', '.key'}:
+                  raise SystemExit(f'Potential credential file: {path}')
+              if path.parts[0] == 'artifacts' and path.stat().st_size > 95 * 1024**2:
+                  raise SystemExit(f'Oversized artifact: {path}')
+              if path.suffix == '.py' and path.parts[0] != 'artifacts':
+                  compile(path.read_bytes(), str(path), 'exec')
+                  count += 1
+          print(f'Python files checked: {count}. PLE evaluation is separate.')
+          PY
+      - name: Run unittest suite when available
+        run: |
+          if [ -d tests ]; then
+            python3 -m unittest discover -s tests -v
+          else
+            echo '::notice::No tests directory yet. Only repository checks ran.'
+          fi
+
+  ple:
+    name: PLE kit preflight
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      PLE_REV: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+      GIT_LFS_SKIP_SMUDGE: '1'
+    steps:
+      - name: Fetch pinned Google Research kit
+        run: |
+          git init .
+          git sparse-checkout init --cone
+          git sparse-checkout set kit sample_submissions
+          git fetch --no-tags --depth=1 https://github.com/google-research/ple.git "$PLE_REV"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$PLE_REV"
+      - name: Install validation dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/kit-env"
+          "$RUNNER_TEMP/kit-env/bin/python" -m pip install PyYAML==6.0.2 python-dotenv==1.1.1 websockets==15.0.1
+          echo "$RUNNER_TEMP/kit-env/bin" >> "$GITHUB_PATH"
+      - name: Validate official samples and reject an invalid configuration
+        run: |
+          python -m kit models | tee "$RUNNER_TEMP/models.txt"
+          grep -q '^google-cloud/' "$RUNNER_TEMP/models.txt"
+          python -m kit validate sample_submissions/minimal
+          python -m kit validate sample_submissions/plan-verify
+          mkdir "$RUNNER_TEMP/invalid"
+          echo '{}' > "$RUNNER_TEMP/invalid/submission.yaml"
+          if python -m kit validate "$RUNNER_TEMP/invalid"; then
+            echo 'Invalid configuration unexpectedly accepted'
+            exit 1
+          fi
+          echo "PLE $PLE_REV: two samples accepted, empty configuration rejected. No inference or grading." >> "$GITHUB_STEP_SUMMARY"
