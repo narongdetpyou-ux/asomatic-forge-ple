@@ -685,7 +685,13 @@ async def recover(session, messages, exc, waits, until):
     `True` to retry the call, `False` to re-raise.
   """
   status = getattr(exc, "status_code", None)  # None: no HTTP answer
-  if status == 400 and CONTEXT_FULL.search(str(exc)):
+  message = str(exc)
+  if status in (403, 429) and (
+      "generate_content_free_tier_requests" in message
+      or "GenerateRequestsPerDayPerProjectPerModel-FreeTier" in message
+  ):
+    return False  # A daily cap will not clear during a short retry backoff.
+  if status == 400 and CONTEXT_FULL.search(message):
     return await shorten(session, messages)
   wait = next(waits, None)
   if wait is None or not (
