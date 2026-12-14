@@ -6,12 +6,12 @@
 # Keep model_name in step with model_api in submission.yaml.
 
 model_list:
-  - {model_name: gemini-3.8-flash, litellm_params: {model: gemini/gemini-3.8-flash, api_key: os.environ/GEMINI_API_KEY}}
-  - {model_name: gemini-3.8-flash-judge, litellm_params: {model: gemini/gemini-3.8-flash, api_key: os.environ/GEMINI_API_KEY}}
+  - {model_name: gemma-4-26b, litellm_params: {model: gemini/gemma-4-26b-a4b-it, api_key: os.environ/GEMINI_API_KEY}}
+  - {model_name: gemma-4-26b-judge, litellm_params: {model: gemini/gemma-4-26b-a4b-it, api_key: os.environ/GEMINI_API_KEY}}
 
 litellm_settings:
   drop_params: true
-  num_retries: 3
+  num_retries: 0
   request_timeout: 1800
 
 general_settings:
