@@ -53,10 +53,10 @@ workflow **PLE run** (`.github/workflows/ple-run.yml`) รันบนเคร�
 - `GEMINI_API_KEY`: key ของ AI Studio
 - `HF_TOKEN`: token ชนิด Read ของ Hugging Face หลังกดยอมรับเงื่อนไขของ [ชุดงาน](https://huggingface.co/datasets/google/physical-engineerings-last-exam)
 
-วิธีรัน ทำจากมือถือหรือเบราว์เซอร์ได้:
+หลัง workflow เข้า `main` แล้ว รันจากมือถือหรือเบราว์เซอร์ได้:
 1. เปิดแท็บ **Actions** ของ repo แล้วเลือก **PLE run**
 2. กด **Run workflow** แล้วเลือก branch `main`
-3. ช่อง `mode`: `check` ตรวจความพร้อมอย่างเดียว ใช้คำขอโมเดลไม่กี่ครั้ง / `dev` ตรวจแล้วรันงานในช่อง `tasks`
+3. ช่อง `mode`: `check` รัน `kit check` ซึ่ง build และเรียกโมเดลใน smoke test / `dev` ตรวจแล้วรันงานในช่อง `tasks`
 4. ช่อง `tasks`: ชื่องานคั่นด้วยจุลภาค เช่น `roof-deck-design`
 5. รอจนรันจบ แล้วโหลดผลจากหัวข้อ **Artifacts** ท้ายหน้าการรัน (`ple-<mode>-<เลขรอบ>`): `ple/runs/` มีคะแนนใน `results.json` และ log ส่วน `entry/artifacts/` มีไฟล์งาน
 
@@ -65,7 +65,7 @@ workflow **PLE run** (`.github/workflows/ple-run.yml`) รันบนเคร�
 - โควตาฟรีของ AI Studio นับรวมทั้งโปรเจกต์ ถ้าเกินจะเห็นรหัส 429 ใน log ของงาน
 - ไฟล์ผลที่อัปโหลดถูกลบรหัสลับออกก่อน เก็บไว้ 14 วัน และใครที่ล็อกอิน GitHub ก็โหลดได้ เพราะ repo นี้เป็นสาธารณะ
 - workflow ไม่ commit ไฟล์งานลง repo ตอนส่งจริงต้องรันครบ 29 งานแล้วเอา `artifacts/` เข้า repo
-- pull request ที่แก้ workflow นี้หรือ `tools/aistudio_proxy.yaml` จะรันโหมด `check` ให้อัตโนมัติ
+- pull request ที่แก้ workflow, proxy หรือ `submission.yaml` จะตรวจ config โดยไม่เรียกโมเดล ผู้ดูแล repo สามารถเพิ่ม label `run-ple-dev` ด้วยมือเพื่อรัน `kit check` แล้วลอง `roof-deck-design` ก่อนรวม สำหรับ PR จากสาขาใน repo นี้ การ push เพิ่มจะไม่สั่งรันโมเดลซ้ำ
 
 ## รันบนคอมของตัวเอง (ทางเลือก)
 
