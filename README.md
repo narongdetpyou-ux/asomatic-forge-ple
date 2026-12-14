@@ -21,7 +21,7 @@ The task's MCP tools (documents, spreadsheets, email, CAD) are offered to every 
 
 ## Checks
 
-Use feature branches and review CI before merging. GitHub Actions does not run on this account, so run `python3 tools/offline_check.py` and the official `kit check` locally instead. Verify the full identifier with `git rev-parse HEAD`. Submit only a verified competition commit, never a shortened identifier from the original repository.
+Use feature branches and review CI before merging. Forge CI does not build the harness or run tasks, so also run `python3 tools/offline_check.py` and the official `kit check` locally before merging. Verify the full identifier with `git rev-parse HEAD`. Submit only a verified competition commit, never a shortened identifier from the original repository.
 
 CI checks repository files and validates official example configurations with the PLE kit. It does not call models, build a candidate harness, grade engineering tasks or certify submission readiness. Keep credentials and private inputs outside Git.
 

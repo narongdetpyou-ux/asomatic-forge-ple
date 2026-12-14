@@ -119,7 +119,7 @@ uv venv -q .venv && uv pip install -q --python .venv/bin/python -r requirements.
 | ไฟล์ | หน้าที่ |
 |---|---|
 | `README.md` | ภาพรวมภาษาอังกฤษของ repo และ harness |
-| `.github/workflows/main.yml` | Forge CI เดิม ตอนนี้ไม่ทำงานเพราะบัญชีรัน Actions ไม่ได้ ไม่กระทบการส่ง |
+| `.github/workflows/main.yml` | Forge CI เดิม ตรวจไฟล์และตัวอย่างทางการ ไม่ได้ build harness หรือรันโจทย์ และไม่จำเป็นต่อการส่ง |
 | `serve.py` | ตัว harness: คำสั่งสามหน้าที่ การเลือกสาขา เครื่องมือ MCP และการแบ่งเวลา |
 | `taskbridge.py` | ตัวช่วยคุยตามโปรโตคอลของผู้จัด (ไม่ได้แก้) |
 | `submission.yaml` | ชื่อ entry โมเดล คำสั่งติดตั้งและเปิดเซิร์ฟเวอร์ |
