@@ -4,9 +4,24 @@
 
 This is the primary competition repository for Physical-Engineering’s Last Exam. It starts a separate SHA-1 history for 40-character submission identifiers. The [original SHA-256 history](https://github.com/narongdetpyou-ux/asomatic-forge/commit/175be54b5400bd31c6e2068f7de5df4ed2502374dce1abd4caf473411d1f2546) remains intact.
 
+## Harness
+
+`serve.py` is the competition harness. It builds on the official [`plan-verify`](https://github.com/google-research/ple/tree/main/sample_submissions/plan-verify) sample and carries a 14-role engineering team in three seats, each a separate conversation with the declared model:
+
+1. **Planner** (project lead, document control, interface coordination, code identification) registers the documents and revisions, the deliverables, HARD and SOFT requirements, interfaces, and data gaps with stated assumptions, and names the governing disciplines.
+2. **Worker** (structural, civil, electrical and mechanical engineers, with notes on cost, specifications, tests and codes) drafts every deliverable early, meets every HARD requirement, then optimizes the objective.
+3. **Verifier** (independent reviewers) starts a fresh conversation with only the task, the plan and the worker's summary, and replies PASS or gaps tagged `[HOLD]`, `[NEED_INFO]` or `[REVIEW]`, which go back to the worker for up to two fix rounds.
+
+The task's MCP tools (documents, spreadsheets, email, CAD) are offered to every seat; the planner and the verifier get only the tools that do not appear to change anything.
+
+- Model: `google-cloud/claude-opus-5-5`, set in `submission.yaml`.
+- Offline check, without Docker or a model: `python3 tools/offline_check.py`, with the packages in `requirements.txt`.
+- Trial runs, submission steps and the role mapping (Thai): [README.th.md](README.th.md).
+- License: Apache 2.0, derived from [google-research/ple](https://github.com/google-research/ple); see [LICENSE](LICENSE).
+
 ## Checks
 
-Use feature branches and review CI before merging. Verify the full identifier with `git rev-parse HEAD`. Submit only a verified competition commit, never a shortened identifier from the original repository.
+Use feature branches and review CI before merging. GitHub Actions does not run on this account, so run `python3 tools/offline_check.py` and the official `kit check` locally instead. Verify the full identifier with `git rev-parse HEAD`. Submit only a verified competition commit, never a shortened identifier from the original repository.
 
 CI checks repository files and validates official example configurations with the PLE kit. It does not call models, build a candidate harness, grade engineering tasks or certify submission readiness. Keep credentials and private inputs outside Git.
 
