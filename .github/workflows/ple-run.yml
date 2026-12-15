@@ -462,9 +462,11 @@ jobs:
       MODEL_INPUT: ${{ inputs.model || 'auto' }}
       TYPHOON_MODEL: typhoon-v2.5-30b-a3b-instruct
       TYPHOON_BASE_URL: https://api.opentyphoon.ai/v1
-      # A test run gives the harness 1 hour of the task's 6 (5 minutes for the
-      # smoke check), so that it ends, and is graded, within GitHub's job limit.
-      RUN_TIME_CAP_SEC: ${{ github.event.label.name == 'run-ple-smoke' && '300' || '3600' }}
+      # A test run gives the harness 20 minutes of the task's 6 hours (5 for the
+      # smoke check). Cycle AF-PLE-C01 sizes it to the owner's US$10 credit: on
+      # Gemini 3.8 Flash each call resends the whole stage so far, so a task
+      # costs about US$2.5 at 20 minutes but about US$15-19 at 1 hour.
+      RUN_TIME_CAP_SEC: ${{ github.event.label.name == 'run-ple-smoke' && '300' || '1200' }}
       # Waits for the model API's throttles (OpenRouter's in-flight budget, rate
       # limits) do not count against that hour, for up to this long in all.
       RUN_PAUSE_MAX_SEC: ${{ github.event.label.name == 'run-ple-smoke' && '600' || '3600' }}
