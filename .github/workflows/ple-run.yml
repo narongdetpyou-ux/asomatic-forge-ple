@@ -1071,7 +1071,9 @@ jobs:
               return ((p - c) * price[0] + c * price[1] + o * price[2]) / 1e6
 
 
-          for log in sorted(glob.glob(runs[-1] + "**/agent/serve.log", recursive=True)) if runs else []:
+          logs = glob.glob(runs[-1] + "**/agent/serve.log", recursive=True) if runs else []
+          # a task's artifacts can hold a copy of its agent logs: count each run once
+          for log in sorted(q for q in logs if "/artifacts/" not in q[len(runs[-1]):]):
               task = log.split("/agent/")[0].rsplit("/", 1)[-1].rsplit("__", 1)[0]
               p = c = o = 0
               for line in open(log, errors="replace"):

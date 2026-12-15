@@ -44,6 +44,7 @@ import contextvars
 import json
 import os
 import re
+import shlex
 import time
 
 import openai
@@ -249,6 +250,18 @@ gaps, most serious first, each starting with a tag:
 [NEED_INFO] a part the task asks for is missing, or a value has no stated source or assumption;
 [REVIEW] a smaller error or an improvement.
 Make each gap specific enough to fix: the file, the place in it, what you found, and what it should be."""
+
+# Files a summary names, relative or absolute, by common deliverable extensions
+CLAIMED = re.compile(
+    r"(?<![\w/.-])((?:/|\.{1,2}/)?[\w.-]+(?:/[\w.-]+)*"
+    r"\.(?:zip|docx?|pdf|xlsx?|csv|json|md|txt|py|dxf|dwg|ifc|png|jpe?g|svg|html|xml|ya?ml|tex))"
+    r"(?![\w/-])",
+    re.I,
+)
+CLAIMS_FIX = """Your summary names files that the harness cannot find, or that are empty:
+{missing}
+Create each of them now where the task asks for it, or, if your summary names it wrongly, correct \
+the summary. Then reply with your full summary again."""
 
 FIX = """An independent checker opened your files and found these gaps:
 {verdict}
@@ -742,6 +755,41 @@ async def run_tool(session, fn, mcp):
   # RuntimeError: an MCP server's error
   except (taskbridge.TaskError, KeyError, ValueError, RuntimeError) as exc:
     return f"error: {type(exc).__name__}: {exc}"
+
+
+async def missing_claims(session, summary):
+  """Returns the files `summary` names that the task container lacks or holds empty.
+
+  Absolute paths are tested as given; relative ones are looked for under the
+  working directory, at any depth, since a summary may name them from a task
+  folder.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    summary: The worker's summary.
+
+  Returns:
+    The missing or empty paths, in the summary's order.
+  """
+  paths = list(dict.fromkeys(m.group(1) for m in CLAIMED.finditer(summary or "")))[:40]
+  if not paths:
+    return []
+  checks = []
+  for path in paths:
+    if path.startswith("/"):
+      checks.append(f"test -s {shlex.quote(path)} || echo {shlex.quote(path)}")
+    else:
+      pattern = "*/" + path.lstrip("./")
+      checks.append(
+          f'[ -n "$(find . -maxdepth 8 -path {shlex.quote(pattern)} -size +0 2>/dev/null | head -n 1)" ]'
+          f" || echo {shlex.quote(path)}"
+      )
+  out = await run_tool(
+      session, {"name": "bash", "arguments": json.dumps({"command": "; ".join(checks)})}, {}
+  )
+  missing = [line.strip() for line in str(out).splitlines() if line.strip() in paths]
+  trace("claims", named=len(paths), missing=missing)
+  return missing
 
 
 async def recover(session, messages, exc, waits, until):
@@ -1248,18 +1296,23 @@ async def run_team(session):
     """
     return 0 if total is None else total * share
 
+  # In a short budget the fixed step minimum and wrap-up allowance shrink to
+  # 5 % of it each, so that the check still follows the work (cycle AF-PLE-C01,
+  # R2: at 1,200 s a 41 s wrap-up left 258 s, below the 270 s the check needed).
+  min_step = MIN_STEP_SEC if total is None else min(MIN_STEP_SEC, 0.05 * total)
+  reserve = 0 if total is None else min(WRAP_UP_SEC, 0.05 * total)
+
   def time_for(wrap_up):
-    """Checks whether at least `MIN_STEP_SEC` remains before `wrap_up`.
+    """Checks whether at least the step minimum remains before `wrap_up`.
 
     Args:
       wrap_up: Remaining seconds threshold at which the next step wraps up.
 
     Returns:
-      `True` if there is no deadline or at least `MIN_STEP_SEC` before
-      `wrap_up`.
+      `True` if there is no deadline or at least `min_step` before `wrap_up`.
     """
     left = session.time_left()
-    return left is None or left - wrap_up >= MIN_STEP_SEC
+    return left is None or left - wrap_up >= min_step
 
   task = session.instruction
   mcp = await connect_mcp(session)
@@ -1288,10 +1341,26 @@ async def run_team(session):
       mcp=work_note,
       briefs=notes,
   )
+  # the worker wraps up early enough that its last call leaves the check's time
   summary = await agent(
-      session, work, work_tools, until(CHECK_SHARE), final=True, mcp=work_mcp
+      session, work, work_tools, until(CHECK_SHARE) + reserve, final=True, mcp=work_mcp
   )
   trace("summary", chars=len(summary or ""), text=clipped(summary or ""))
+  # R1: a summary may name files that were never written; give the worker one
+  # step to make them before the check, which is told about any still missing
+  missing = await missing_claims(session, summary)
+  if missing and time_for(until(CHECK_SHARE / 2) + reserve):
+    work.append({"role": "user", "content": CLAIMS_FIX.format(
+        missing="\n".join(f"- {p}" for p in missing))})
+    _SEAT.set("fixer")
+    trace("stage", round=0)
+    summary = (
+        await agent(session, work, work_tools, until(CHECK_SHARE / 2) + reserve,
+                    final=True, mcp=work_mcp)
+        or summary
+    )
+    trace("summary", round=0, chars=len(summary or ""), text=clipped(summary or ""))
+    missing = await missing_claims(session, summary)
   for check in range(1, MAX_FIX_ROUNDS + 1):
     if not time_for(until(CHECK_SHARE / 2)):
       trace("skip_check", round=check, left_s=session.time_left())
@@ -1302,6 +1371,11 @@ async def run_team(session):
         f"## Task\n{task}\n\n## Plan\n{plan}\n\n## The engineer's"
         f" summary\n{summary}"
     )
+    if missing:
+      review += (
+          "\n\n## Files the summary names that the harness could not find\n"
+          + "\n".join(f"- {p}" for p in missing)
+      )
     verdict = await agent(
         session,
         conversation(VERIFIER, session, review, mcp=look_note, briefs=notes),

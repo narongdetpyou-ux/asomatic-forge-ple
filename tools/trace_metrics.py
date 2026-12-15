@@ -37,7 +37,8 @@ import pathlib
 import re
 import sys
 
-WRITE_HINT = re.compile(r"(>>?|\bcp\b|\bmv\b|\bzip\b|\btee\b|\bwrite\b|\.save\(|open\([^)]*['\"][wa])")
+WRITE_HINT = re.compile(r"(>>?(?!\s*/dev/null)|\bcp\b|\bmv\b|\bzip\s+-|\bzipfile\b|\btee\b|\bwrite\b|\.save\(|open\([^)]*['\"][wa])")
+# AF-PLE-C01 K2: "2>/dev/null" and Python's zip() are not writes
 
 
 def segments(lines):
@@ -198,7 +199,9 @@ def main(argv=None):
       results_file = run_dir / "results.json"
       if results_file.is_file():
         scores = {t["id"]: t.get("score") for t in json.loads(results_file.read_text()).get("tasks", [])}
-      for log in sorted(run_dir.rglob("agent/serve.log")):
+      # a task's artifacts can hold a copy of its agent logs: count each run once
+      for log in sorted(q for q in run_dir.rglob("agent/serve.log")
+                        if "artifacts" not in q.relative_to(run_dir).parts):
         task = log.parent.parent.name.rsplit("__", 1)[0]
         for events in segments(log.read_text(encoding="utf-8", errors="replace").splitlines()):
           results.append(measure(events, task, run_dir, dev.get(task), scores,
