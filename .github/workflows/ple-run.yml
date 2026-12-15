@@ -83,6 +83,111 @@ jobs:
           print(f"Validated model aliases: {', '.join(sorted(required))}")
           PY
 
+  # The run-ple-probe label: checks the OpenRouter key without building any task.
+  # Lists the gpt-oss endpoints with their prices and makes one small call with a
+  # tool, only on an endpoint priced at zero.
+  probe:
+    name: PLE API probe (no task)
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      github.event.label.name == 'run-ple-probe' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check OpenRouter
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          test -n "$OPENROUTER_API_KEY" || { echo "::error::Add the repository secret OPENROUTER_API_KEY"; exit 1; }
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          key = os.environ["OPENROUTER_API_KEY"]
+          base = "https://openrouter.ai/api/v1"
+
+
+          def call(method, path, body=None):
+              request = urllib.request.Request(
+                  base + path,
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                  method=method,
+              )
+              began = time.monotonic()
+              try:
+                  with urllib.request.urlopen(request, timeout=180) as response:
+                      limits = {k: v for k, v in response.headers.items() if k.lower().startswith("x-ratelimit")}
+                      return response.status, json.load(response), limits, time.monotonic() - began
+              except urllib.error.HTTPError as error:
+                  limits = {k: v for k, v in error.headers.items() if k.lower().startswith("x-ratelimit")}
+                  text = error.read().decode(errors="replace")
+                  try:
+                      return error.code, json.loads(text), limits, time.monotonic() - began
+                  except ValueError:
+                      return error.code, text[:300], limits, time.monotonic() - began
+
+
+          for path in ("/key", "/auth/key"):
+              status, info, _, _ = call("GET", path)
+              if status == 200:
+                  data = info.get("data", info) if isinstance(info, dict) else {}
+                  fields = ("is_free_tier", "limit", "limit_remaining", "usage", "rate_limit")
+                  print("key:", json.dumps({k: data.get(k) for k in fields}))
+                  break
+          else:
+              print(f"key details: HTTP {status}")
+
+          endpoints = {}
+          status, listing, _, _ = call("GET", "/models")
+          for model in listing.get("data", []) if status == 200 else []:
+              if model.get("id", "").startswith(("openai/gpt-oss-120b", "openai/gpt-oss-20b")):
+                  price = model.get("pricing") or {}
+                  endpoints[model["id"]] = price
+                  print(f'{model["id"]}: context {model.get("context_length")},'
+                        f' price per token in {price.get("prompt")} out {price.get("completion")},'
+                        f' tools {"tools" in (model.get("supported_parameters") or [])}')
+          if status != 200:
+              print(f"model list: HTTP {status}")
+
+
+          def zero(price):
+              try:
+                  return float(price.get("prompt")) == 0 and float(price.get("completion")) == 0
+              except (TypeError, ValueError):
+                  return False
+
+
+          tool = {"type": "function", "function": {
+              "name": "add", "description": "Add two numbers.",
+              "parameters": {"type": "object",
+                             "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                             "required": ["a", "b"]}}}
+          free = [m for m in ("openai/gpt-oss-120b:free", "openai/gpt-oss-120b") if zero(endpoints.get(m, {}))]
+          if not free:
+              print("::warning::no gpt-oss-120b endpoint is priced at zero, so no model call was made")
+          else:
+              status, reply, limits, sec = call("POST", "/chat/completions", {
+                  "model": free[0],
+                  "messages": [{"role": "user", "content": "Use the add tool to add 2 and 3."}],
+                  "tools": [tool],
+                  "max_tokens": 300,
+              })
+              print(f"{free[0]} call with a tool: HTTP {status} in {sec:.1f} s; rate-limit headers {limits}")
+              if status == 200:
+                  message = reply["choices"][0]["message"]
+                  calls = message.get("tool_calls") or []
+                  print("tool call:", calls[0]["function"]["name"], calls[0]["function"]["arguments"]
+                        if calls else f"none; text: {(message.get('content') or '')[:200]}")
+                  print("usage:", json.dumps(reply.get("usage")), "provider:", reply.get("provider"))
+              else:
+                  print("answer:", json.dumps(reply)[:400])
+          PY
+
   run:
     name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || 'dev') }} (${{ inputs.model || 'typhoon' }})
     if: >-
