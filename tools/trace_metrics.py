@@ -17,11 +17,15 @@ segment, and reports per run:
   throttles (the model API's in-flight budget or rate limit) and their waits.
   A wait during which serve.py stopped a test run's clock (PAUSE_MAX_SEC) is
   left out of every time above, so that shares compare with an unthrottled run.
-- C8 cost: tokens and an estimate at the given prices.
+- C8 cost: tokens and an estimate at the given prices (cached prompt tokens at
+  --price-cached, which defaults to --price-in).
 
 Usage:
   python3 tools/trace_metrics.py <run folder or trace log> [--dev-set FILE]
-      [--price-in USD_PER_MTOK] [--price-out USD_PER_MTOK] [--json FILE]
+      [--price-in USD_PER_MTOK] [--price-cached USD_PER_MTOK]
+      [--price-out USD_PER_MTOK] [--json FILE]
+  Gemini 3.8 Flash on AI Studio until 2026-12-31: --price-in 0.75
+  --price-cached 0.075 --price-out 3.75 (thinking counts as output).
 
 Only the standard library is needed (plus PyYAML for --dev-set).
 """
@@ -69,7 +73,7 @@ def deliverable_state(run_dir, task, deliverables):
 
 
 def measure(events, task=None, run_dir=None, deliverables=None, scores=None,
-            price_in=0.0, price_out=0.0):
+            price_in=0.0, price_out=0.0, price_cached=None):
   """Computes the path metrics of one task run."""
   start, end = events[0], next((e for e in events if e["ev"] == "end"), None)
   budget = start.get("budget_s") or 0
@@ -120,6 +124,7 @@ def measure(events, task=None, run_dir=None, deliverables=None, scores=None,
 
   prompt = sum(e.get("prompt_tokens") or 0 for e in calls)
   completion = sum(e.get("completion_tokens") or 0 for e in calls)
+  cached = sum(e.get("cached_tokens") or 0 for e in calls)
   errors = [e for e in events if e["ev"] == "error"]
   verdicts = [{"round": e.get("round"), "passed": e.get("passed")}
               for e in events if e["ev"] == "verdict"]
@@ -152,7 +157,10 @@ def measure(events, task=None, run_dir=None, deliverables=None, scores=None,
           e["ev"] for e in events if e["ev"] in ("fold", "shorten", "nudge", "timeout", "wrap_up")),
       "C8_prompt_tokens": prompt,
       "C8_completion_tokens": completion,
-      "C8_cost_estimate_usd": round(prompt * price_in / 1e6 + completion * price_out / 1e6, 4),
+      "C8_cached_tokens": cached,
+      "C8_cost_estimate_usd": round(
+          ((prompt - cached) * price_in + cached * (price_in if price_cached is None else price_cached)
+           + completion * price_out) / 1e6, 4),
   }
   if run_dir is not None and task and deliverables is not None:
     state = deliverable_state(run_dir, task, deliverables)
@@ -169,6 +177,7 @@ def main(argv=None):
   ap.add_argument("--dev-set", type=pathlib.Path, help="eval/dev_set.yaml, for deliverables")
   ap.add_argument("--price-in", type=float, default=0.09, help="US$ per million prompt tokens")
   ap.add_argument("--price-out", type=float, default=0.36, help="US$ per million completion tokens")
+  ap.add_argument("--price-cached", type=float, help="US$ per million cached prompt tokens (default: --price-in)")
   ap.add_argument("--json", type=pathlib.Path, help="write the metrics here as JSON")
   a = ap.parse_args(argv)
 
@@ -180,7 +189,8 @@ def main(argv=None):
   results = []
   if a.source.is_file():
     for events in segments(a.source.read_text(encoding="utf-8").splitlines()):
-      results.append(measure(events, price_in=a.price_in, price_out=a.price_out))
+      results.append(measure(events, price_in=a.price_in, price_out=a.price_out,
+                             price_cached=a.price_cached))
   else:
     runs = sorted({p.parent for p in a.source.rglob("results.json")}) or [a.source]
     for run_dir in runs:
@@ -192,7 +202,7 @@ def main(argv=None):
         task = log.parent.parent.name.rsplit("__", 1)[0]
         for events in segments(log.read_text(encoding="utf-8", errors="replace").splitlines()):
           results.append(measure(events, task, run_dir, dev.get(task), scores,
-                                 a.price_in, a.price_out))
+                                 a.price_in, a.price_out, a.price_cached))
 
   if a.json:
     a.json.write_text(json.dumps(results, indent=2, default=str))

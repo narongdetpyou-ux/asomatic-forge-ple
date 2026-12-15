@@ -2,23 +2,20 @@
 # google-cloud model name from Google AI Studio (the Gemini Developer API) with
 # GEMINI_API_KEY, in place of kit/model_proxy's Vertex AI backend; docs/models.md
 # allows any proxy that serves the same model names. eval/run.py asks this proxy
-# for the judge as <JUDGE_MODEL>-judge, so that name is served too.
+# for the judge as <JUDGE_MODEL>-judge, so that name is served too, like the
+# kit's proxy: the same model, with no reasoning level added.
 # Keep model_name in step with model_api in submission.yaml.
+#
+# serve.py sends reasoning_effort "high"; this LiteLLM turns it into the thinking
+# level "high" for Gemini 3 and later, as the kit's proxy does on Vertex AI.
 
 model_list:
-  - model_name: gemma-4-26b
-    litellm_params: &aistudio_gemma
-      model: gemini/gemma-4-26b-a4b-it
+  - model_name: gemini-3.8-flash
+    litellm_params: &aistudio_flash
+      model: gemini/gemini-3.8-flash
       api_key: os.environ/GEMINI_API_KEY
-      # Gemma uses a thinking level. The pinned LiteLLM would translate the
-      # OpenAI reasoning_effort to a numeric budget for this provider model.
-      additional_drop_params: [reasoning_effort]
-      extra_body:
-        generationConfig:
-          thinkingConfig:
-            thinkingLevel: HIGH
-  - model_name: gemma-4-26b-judge
-    litellm_params: *aistudio_gemma
+  - model_name: gemini-3.8-flash-judge
+    litellm_params: *aistudio_flash
 
 litellm_settings:
   drop_params: true

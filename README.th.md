@@ -47,14 +47,14 @@ harness สำหรับการแข่ง Physical-Engineering's Last Exam
 
 ## รันบน GitHub Actions (ไม่ต้องมีคอม)
 
-workflow **PLE run** (`.github/workflows/ple-run.yml`) รันบนเครื่องของ GitHub ซึ่งฟรีสำหรับ repo สาธารณะ และเรียกโมเดล `gemma-4-26b-a4b-it` ด้วย key ของ AI Studio ผ่านตัวกลางใน `tools/aistudio_proxy.yaml` เอกสารของผู้จัดอนุญาตให้ใช้ตัวกลางแบบนี้ ถ้าตัวกลางใช้ชื่อโมเดลเดียวกับที่ผู้จัดกำหนด
+workflow **PLE run** (`.github/workflows/ple-run.yml`) รันบนเครื่องของ GitHub ซึ่งฟรีสำหรับ repo สาธารณะ และเรียกโมเดล `gemini-3.8-flash` ด้วย key ของ AI Studio ผ่านตัวกลางใน `tools/aistudio_proxy.yaml` เอกสารของผู้จัดอนุญาตให้ใช้ตัวกลางแบบนี้ ถ้าตัวกลางใช้ชื่อโมเดลเดียวกับที่ผู้จัดกำหนด
 
 ช่อง `model` ของ workflow เลือกโมเดลได้ดังนี้ (การรันจาก label ใช้ `auto`):
-- `auto` (ค่าเริ่มต้น): ใช้ `nvidia` ถ้ามีรหัสลับ `NVIDIA_API_KEY` ไม่เช่นนั้นใช้ `gpt-oss`
+- `auto` (ค่าเริ่มต้น): ใช้ `aistudio` ถ้ามีรหัสลับ `GEMINI_API_KEY_GEMMA` รองลงมาใช้ `nvidia` ถ้ามี `NVIDIA_API_KEY` ไม่เช่นนั้นใช้ `gpt-oss`
+- `aistudio`: โมเดลที่ประกาศใน `submission.yaml` (Gemini 3.8 Flash) ผ่าน AI Studio คนตัดสินเป็นโมเดลเดียวกันผ่านชื่อ `-judge` แบบเดียวกับตัวกลางของผู้จัด คะแนน rubric จึงไม่ใช่แบบเดียวกับกระดานคะแนน หลังรันเสร็จ workflow จะพิมพ์ค่าใช้จ่ายโดยประมาณจากจำนวน token ในเส้นทาง
 - `nvidia`: gpt-oss-120b (โมเดลหนึ่งในรายการแข่ง) จากแคตตาล็อก API ฟรีของ NVIDIA (build.nvidia.com ใช้สำหรับพัฒนาและทดสอบ มีเพดานจำนวนคำขอต่อนาที) ผ่านตัวกลาง `tools/nvidia_proxy.yaml` ในชื่อ `google-cloud/gpt-oss-120b` คนตัดสินงานแบบ rubric เป็น gpt-oss-120b เอง เพราะแคตตาล็อกนี้ไม่มี Claude คะแนน rubric จึงไม่ใช่แบบเดียวกับกระดานคะแนน
 - `gpt-oss`: โมเดลเดียวกันผ่าน OpenRouter (`tools/openrouter_proxy.yaml` รหัสลับ `OPENROUTER_API_KEY`) ตัดสินด้วย Claude Opus 5.5 แบบเดียวกับกระดานคะแนน ทางนี้ต้องซื้อเครดิตของ OpenRouter ก่อน บัญชีที่ยังไม่เคยซื้อใช้ได้เพียงไม่กี่เซนต์ แล้ว OpenRouter จะปฏิเสธคำขอที่ใหญ่กว่านั้น
 - `typhoon`: **ใช้ทดลองเท่านั้น** เรียก `typhoon-v2.5-30b-a3b-instruct` ของ SCB 10X ด้วยรหัสลับ `TYPHOON_API_KEY_1` เครื่องของ GitHub จะเปลี่ยน `submission.yaml` เฉพาะรอบนั้น (commit ไว้ในเครื่องรัน ไม่ push กลับ repo) คะแนนที่ได้เทียบกับกระดานคะแนนไม่ได้ และส่งแข่งไม่ได้ เพราะการแข่งรับเฉพาะโมเดล `google-cloud/...`
-- `gemma`: โมเดลที่ประกาศใน `submission.yaml` ผ่าน AI Studio
 
 รอบทดลองให้ harness ทำงานได้ 1 ชั่วโมง (`TIME_CAP_SEC`) แทน 6 ชั่วโมงของโจทย์ เพื่อให้จบและได้คะแนนก่อนเพดาน 6 ชั่วโมงของ GitHub ระหว่างที่ API สั่งให้รอ (งบ in-flight ของ OpenRouter เต็ม หรือเกินเพดานคำขอต่อนาที) นาฬิกาของรอบทดลองจะหยุด (`PAUSE_MAX_SEC` รวมไม่เกิน 1 ชั่วโมง และไม่เกินเวลาของโจทย์เอง) เพื่อให้แต่ละขั้นได้เวลาทำงานเท่ากับตอนที่ไม่ถูกสั่งให้รอ การรันจาก label จะบันทึกเส้นทางของ harness (`TRACE=1`) แล้วส่งออกจากเครื่องรันแบบเข้ารหัสเท่านั้น
 
@@ -62,7 +62,7 @@ workflow **PLE run** (`.github/workflows/ple-run.yml`) รันบนเคร�
 - `NVIDIA_API_KEY`: key จาก build.nvidia.com (สำหรับ `nvidia`)
 - `OPENROUTER_API_KEY`: key ของ OpenRouter (สำหรับ `gpt-oss`)
 - `TYPHOON_API_KEY_1`: key ของ Typhoon (สำหรับ `typhoon`)
-- `GEMINI_API_KEY`: key ของ AI Studio (สำหรับ `gemma` และการตรวจความจุ)
+- `GEMINI_API_KEY_GEMMA`: key ของ AI Studio จากโปรเจกต์ที่เติมเครดิตแล้ว (สำหรับ `aistudio` และการตรวจความจุ ถ้าไม่มีจะใช้ `GEMINI_API_KEY`) โปรเจกต์แบบจ่ายเงินจะตอบก็ต่อเมื่อเครดิตยังเหลือ และยังไม่ถึงเพดานค่าใช้จ่ายรายเดือน (AI Studio > Spend)
 - `HF_TOKEN`: token ชนิด Read ของ Hugging Face หลังกดยอมรับเงื่อนไขของ [ชุดงาน](https://huggingface.co/datasets/google/physical-engineerings-last-exam)
 
 หลัง workflow เข้า `main` แล้ว รันจากมือถือหรือเบราว์เซอร์ได้:
@@ -94,11 +94,11 @@ workflow **PLE run** (`.github/workflows/ple-run.yml`) รันบนเคร�
 - งานที่สามรันในสภาพแวดล้อมที่มีแอปเอกสาร อีเมล และสเปรดชีต ภาพของมันใหญ่ราว 17 GB และสร้างครั้งแรกนานอย่างน้อยหนึ่งชั่วโมง บนเครื่องของ GitHub อาจมีพื้นที่ไม่พอ ให้ลองสองงานแรกก่อน
 - แต่ละงานมีเวลาสูงสุด 6 ชั่วโมง
 
-โมเดลตอนนี้คือ `google-cloud/gemma-4-26b` เพราะ AI Studio ให้ใช้ด้วย key ฟรี ถ้าเปลี่ยนโมเดล ต้องแก้ให้ตรงกันสามที่: `model_api` ใน `submission.yaml`, `model_name` ใน `tools/aistudio_proxy.yaml` และ `JUDGE_MODEL` ใน workflow และ `artifacts/` ที่ส่งจริงต้องมาจากโมเดลเดียวกับที่ประกาศตอนส่ง
+โมเดลตอนนี้คือ `google-cloud/gemini-3.8-flash` (เปลี่ยนจาก `google-cloud/gemma-4-26b` เมื่อ 2026-12-16 เพราะบน AI Studio Gemma 4 ไม่มีระดับจ่ายเงิน และติดเพดาน 16,000 token ต่อนาทีที่จ่ายเงินแล้วก็ไม่ขยาย ขณะที่คำขอหนึ่งครั้งของ harness ยาว 24,000–48,000 token) ถ้าเปลี่ยนโมเดล ต้องแก้ให้ตรงกันสองที่: `model_api` ใน `submission.yaml` และ `model_name` (กับชื่อ `-judge`) ใน `tools/aistudio_proxy.yaml` ส่วน workflow อ่านชื่อคนตัดสินจาก `submission.yaml` เอง และ `artifacts/` ที่ส่งจริงต้องมาจากโมเดลเดียวกับที่ประกาศตอนส่ง
 
 ## ก่อนส่งจริง
 
-1. เช็กว่าโมเดลตรงกติกา: repo ทางการระบุ 11 ตัว แต่สรุปหน้า Kaggle บอกให้เลือกจาก 8 ตัว ต้องเช็กหน้า Rules บน Kaggle ว่า `google-cloud/gemma-4-26b` อยู่ในนั้น
+1. เช็กว่าโมเดลตรงกติกา: repo ทางการระบุ 11 ตัว แต่สรุปหน้า Kaggle บอกให้เลือกจาก 8 ตัว ต้องเช็กหน้า Rules บน Kaggle ว่า `google-cloud/gemini-3.8-flash` อยู่ในนั้น
 2. รันครบ 29 งานด้วย `eval/run.py` ด้วยโมเดลที่จะส่ง
 3. ห้ามแก้ไฟล์ใน `artifacts/` ด้วยมือ ห้ามใส่คำตอบตายตัวหรือแยกทางตามชื่องาน ห้ามให้ harness อ่านไฟล์ grader หรือไฟล์อ้างอิงของโจทย์
 4. commit ทั้ง harness และ `artifacts/` แล้วรัน `kit check` จนขึ้น `ready to submit`

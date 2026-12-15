@@ -2,7 +2,7 @@
 # (Copyright 2026 Google LLC, Apache License 2.0; see LICENSE).
 
 name: asomatic-forge
-model_api: google-cloud/gemma-4-26b
+model_api: google-cloud/gemini-3.8-flash
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
