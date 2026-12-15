@@ -559,7 +559,20 @@ jobs:
               print(f"peak {name}: {peak[column]} MiB at minute {(peak[0] - start) / 60:.1f}")
           PY
           docker system df
-          exit "$status"
+          # eval/run.py also exits 1 when the exported artifacts would score 0,
+          # which a harness that does no work always causes. The preflight
+          # passes when every task was built, started and graded.
+          python3 - "$(ls -td runs/*/ | head -n 1)results.json" "$status" <<'PY'
+          import json
+          import sys
+
+          result = json.load(open(sys.argv[1]))
+          print(f"eval/run.py exit status {sys.argv[2]}; every task graded: {result['complete']};"
+                f" dataset commit: {result.get('tasks_revision') or 'not recorded'}")
+          if not result["complete"]:
+              print(f"::error::not graded: {', '.join(result['unmeasured'])}")
+              raise SystemExit(1)
+          PY
 
       - name: Remove secrets from the files to upload
         id: redact
