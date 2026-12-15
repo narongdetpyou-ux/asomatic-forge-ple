@@ -657,6 +657,16 @@ def main():
     server.terminate()
     server.wait(10)
     httpd.shutdown()
+  if os.environ.get("TRACE") == "1":
+    log.flush()
+    with open(log.name, encoding="utf-8") as lines:
+      events = [json.loads(l[6:]) for l in lines if l.startswith("TRACE ")]
+    kinds = {e.get("ev") for e in events}
+    check(events and all(isinstance(e.get("t"), (int, float)) for e in events),
+          "TRACE=1 prints one JSON event per line")
+    wanted = {"start", "stage", "call", "tool", "plan", "summary", "verdict", "end"}
+    check(wanted <= kinds, f"the trace has every kind of event (missing: {sorted(wanted - kinds)})")
+    print(f"the trace is in {log.name}")
   print(f"\n{len(FAILED)} failed" if FAILED else "\nall checks passed")
   if FAILED:
     print(f"serve.py's output is in {log.name}")

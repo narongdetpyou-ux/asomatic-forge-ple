@@ -26,10 +26,10 @@ on:
         description: "Dev task ids, comma-separated (dev and preflight modes)"
         default: seismic-diaphragm-shear,footing-settlement-verification
       model:
-        description: "typhoon: test only, never for submission. gemma: the model in submission.yaml, through Google AI Studio"
+        description: "gpt-oss: gpt-oss-120b (a competition model) through OpenRouter. typhoon: test only. gemma: the model in submission.yaml, through Google AI Studio"
         type: choice
-        options: [typhoon, gemma]
-        default: typhoon
+        options: [gpt-oss, typhoon, gemma]
+        default: gpt-oss
   pull_request:
     types: [opened, synchronize, reopened, labeled]
     paths:
@@ -197,11 +197,11 @@ jobs:
           PY
 
   run:
-    name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || 'dev') }} (${{ inputs.model || 'typhoon' }})
+    name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || 'dev') }} (${{ inputs.model || 'gpt-oss' }})
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-      contains(fromJSON('["run-ple-dev", "run-ple-preflight"]'), github.event.label.name) &&
+      contains(fromJSON('["run-ple-dev", "run-ple-preflight", "run-ple-smoke"]'), github.event.label.name) &&
       github.event.pull_request.head.repo.full_name == github.repository)
     concurrency:
       group: ple-live-run
@@ -209,24 +209,29 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      # the run-ple-dev label starts a dev run, the run-ple-preflight label a preflight
+      # Labels: run-ple-dev starts the cycle's dev run, run-ple-preflight a
+      # capacity preflight, run-ple-smoke a 10-minute pipeline check on
+      # roof-deck-design (not a cycle task).
       MODE: ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || 'dev') }}
-      TASKS: ${{ inputs.tasks || 'seismic-diaphragm-shear,footing-settlement-verification' }}
-      # a run started by a label uses Typhoon
-      MODEL_CHOICE: ${{ inputs.model || 'typhoon' }}
+      TASKS: ${{ inputs.tasks || (github.event.label.name == 'run-ple-smoke' && 'roof-deck-design' || 'seismic-diaphragm-shear,footing-settlement-verification') }}
+      # a run started by a label uses gpt-oss-120b through OpenRouter
+      MODEL_CHOICE: ${{ inputs.model || 'gpt-oss' }}
       TYPHOON_MODEL: typhoon-v2.5-30b-a3b-instruct
       TYPHOON_BASE_URL: https://api.opentyphoon.ai/v1
-      # A Typhoon test run gives the harness 1 hour of the task's 6, so that it
-      # ends, and is graded, well within GitHub's 6-hour job limit.
-      TYPHOON_TIME_CAP_SEC: "3600"
+      # A test run gives the harness 1 hour of the task's 6 (10 minutes for the
+      # smoke check), so that it ends, and is graded, within GitHub's job limit.
+      RUN_TIME_CAP_SEC: ${{ github.event.label.name == 'run-ple-smoke' && '600' || '3600' }}
     steps:
       - name: Check that the secrets are set
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TYPHOON_API_KEY: ${{ secrets.TYPHOON_API_KEY_1 }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          if [ "$MODEL_CHOICE" = typhoon ]; then
+          if [ "$MODEL_CHOICE" = gpt-oss ]; then
+            test -n "$OPENROUTER_API_KEY" || { echo "::error::Add the repository secret OPENROUTER_API_KEY"; exit 1; }
+          elif [ "$MODEL_CHOICE" = typhoon ]; then
             test -n "$TYPHOON_API_KEY" || { echo "::error::Add the repository secret TYPHOON_API_KEY_1"; exit 1; }
           else
             test -n "$GEMINI_API_KEY" || { echo "::error::Add the repository secret GEMINI_API_KEY"; exit 1; }
@@ -270,6 +275,49 @@ jobs:
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets
+
+      - name: Check OpenRouter and switch this run to gpt-oss-120b
+        if: env.MODEL_CHOICE == 'gpt-oss'
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.request
+          from pathlib import Path
+
+          request = urllib.request.Request(
+              "https://openrouter.ai/api/v1/key",
+              headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+          )
+          with urllib.request.urlopen(request, timeout=60) as response:
+              data = json.load(response)["data"]
+          print(f"OpenRouter key: usage US${data['usage']:.4f}, limit {data['limit']},"
+                f" remaining {data['limit_remaining']}")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"OPENROUTER_USAGE_BEFORE={data['usage']}\n")
+
+          path = Path("entry/submission.yaml")
+          text, count = re.subn(
+              r"(?m)^model_api:.*$",
+              "# LOCAL RUN, switched by the PLE run workflow: gpt-oss-120b through a\n"
+              "# local proxy backed by OpenRouter\n"
+              "model_api: google-cloud/gpt-oss-120b",
+              path.read_text(),
+          )
+          if count != 1 or re.search(r"(?m)^env:", text):
+              raise SystemExit("::error::submission.yaml changed shape: update this step of the workflow")
+          path.write_text(
+              text.rstrip("\n")
+              + f'\nenv:\n  TIME_CAP_SEC: "{os.environ["RUN_TIME_CAP_SEC"]}"\n  TRACE: "1"\n'
+          )
+          PY
+          git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \
+            commit -qam "LOCAL RUN: gpt-oss-120b through OpenRouter, time-capped and traced"
+          git -C entry show --stat --format='%h %s' HEAD
+          (cd ple && uv run python -m kit validate ../entry)
 
       - name: Check the Typhoon API and switch this run to it (test only)
         if: env.MODEL_CHOICE == 'typhoon'
@@ -470,7 +518,7 @@ jobs:
               text.rstrip("\n")
               + f'\nenv:\n  MAX_OUTPUT_TOKENS: "{limit}"\n  REASONING_EFFORT: "{effort}"\n'
               + f'  RESULT_CHARS: "{result_chars}"\n  MAX_MESSAGES: "{max_messages}"\n'
-              + f'  TIME_CAP_SEC: "{os.environ["TYPHOON_TIME_CAP_SEC"]}"\n'
+              + f'  TIME_CAP_SEC: "{os.environ["RUN_TIME_CAP_SEC"]}"\n  TRACE: "1"\n'
           )
           PY
           git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \
@@ -622,6 +670,30 @@ jobs:
           done
           curl -sf http://localhost:4000/health/liveliness
 
+      - name: Start the model proxy (OpenRouter)
+        if: env.MODEL_CHOICE == 'gpt-oss'
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          key=$(openssl rand -hex 24)
+          echo "::add-mask::$key"
+          {
+            echo "MODEL_PROXY_KEY=$key"
+            echo "MODEL_PROXY_URL=http://localhost:4000"
+            # the leaderboard's judge model, called on OpenRouter directly
+            echo "JUDGE_BASE_URL=https://openrouter.ai/api/v1"
+            echo "JUDGE_MODEL=anthropic/claude-opus-5.5"
+          } >> "$GITHUB_ENV"
+          MODEL_PROXY_KEY="$key" nohup uv run --no-project --python 3.11 \
+            --with 'litellm[proxy]==1.90.0' litellm \
+            --config entry/tools/openrouter_proxy.yaml --host 0.0.0.0 --port 4000 \
+            > proxy.log 2>&1 &
+          for _ in $(seq 60); do
+            curl -sf http://localhost:4000/health/liveliness > /dev/null && break
+            sleep 5
+          done
+          curl -sf http://localhost:4000/health/liveliness
+
       - name: kit check
         if: env.MODE == 'check'
         working-directory: ple
@@ -630,8 +702,11 @@ jobs:
           MODEL_API_KEY: ${{ env.MODEL_CHOICE == 'typhoon' && secrets.TYPHOON_API_KEY_1 || '' }}
         run: uv run python -m kit check ../entry
 
-      # With Typhoon, the judge is Typhoon too: eval/run.py falls back to the
-      # entry's own model and key when no JUDGE_* or MODEL_PROXY_* is set.
+      # Judges: Claude Opus 5.5 on OpenRouter with gpt-oss; with Typhoon, Typhoon
+      # itself (eval/run.py falls back to the entry's own model when no JUDGE_*
+      # or MODEL_PROXY_* is set). The step passes when every task was graded:
+      # eval/run.py also exits 1 when an exported deliverable would score 0,
+      # which is an outcome of the run, not a failure of it.
       - name: Run the dev tasks
         if: env.MODE == 'dev'
         timeout-minutes: 330
@@ -639,7 +714,38 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           MODEL_API_KEY: ${{ env.MODEL_CHOICE == 'typhoon' && secrets.TYPHOON_API_KEY_1 || '' }}
-        run: uv run python eval/run.py ../entry --tasks "$TASKS" --trials 1 --attempts 1
+          JUDGE_API_KEY: ${{ env.MODEL_CHOICE == 'gpt-oss' && secrets.OPENROUTER_API_KEY || '' }}
+        run: |
+          ( while true; do
+              printf '%s %s %s %s\n' "$(date -u +%s)" "$(free -m | awk '/Mem:/{print $3}')" \
+                "$(free -m | awk '/Swap:/{print $3}')" "$(df -BM --output=used / | tail -n 1 | tr -dc 0-9)"
+              sleep 10
+            done ) > "$RUNNER_TEMP/resources.log" &
+          sampler=$!
+          status=0
+          uv run python eval/run.py ../entry --tasks "$TASKS" --trials 1 --attempts 1 || status=$?
+          kill "$sampler"
+          python3 - "$RUNNER_TEMP/resources.log" <<'PY'
+          import sys
+
+          rows = [list(map(int, line.split())) for line in open(sys.argv[1]) if len(line.split()) == 4]
+          start = rows[0][0]
+          print(f"samples: {len(rows)} over {(rows[-1][0] - start) / 60:.0f} min")
+          for name, column in (("RAM used", 1), ("swap used", 2), ("disk used", 3)):
+              peak = max(rows, key=lambda row: row[column])
+              print(f"peak {name}: {peak[column]} MiB at minute {(peak[0] - start) / 60:.1f}")
+          PY
+          python3 - "$(ls -td runs/*/ | head -n 1)results.json" "$status" <<'PY'
+          import json
+          import sys
+
+          result = json.load(open(sys.argv[1]))
+          print(f"eval/run.py exit status {sys.argv[2]}; every task graded: {result['complete']};"
+                f" judge: {result.get('judge_model')}; dataset commit: {result.get('tasks_revision') or 'not recorded'}")
+          if not result["complete"]:
+              print(f"::error::not graded: {', '.join(result['unmeasured'])}")
+              raise SystemExit(1)
+          PY
 
       # Builds and starts each task (MCP apps included) with a harness that calls
       # no model, and records peak RAM, swap and disk use every 10 s.
@@ -693,13 +799,14 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TYPHOON_API_KEY_1: ${{ secrets.TYPHOON_API_KEY_1 }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           python3 - <<'PY'
           import os
           from pathlib import Path
 
-          keys = ("GEMINI_API_KEY", "TYPHOON_API_KEY_1", "HF_TOKEN", "MODEL_PROXY_KEY")
+          keys = ("GEMINI_API_KEY", "TYPHOON_API_KEY_1", "OPENROUTER_API_KEY", "HF_TOKEN", "MODEL_PROXY_KEY")
           secrets = [os.environ[key].encode() for key in keys if os.environ.get(key)]
 
           def fail_walk(error):
@@ -735,7 +842,7 @@ jobs:
       # Only the harness's own error lines, read after the secrets were removed:
       # the uploaded results cannot be read from every device.
       - name: Show why the harness stopped
-        if: failure() && env.MODE == 'dev' && steps.redact.outcome == 'success'
+        if: always() && !cancelled() && env.MODE == 'dev' && steps.redact.outcome == 'success'
         run: |
           find ple/runs -path '*/agent/*' -type f \( -name serve.log -o -name '*.txt' \) | sort | while read -r log; do
             lines=$(grep -E '^harness error: |model call failed' "$log" | tail -n 3 | cut -c1-500)
@@ -745,15 +852,66 @@ jobs:
             fi
           done
 
-      - name: Upload the results
+      # The trajectory leaves the runner only encrypted: AES-256 with a random
+      # passphrase that is itself encrypted to tools/trace_key.pub.pem, whose
+      # private half stays with the reviewer. It is printed to this log for the
+      # reviewer and uploaded as the run's only result.
+      - name: Export the trajectory (encrypted)
+        if: always() && !cancelled() && steps.redact.outcome == 'success' && env.MODE != 'check'
+        run: |
+          run=$(ls -td ple/runs/*/ 2>/dev/null | head -n 1)
+          test -n "$run" || { echo "no run folder to export"; exit 0; }
+          stage="$RUNNER_TEMP/stage" bundle="$RUNNER_TEMP/bundle"
+          rm -rf "$stage" "$bundle" && mkdir -p "$stage/run" "$bundle"
+          (cd "$run" && find . -type f -size -5M \( -name results.json -o -name export.json -o -name result.json \
+            -o -path './artifacts/*' -o -path '*/agent/*' -o -path '*/verifier/*' \) -print0 \
+            | xargs -0 -r cp --parents -t "$stage/run")
+          for f in proxy.log "$RUNNER_TEMP/resources.log"; do if [ -f "$f" ]; then cp "$f" "$stage/"; fi; done
+          tar -czf "$RUNNER_TEMP/trace.tgz" -C "$stage" .
+          size=$(stat -c%s "$RUNNER_TEMP/trace.tgz")
+          digest=$(sha256sum "$RUNNER_TEMP/trace.tgz" | cut -c1-64)
+          echo "files: $(find "$stage" -type f | wc -l); bundle: $size bytes"
+          TRACE_PASS=$(openssl rand -hex 32)
+          export TRACE_PASS
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:TRACE_PASS \
+            -in "$RUNNER_TEMP/trace.tgz" -out "$bundle/trajectory.tgz.enc"
+          printf '%s' "$TRACE_PASS" | openssl pkeyutl -encrypt -pubin -inkey entry/tools/trace_key.pub.pem \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -out "$bundle/trajectory.key.enc"
+          echo "$digest" > "$bundle/trajectory.sha256"
+          echo "TRACE-BUNDLE-BEGIN $digest $size"
+          echo "TRACE-KEY $(base64 -w0 "$bundle/trajectory.key.enc")"
+          base64 -w0 "$bundle/trajectory.tgz.enc" | fold -w 3000 | sed 's/^/TRACE-DATA /'
+          echo
+          echo "TRACE-BUNDLE-END"
+          rm -rf "$stage" "$RUNNER_TEMP/trace.tgz"
+
+      - name: Report the OpenRouter spend
+        if: always() && env.MODEL_CHOICE == 'gpt-oss' && env.OPENROUTER_USAGE_BEFORE != ''
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          sleep 15
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          request = urllib.request.Request(
+              "https://openrouter.ai/api/v1/key",
+              headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+          )
+          with urllib.request.urlopen(request, timeout=60) as response:
+              data = json.load(response)["data"]
+          before = float(os.environ["OPENROUTER_USAGE_BEFORE"])
+          print(f"OpenRouter spend this run: US${data['usage'] - before:.4f}"
+                f" (usage US${before:.4f} -> US${data['usage']:.4f}; remaining {data['limit_remaining']})")
+          PY
+
+      - name: Upload the encrypted results
         if: always() && !cancelled() && steps.redact.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: ple-${{ env.MODE }}-${{ env.MODEL_CHOICE == 'typhoon' && 'typhoon-test-only' || 'gemma' }}-${{ github.run_number }}
-          path: |
-            ple/runs/
-            entry/artifacts/
-            proxy.log
+          name: ple-${{ env.MODE }}-${{ env.MODEL_CHOICE == 'typhoon' && 'typhoon-test-only' || env.MODEL_CHOICE }}-${{ github.run_number }}-encrypted
+          path: ${{ runner.temp }}/bundle/
           if-no-files-found: ignore
-          # kept for regrading later with another judge (eval/run.py --regrade)
           retention-days: 90

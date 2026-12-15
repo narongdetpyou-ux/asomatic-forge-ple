@@ -40,6 +40,7 @@ do not appear to change anything, and are told not to modify any file.
 """
 
 import asyncio
+import contextvars
 import json
 import os
 import re
@@ -108,6 +109,11 @@ TIME_CAP_SEC = float(os.environ.get("TIME_CAP_SEC") or 0)
 # PREFLIGHT_NOOP=1 (capacity checks only) connects to the task's MCP apps and
 # answers at once, without calling any model.
 PREFLIGHT_NOOP = os.environ.get("PREFLIGHT_NOOP") == "1"
+# TRACE=1 (test runs only) prints one JSON line per event to the harness's
+# output: stages, model calls, tool runs, errors and context changes, so that
+# the path a run took can be reviewed afterwards.
+TRACE = os.environ.get("TRACE") == "1"
+TRACE_CHARS = 1500  # characters of a message or tool result that an event keeps
 # the planner wraps up once it has used this share of the task's time
 PLAN_SHARE = 0.1
 # the worker wraps up when this share is left, to keep time for checking and
@@ -631,6 +637,35 @@ def find_mcp(mcp, query):
   return "\n\n".join(found)
 
 
+_SEAT = contextvars.ContextVar("seat", default="-")  # the seat being traced
+_TRACE_START = [time.monotonic()]  # reset when a task starts
+
+
+def clipped(value, limit=TRACE_CHARS):
+  """Returns `value` as text, cut to `limit` characters with a count of the rest."""
+  if isinstance(value, str):
+    text = value
+  else:
+    text = json.dumps(value, ensure_ascii=False, default=str)
+  return text if len(text) <= limit else f"{text[:limit]}...[{len(text) - limit} more]"
+
+
+def trace(event, **fields):
+  """Prints one trace event as a JSON line when TRACE=1; never raises."""
+  if not TRACE:
+    return
+  try:
+    record = {
+        "ev": event,
+        "t": round(time.monotonic() - _TRACE_START[0], 2),
+        "seat": _SEAT.get(),
+        **fields,
+    }
+    print("TRACE " + json.dumps(record, ensure_ascii=False, default=str), flush=True)
+  except Exception:  # a trace must never stop a run
+    pass
+
+
 async def run_tool(session, fn, mcp):
   """Executes a single tool call in the task container and returns its output.
 
@@ -874,6 +909,7 @@ async def shorten(session, messages):
         + "\n[... cut to save context; run the tool again if needed]"
     )
   await session.log(f"context full: cut {len(cut)} old tool results")
+  trace("shorten", cut=len(cut))
   return True
 
 
@@ -919,12 +955,13 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
   """
   mcp = mcp or {}
   # head: the start of an answer cut off at the output limit
-  nudges, head, waits = 0, "", iter(RETRY_WAITS)
+  nudges, head, waits, step = 0, "", iter(RETRY_WAITS), 0
   while True:
     left = session.time_left()  # None when the task has no time limit
     wrap_up = left is not None and left < until
     if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
       messages.append(dict(WRAP_UP))
+      trace("wrap_up", left_s=round(left))
     # A call still running when the wrap-up starts is stopped. The wrap-up call
     # itself gets at most WRAP_UP_SEC and stops at the time limit; if it takes
     # longer, the step returns head, its answer so far.
@@ -934,8 +971,11 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
       timeout = min(WRAP_UP_SEC, left)
     else:
       timeout = left - until
-    if fold(messages):
+    removed = fold(messages)
+    if removed:
+      trace("fold", removed=removed, messages=len(messages))
       await session.log(f"folded old steps to stay within {MAX_MESSAGES} messages")
+    step, began = step + 1, time.monotonic()
     try:
       reply = await asyncio.wait_for(
           client.chat.completions.create(
@@ -949,12 +989,17 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
           timeout,
       )
     except asyncio.TimeoutError:
+      trace("timeout", step=step, wrap_up=wrap_up)
       if wrap_up:
         return head
       continue
     except openai.APIError as exc:
+      trace("error", step=step, status=getattr(exc, "status_code", None),
+            message=clipped(str(exc), 400))
       if await recover(session, messages, exc, waits, until):
+        trace("retry", step=step)
         continue
+      trace("gave_up", step=step)
       raise
     waits = iter(RETRY_WAITS)
     if reply.usage:
@@ -969,6 +1014,26 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
         reply.choices[0].message,
         reply.choices[0].finish_reason == "length",
     )
+    if TRACE:
+      usage = reply.usage
+      details = getattr(usage, "prompt_tokens_details", None) if usage else None
+      trace(
+          "call",
+          step=step,
+          dur_s=round(time.monotonic() - began, 2),
+          messages=len(messages),
+          chars=sum(len(json.dumps(m, ensure_ascii=False, default=str)) for m in messages),
+          prompt_tokens=getattr(usage, "prompt_tokens", None),
+          completion_tokens=getattr(usage, "completion_tokens", None),
+          cached_tokens=getattr(details, "cached_tokens", None),
+          finish=reply.choices[0].finish_reason,
+          wrap_up=wrap_up,
+          content=clipped(message.content or ""),
+          tool_calls=[
+              {"name": c.function.name, "args": clipped(c.function.arguments or "", 400)}
+              for c in message.tool_calls or []
+          ],
+      )
     text = head + (message.content or "")
     if final and text:
       session.final_message = text
@@ -984,6 +1049,7 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
       if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
         return text
       nudges, head = nudges + 1, text
+      trace("nudge", step=step, cut=cut)
       messages.append({
           "role": "user",
           "content": (
@@ -999,7 +1065,17 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
+      started = time.monotonic()
       content = await run_tool(session, call["function"], mcp)
+      trace(
+          "tool",
+          step=step,
+          name=call["function"]["name"],
+          args=clipped(call["function"]["arguments"] or "", 400),
+          dur_s=round(time.monotonic() - started, 2),
+          result_chars=len(content),
+          result=clipped(content, 800),
+      )
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
@@ -1055,6 +1131,26 @@ def passed(verdict):
 
 
 async def solve(session):
+  """Runs the team on `session`, tracing the task's start and end (TRACE=1).
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+
+  Returns:
+    The final summary message from the worker.
+  """
+  _TRACE_START[0] = time.monotonic()
+  _SEAT.set("-")
+  try:
+    answer = await run_team(session)
+  except BaseException as exc:
+    trace("end", error=clipped(f"{type(exc).__name__}: {exc}", 400))
+    raise
+  trace("end", answer_chars=len(answer or ""))
+  return answer
+
+
+async def run_team(session):
   """Executes the planner, worker, and verifier loop for `session`.
 
   Args:
@@ -1071,6 +1167,9 @@ async def solve(session):
     cap = time.monotonic() + TIME_CAP_SEC
     session.deadline = cap if session.deadline is None else min(session.deadline, cap)
   total = session.time_left()
+  trace("start", model=MODEL, budget_s=total, time_cap_s=TIME_CAP_SEC,
+        max_output_tokens=MAX_OUTPUT_TOKENS, result_chars=RESULT_CHARS,
+        max_messages=MAX_MESSAGES, effort=EFFORT)
 
   def until(share):
     """Computes the remaining seconds when `share` of total task time is left.
@@ -1100,6 +1199,8 @@ async def solve(session):
   mcp = await connect_mcp(session)
   look_tools, look_mcp, look_note = toolset(READ_ONLY, mcp, read_only=True)
   work_tools, work_mcp, work_note = toolset(TOOLS, mcp, read_only=False)
+  _SEAT.set("planner")
+  trace("stage", mcp_tools=len(mcp))
   plan = await agent(
       session,
       conversation(PLANNER, session, task, mcp=look_note),
@@ -1111,6 +1212,9 @@ async def solve(session):
   named = disciplines(plan)
   notes = briefs(named)
   await session.log(f"disciplines: {', '.join(named)}")
+  trace("plan", chars=len(plan or ""), disciplines=named, text=clipped(plan or ""))
+  _SEAT.set("worker")
+  trace("stage")
   work = conversation(
       WORKER,
       session,
@@ -1121,9 +1225,13 @@ async def solve(session):
   summary = await agent(
       session, work, work_tools, until(CHECK_SHARE), final=True, mcp=work_mcp
   )
-  for _ in range(MAX_FIX_ROUNDS):
+  trace("summary", chars=len(summary or ""), text=clipped(summary or ""))
+  for check in range(1, MAX_FIX_ROUNDS + 1):
     if not time_for(until(CHECK_SHARE / 2)):
+      trace("skip_check", round=check, left_s=session.time_left())
       break
+    _SEAT.set("verifier")
+    trace("stage", round=check)
     review = (
         f"## Task\n{task}\n\n## Plan\n{plan}\n\n## The engineer's"
         f" summary\n{summary}"
@@ -1136,15 +1244,19 @@ async def solve(session):
         mcp=look_mcp,
     )
     await session.log(f"verifier: {verdict[:1000]}")
+    trace("verdict", round=check, passed=passed(verdict), text=clipped(verdict))
     if passed(verdict) or not time_for(WRAP_UP_SEC):
       break
     work.append({"role": "user", "content": FIX.format(verdict=verdict)})
+    _SEAT.set("fixer")
+    trace("stage", round=check)
     summary = (
         await agent(
             session, work, work_tools, WRAP_UP_SEC, final=True, mcp=work_mcp
         )
         or summary
     )
+    trace("summary", round=check, chars=len(summary or ""), text=clipped(summary or ""))
   return summary or session.final_message
 
 

@@ -1,0 +1,16 @@
+# Serves google-cloud/gpt-oss-120b's name for local test runs, backed by the
+# same open-weight model on OpenRouter (key: OPENROUTER_API_KEY). In Stage 2,
+# Google's evaluation proxy serves the model instead.
+model_list:
+  - model_name: gpt-oss-120b
+    litellm_params: &openrouter_gpt_oss
+      model: openrouter/openai/gpt-oss-120b
+      api_key: os.environ/OPENROUTER_API_KEY
+  - model_name: gpt-oss-120b-judge
+    litellm_params: *openrouter_gpt_oss
+litellm_settings:
+  drop_params: true
+  num_retries: 0
+  request_timeout: 1800
+general_settings:
+  master_key: os.environ/MODEL_PROXY_KEY
