@@ -1034,7 +1034,7 @@ jobs:
           done
 
       # The trajectory leaves the runner only encrypted: AES-256 with a random
-      # passphrase that is itself encrypted to tools/trace_key.pub.pem, whose
+      # passphrase that is itself encrypted to tools/trace_public_key.txt, whose
       # private half stays with the reviewer. It is printed to this log for the
       # reviewer and uploaded as the run's only result.
       - name: Export the trajectory (encrypted)
@@ -1056,7 +1056,7 @@ jobs:
           export TRACE_PASS
           openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:TRACE_PASS \
             -in "$RUNNER_TEMP/trace.tgz" -out "$bundle/trajectory.tgz.enc"
-          printf '%s' "$TRACE_PASS" | openssl pkeyutl -encrypt -pubin -inkey entry/tools/trace_key.pub.pem \
+          printf '%s' "$TRACE_PASS" | openssl pkeyutl -encrypt -pubin -inkey entry/tools/trace_public_key.txt \
             -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -out "$bundle/trajectory.key.enc"
           echo "$digest" > "$bundle/trajectory.sha256"
           echo "TRACE-BUNDLE-BEGIN $digest $size"
