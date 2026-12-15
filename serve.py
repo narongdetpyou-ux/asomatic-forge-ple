@@ -43,6 +43,7 @@ import asyncio
 import json
 import os
 import re
+import time
 
 import openai
 import taskbridge
@@ -101,6 +102,9 @@ MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 # breakpoints) so each turn reads the prior conversation from cache. Other
 # providers cache automatically without markers.
 CACHE_MARK = "claude" in MODEL.lower()
+# A test run can give the harness less time than the task allows, in seconds;
+# unset or 0 keeps the task's own limit. The shares below apply to the cap.
+TIME_CAP_SEC = float(os.environ.get("TIME_CAP_SEC") or 0)
 # the planner wraps up once it has used this share of the task's time
 PLAN_SHARE = 0.1
 # the worker wraps up when this share is left, to keep time for checking and
@@ -1056,6 +1060,9 @@ async def solve(session):
   Returns:
     The final summary message from the worker.
   """
+  if TIME_CAP_SEC > 0:  # every later time_left() counts down to the cap
+    cap = time.monotonic() + TIME_CAP_SEC
+    session.deadline = cap if session.deadline is None else min(session.deadline, cap)
   total = session.time_left()
 
   def until(share):

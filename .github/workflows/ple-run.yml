@@ -102,6 +102,9 @@ jobs:
       MODEL_CHOICE: ${{ inputs.model || 'typhoon' }}
       TYPHOON_MODEL: typhoon-v2.5-30b-a3b-instruct
       TYPHOON_BASE_URL: https://api.opentyphoon.ai/v1
+      # A Typhoon test run gives the harness 1 hour of the task's 6, so that it
+      # ends, and is graded, well within GitHub's 6-hour job limit.
+      TYPHOON_TIME_CAP_SEC: "3600"
     steps:
       - name: Check that the secrets are set
         env:
@@ -341,6 +344,7 @@ jobs:
               text.rstrip("\n")
               + f'\nenv:\n  MAX_OUTPUT_TOKENS: "{limit}"\n  REASONING_EFFORT: "{effort}"\n'
               + f'  RESULT_CHARS: "{result_chars}"\n  MAX_MESSAGES: "{max_messages}"\n'
+              + f'  TIME_CAP_SEC: "{os.environ["TYPHOON_TIME_CAP_SEC"]}"\n'
           )
           PY
           git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \
