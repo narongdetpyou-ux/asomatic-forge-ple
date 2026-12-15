@@ -181,11 +181,19 @@ jobs:
           window = None
           status, listing = call("/models")
           if status == 200:
-              served = {m.get("id"): m for m in listing.get("data", [])}
-              print("Typhoon models for this key:", ", ".join(sorted(m for m in served if m)))
-              if model not in served:
-                  stop(f"{model} is not in that list: change TYPHOON_MODEL in this workflow")
-              window = served[model].get("max_model_len")
+              # OpenAI answers {"data": [...]}; Typhoon answers the list itself
+              entries = listing.get("data") if isinstance(listing, dict) else listing
+              served = {}
+              for entry in entries if isinstance(entries, list) else []:
+                  if isinstance(entry, str):
+                      served[entry] = {}
+                  elif isinstance(entry, dict):
+                      served[str(entry.get("id") or entry.get("name") or entry.get("model"))] = entry
+              print("Typhoon models for this key:", ", ".join(sorted(served)) or json.dumps(listing)[:500])
+              if model in served:
+                  window = served[model].get("max_model_len") or served[model].get("context_length")
+              else:
+                  print(f"::warning::{model} is not in that list; the chat call below shows whether it works")
           else:
               print(f"::warning::GET /models answered HTTP {status}: {listing}")
           print("context window:", window or "not reported")
@@ -217,7 +225,10 @@ jobs:
               status, reply = call("/chat/completions", {**ask, "tool_choice": "auto"})
           if status != 200:
               stop(f"A chat call with a tool answered HTTP {status}: {reply}")
-          message = reply["choices"][0]["message"]
+          try:
+              message = reply["choices"][0]["message"]
+          except (KeyError, IndexError, TypeError):
+              stop(f"Unexpected chat answer: {json.dumps(reply)[:800]}")
           calls = message.get("tool_calls") or []
           if calls:
               print("tool call:", calls[0]["function"]["name"], calls[0]["function"]["arguments"])
