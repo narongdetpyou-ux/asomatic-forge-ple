@@ -64,7 +64,8 @@ WRAP_UP = {
     "role": "user",
     "content": "Time is up for this step. Stop and reply with your answer.",
 }
-RESULT_CHARS = 20_000  # a longer tool result loses its middle
+# a longer tool result loses its middle; lower it for a small context window
+RESULT_CHARS = int(os.environ.get("RESULT_CHARS", "20000"))
 # Seconds between retries once the SDK's own quick retries are exhausted.
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word a 400 saying the conversation no longer fits the context
@@ -74,6 +75,10 @@ CONTEXT_FULL = re.compile(
     r"|exceed[^.]{0,40}(token|context)",
     re.I,
 )
+# Typhoon's API answers any failure inside its model server, a full context
+# included, with this 400 alone. The conversation is shortened as for a full
+# context; with nothing left to cut, the call is retried as for a server error.
+OPAQUE_400 = re.compile(r"error occurred during model processing", re.I)
 CUT_KEEP = 1000  # characters a tool result keeps once the context is full
 # times in a row an empty or cut-off reply gets a "continue" before the run
 # stops
@@ -673,8 +678,9 @@ async def recover(session, messages, exc, waits, until):
 
   On a 400 context-overflow error, shortens the oldest tool results. On a rate
   limit, server error, or connection drop, sleeps for the next interval in
-  `RETRY_WAITS` (capped at the step's wrap-up deadline). Errors are logged
-  rather than added to the conversation.
+  `RETRY_WAITS` (capped at the step's wrap-up deadline). `OPAQUE_400` gets both,
+  shortening first. Errors are logged rather than added to the conversation,
+  and an error that ends the step is logged with the conversation's size.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -692,14 +698,19 @@ async def recover(session, messages, exc, waits, until):
       "generate_content_free_tier_requests" in message
       or "GenerateRequestsPerDayPerProjectPerModel-FreeTier" in message
   ):
-    return False  # A daily cap will not clear during a short retry backoff.
-  if status == 400 and CONTEXT_FULL.search(message):
-    return await shorten(session, messages)
+    # A daily cap will not clear during a short retry backoff.
+    return await give_up(session, messages, message)
+  opaque = status == 400 and bool(OPAQUE_400.search(message))
+  if status == 400 and (opaque or CONTEXT_FULL.search(message)):
+    if await shorten(session, messages):
+      return True
+    if not opaque:
+      return await give_up(session, messages, message)
   wait = next(waits, None)
   if wait is None or not (
-      status is None or status in (408, 409, 429) or status >= 500
+      opaque or status is None or status in (408, 409, 429) or status >= 500
   ):
-    return False
+    return await give_up(session, messages, message)
   left = session.time_left()
   if left is not None and left > until:
     wait = min(wait, left - until)
@@ -708,6 +719,25 @@ async def recover(session, messages, exc, waits, until):
   )
   await asyncio.sleep(wait)
   return True
+
+
+async def give_up(session, messages, message):
+  """Logs a model error that ends the step, and returns `False`.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    messages: The conversation the failed call sent.
+    message: The error's text.
+
+  Returns:
+    `False`, for `recover` to return.
+  """
+  size = sum(len(json.dumps(m, ensure_ascii=False, default=str)) for m in messages)
+  await session.log(
+      f"model call failed for good ({message[:300]}); the conversation has"
+      f" {len(messages)} messages, {size} characters"
+  )
+  return False
 
 
 async def shorten(session, messages):

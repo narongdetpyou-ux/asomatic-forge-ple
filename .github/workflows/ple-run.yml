@@ -290,7 +290,28 @@ jobs:
           if status != 200:
               print(f"::warning::tool_choice none answered HTTP {status}: {reply}")
 
-          print(f"MAX_OUTPUT_TOKENS={limit} REASONING_EFFORT={effort}")
+          # The largest prompt the API takes next to that output limit, when
+          # /models gives no context window; tool results are cut to fit it.
+          if isinstance(window, int):
+              fits = window - limit
+          else:
+              fits = 0
+              filler = "The quick brown fox jumps over the lazy dog. "  # about 10 tokens
+              for size in (6_000, 12_000, 24_000, 48_000, 96_000):
+                  status, reply = call("/chat/completions", {
+                      "model": model,
+                      "messages": [{"role": "user", "content": filler * (size // 10) + "Reply with OK."}],
+                      "max_completion_tokens": limit,
+                  })
+                  if status != 200:
+                      print(f"a prompt of about {size} tokens answered HTTP {status}: {str(reply)[:300]}")
+                      break
+                  fits = (reply.get("usage") or {}).get("prompt_tokens") or size
+                  print(f"a prompt of {fits} tokens fits")
+              if not fits:
+                  stop(f"Even a prompt of about 6000 tokens fails next to {limit} output tokens")
+          result_chars = max(2000, min(20_000, fits // 2))
+          print(f"MAX_OUTPUT_TOKENS={limit} REASONING_EFFORT={effort} RESULT_CHARS={result_chars}")
 
           path = Path("entry/submission.yaml")
           text, count = re.subn(
@@ -304,6 +325,7 @@ jobs:
           path.write_text(
               text.rstrip("\n")
               + f'\nenv:\n  MAX_OUTPUT_TOKENS: "{limit}"\n  REASONING_EFFORT: "{effort}"\n'
+              + f'  RESULT_CHARS: "{result_chars}"\n'
           )
           PY
           git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \
