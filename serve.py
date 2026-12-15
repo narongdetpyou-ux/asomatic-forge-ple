@@ -105,6 +105,9 @@ CACHE_MARK = "claude" in MODEL.lower()
 # A test run can give the harness less time than the task allows, in seconds;
 # unset or 0 keeps the task's own limit. The shares below apply to the cap.
 TIME_CAP_SEC = float(os.environ.get("TIME_CAP_SEC") or 0)
+# PREFLIGHT_NOOP=1 (capacity checks only) connects to the task's MCP apps and
+# answers at once, without calling any model.
+PREFLIGHT_NOOP = os.environ.get("PREFLIGHT_NOOP") == "1"
 # the planner wraps up once it has used this share of the task's time
 PLAN_SHARE = 0.1
 # the worker wraps up when this share is left, to keep time for checking and
@@ -1060,6 +1063,10 @@ async def solve(session):
   Returns:
     The final summary message from the worker.
   """
+  if PREFLIGHT_NOOP:
+    mcp = await connect_mcp(session)
+    await session.log(f"preflight: no model calls; {len(mcp)} MCP tools offered")
+    return "Preflight run for capacity checks: no work was done."
   if TIME_CAP_SEC > 0:  # every later time_left() counts down to the cap
     cap = time.monotonic() + TIME_CAP_SEC
     session.deadline = cap if session.deadline is None else min(session.deadline, cap)

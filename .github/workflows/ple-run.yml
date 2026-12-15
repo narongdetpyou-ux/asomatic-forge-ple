@@ -18,13 +18,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check: kit check only. dev: run the dev tasks below with one attempt each"
+        description: "check: kit check only. dev: run the dev tasks below with one attempt each. preflight: capacity checks, no harness model calls"
         type: choice
-        options: [check, dev]
+        options: [check, dev, preflight]
         default: check
       tasks:
-        description: "Dev task ids, comma-separated (dev mode only)"
-        default: roof-deck-design
+        description: "Dev task ids, comma-separated (dev and preflight modes)"
+        default: seismic-diaphragm-shear,footing-settlement-verification
       model:
         description: "typhoon: test only, never for submission. gemma: the model in submission.yaml, through Google AI Studio"
         type: choice
@@ -84,11 +84,11 @@ jobs:
           PY
 
   run:
-    name: PLE ${{ inputs.mode || 'dev' }} (${{ inputs.model || 'typhoon' }})
+    name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || 'dev') }} (${{ inputs.model || 'typhoon' }})
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-      github.event.label.name == 'run-ple-dev' &&
+      contains(fromJSON('["run-ple-dev", "run-ple-preflight"]'), github.event.label.name) &&
       github.event.pull_request.head.repo.full_name == github.repository)
     concurrency:
       group: ple-live-run
@@ -96,9 +96,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      MODE: ${{ inputs.mode || 'dev' }}
-      TASKS: ${{ inputs.tasks || 'roof-deck-design' }}
-      # a run started by the run-ple-dev label uses Typhoon
+      # the run-ple-dev label starts a dev run, the run-ple-preflight label a preflight
+      MODE: ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || 'dev') }}
+      TASKS: ${{ inputs.tasks || 'seismic-diaphragm-shear,footing-settlement-verification' }}
+      # a run started by a label uses Typhoon
       MODEL_CHOICE: ${{ inputs.model || 'typhoon' }}
       TYPHOON_MODEL: typhoon-v2.5-30b-a3b-instruct
       TYPHOON_BASE_URL: https://api.opentyphoon.ai/v1
@@ -118,6 +119,9 @@ jobs:
             test -n "$GEMINI_API_KEY" || { echo "::error::Add the repository secret GEMINI_API_KEY"; exit 1; }
           fi
           test -n "$HF_TOKEN" || { echo "::error::Add the repository secret HF_TOKEN"; exit 1; }
+          if [ "$MODE" = preflight ]; then
+            test -n "$GEMINI_API_KEY" || { echo "::error::The preflight needs GEMINI_API_KEY for its AI Studio checks"; exit 1; }
+          fi
 
       - uses: actions/checkout@v4
         with:
@@ -138,6 +142,15 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           docker system prune -af > /dev/null
           df -h /
+
+      # against out-of-memory kills from large task environments
+      - name: Add swap space
+        run: |
+          sudo fallocate -l 16G /swapfile-ple
+          sudo chmod 600 /swapfile-ple
+          sudo mkswap /swapfile-ple > /dev/null
+          sudo swapon /swapfile-ple
+          free -m
 
       - name: Install uv and Harbor
         run: |
@@ -352,6 +365,119 @@ jobs:
           git -C entry show --stat --format='%h %s' HEAD
           (cd ple && uv run python -m kit validate ../entry)
 
+      # Preflight: what Google AI Studio's free tier allows for Gemma 4 26B (the
+      # declared competition model) and whether Gemini 3.8 Flash answers as a
+      # judge. About 10 requests; nothing here calls the harness.
+      - name: Check Google AI Studio capacity (preflight)
+        if: env.MODE == 'preflight'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          key = os.environ["GEMINI_API_KEY"]
+          base = "https://generativelanguage.googleapis.com/v1beta"
+          GEMMA = "gemma-4-26b-a4b-it"
+          JUDGE = "gemini-3.8-flash"
+
+
+          def call(method, path, body=None, openai=False):
+              headers = {"Content-Type": "application/json"}
+              if openai:
+                  headers["Authorization"] = f"Bearer {key}"
+              else:
+                  headers["x-goog-api-key"] = key
+              request = urllib.request.Request(
+                  f"{base}/openai/{path}" if openai else f"{base}/{path}",
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers=headers,
+                  method=method,
+              )
+              began = time.monotonic()
+              try:
+                  with urllib.request.urlopen(request, timeout=300) as response:
+                      return response.status, json.load(response), time.monotonic() - began
+              except urllib.error.HTTPError as error:
+                  text = error.read().decode(errors="replace")
+                  try:
+                      return error.code, json.loads(text), time.monotonic() - began
+                  except ValueError:
+                      return error.code, text[:300], time.monotonic() - began
+
+
+          def quota(reply):
+              """The quota ids, values and retry delay that a Google API error names."""
+              if isinstance(reply, list) and reply:
+                  reply = reply[0]
+              error = reply.get("error", {}) if isinstance(reply, dict) else {}
+              found = []
+              for detail in error.get("details", []):
+                  for violation in detail.get("violations", []):
+                      if "quotaId" in violation:
+                          found.append(f'{violation["quotaId"]}={violation.get("quotaValue")}')
+                  if "retryDelay" in detail:
+                      found.append(f'retry after {detail["retryDelay"]}')
+              return "; ".join(found) or str(error.get("message", reply))[:300]
+
+
+          for name in (GEMMA, JUDGE):
+              status, info, _ = call("GET", f"models/{name}")
+              limits = f": input {info.get('inputTokenLimit')}, output {info.get('outputTokenLimit')} tokens" if status == 200 else ""
+              print(f"{name}: HTTP {status}{limits}")
+
+          filler = "The quick brown fox jumps over the lazy dog. "  # about 10 tokens
+
+
+          def ask(tokens):
+              return call("POST", f"models/{GEMMA}:generateContent", {
+                  "contents": [{"role": "user", "parts": [{"text": filler * (tokens // 10) + "Reply with OK."}]}],
+                  "generationConfig": {"maxOutputTokens": 16},
+              })
+
+
+          refused = False
+          for tokens in (1_000, 8_000, 30_000):
+              status, reply, sec = ask(tokens)
+              if status == 200:
+                  counted = (reply.get("usageMetadata") or {}).get("promptTokenCount")
+                  print(f"gemma, about {tokens} tokens: HTTP 200 in {sec:.1f} s ({counted} counted)")
+              else:
+                  print(f"gemma, about {tokens} tokens: HTTP {status} in {sec:.1f} s: {quota(reply)}")
+                  refused = True
+                  break
+          if not refused:
+              began = time.monotonic()
+              for n in range(1, 6):
+                  status, reply, sec = ask(20_000)
+                  note = "" if status == 200 else f": {quota(reply)}"
+                  print(f"gemma burst {n} of 5, about 20000 tokens: HTTP {status} in {sec:.1f} s,"
+                        f" {time.monotonic() - began:.0f} s into the burst{note}")
+                  if status != 200:
+                      break
+
+          status, reply, sec = call("POST", "chat/completions", {
+              "model": JUDGE,
+              "messages": [{"role": "user", "content": "Reply with OK."}],
+              "max_tokens": 5,
+          }, openai=True)
+          note = "" if status == 200 else f": {quota(reply)}"
+          print(f"judge {JUDGE} through the OpenAI-compatible endpoint: HTTP {status} in {sec:.1f} s{note}")
+          PY
+
+      - name: Make this run a no-model preflight
+        if: env.MODE == 'preflight'
+        run: |
+          grep -q '^env:' entry/submission.yaml || { echo "::error::The Typhoon switch did not run"; exit 1; }
+          printf '  PREFLIGHT_NOOP: "1"\n' >> entry/submission.yaml
+          git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \
+            commit -qam "PREFLIGHT ONLY: the harness calls no model"
+          tail -n 8 entry/submission.yaml
+
       - name: Verify the Google API model ID
         if: env.MODEL_CHOICE == 'gemma'
         env:
@@ -401,6 +527,39 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           MODEL_API_KEY: ${{ env.MODEL_CHOICE == 'typhoon' && secrets.TYPHOON_API_KEY_1 || '' }}
         run: uv run python eval/run.py ../entry --tasks "$TASKS" --trials 1 --attempts 1
+
+      # Builds and starts each task (MCP apps included) with a harness that calls
+      # no model, and records peak RAM, swap and disk use every 10 s.
+      - name: Run the capacity preflight
+        if: env.MODE == 'preflight'
+        timeout-minutes: 120
+        working-directory: ple
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_API_KEY: ${{ secrets.TYPHOON_API_KEY_1 }}
+        run: |
+          echo "cpus $(nproc); $(free -m | awk '/Mem:/{print "RAM " $2 " MiB"}'); $(free -m | awk '/Swap:/{print "swap " $2 " MiB"}'); disk free $(df -BG --output=avail / | tail -n 1 | tr -d ' ')"
+          ( while true; do
+              printf '%s %s %s %s\n' "$(date -u +%s)" "$(free -m | awk '/Mem:/{print $3}')" \
+                "$(free -m | awk '/Swap:/{print $3}')" "$(df -BM --output=used / | tail -n 1 | tr -dc 0-9)"
+              sleep 10
+            done ) > "$RUNNER_TEMP/resources.log" &
+          sampler=$!
+          status=0
+          uv run python eval/run.py ../entry --tasks "$TASKS" --trials 1 --attempts 1 || status=$?
+          kill "$sampler"
+          python3 - "$RUNNER_TEMP/resources.log" <<'PY'
+          import sys
+
+          rows = [list(map(int, line.split())) for line in open(sys.argv[1]) if len(line.split()) == 4]
+          start = rows[0][0]
+          print(f"samples: {len(rows)} over {(rows[-1][0] - start) / 60:.0f} min")
+          for name, column in (("RAM used", 1), ("swap used", 2), ("disk used", 3)):
+              peak = max(rows, key=lambda row: row[column])
+              print(f"peak {name}: {peak[column]} MiB at minute {(peak[0] - start) / 60:.1f}")
+          PY
+          docker system df
+          exit "$status"
 
       - name: Remove secrets from the files to upload
         id: redact
@@ -470,4 +629,5 @@ jobs:
             entry/artifacts/
             proxy.log
           if-no-files-found: ignore
-          retention-days: 14
+          # kept for regrading later with another judge (eval/run.py --regrade)
+          retention-days: 90
