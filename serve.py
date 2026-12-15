@@ -50,11 +50,13 @@ import taskbridge
 MODEL = os.environ["MODEL_NAME"]
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
-# overrides it.
+# overrides it; REASONING_EFFORT=off leaves the field out of each request, for
+# a model or server that does not take it.
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 EFFORT = os.environ.get("REASONING_EFFORT") or (
     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
 )
+REASONING = {} if EFFORT == "off" else {"reasoning_effort": EFFORT}
 # a fix round wraps up this long before the time limit, and a wrap-up call may
 # take as long
 WRAP_UP_SEC = 240
@@ -803,7 +805,7 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
               messages=marked(messages),
               tools=tools,
               tool_choice="none" if wrap_up else "auto",
-              reasoning_effort=EFFORT,
+              **REASONING,
               max_completion_tokens=MAX_OUTPUT_TOKENS,
           ),
           timeout,

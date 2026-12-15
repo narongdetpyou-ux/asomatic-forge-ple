@@ -1,9 +1,18 @@
 name: PLE run
 
-# Runs the official kit check or the chosen dev tasks on a
-# GitHub-hosted runner, with the model served from Google AI Studio through
-# tools/aistudio_proxy.yaml. Needs the repository secrets GEMINI_API_KEY and
-# HF_TOKEN. Results are uploaded as a workflow artifact; nothing is committed.
+# Runs the official kit check or the chosen dev tasks on a GitHub-hosted
+# runner, with one of two models:
+# - typhoon (TEST ONLY): Typhoon from SCB 10X through its OpenAI-compatible
+#   API, with the key in the repository secret TYPHOON_API_KEY_1. The runner
+#   switches submission.yaml to it for this run only, in a local commit that
+#   is never pushed. The competition accepts only google-cloud models, so the
+#   kit never reports such a run ready to submit, and its scores (judged by
+#   Typhoon as well) are not comparable to the leaderboard.
+# - gemma: the model declared in submission.yaml, served from Google AI Studio
+#   through tools/aistudio_proxy.yaml, with the key in the secret
+#   GEMINI_API_KEY.
+# Both need the secret HF_TOKEN. Results are uploaded as a workflow artifact;
+# nothing is committed to the repository.
 
 on:
   workflow_dispatch:
@@ -16,6 +25,11 @@ on:
       tasks:
         description: "Dev task ids, comma-separated (dev mode only)"
         default: roof-deck-design
+      model:
+        description: "typhoon: test only, never for submission. gemma: the model in submission.yaml, through Google AI Studio"
+        type: choice
+        options: [typhoon, gemma]
+        default: typhoon
   pull_request:
     types: [opened, synchronize, reopened, labeled]
     paths:
@@ -70,7 +84,7 @@ jobs:
           PY
 
   run:
-    name: PLE ${{ inputs.mode || 'dev' }}
+    name: PLE ${{ inputs.mode || 'dev' }} (${{ inputs.model || 'typhoon' }})
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
@@ -84,15 +98,22 @@ jobs:
     env:
       MODE: ${{ inputs.mode || 'dev' }}
       TASKS: ${{ inputs.tasks || 'roof-deck-design' }}
-      MODEL_PROXY_URL: http://localhost:4000
-      JUDGE_MODEL: gemma-4-26b
+      # a run started by the run-ple-dev label uses Typhoon
+      MODEL_CHOICE: ${{ inputs.model || 'typhoon' }}
+      TYPHOON_MODEL: typhoon-v2.5-30b-a3b-instruct
+      TYPHOON_BASE_URL: https://api.opentyphoon.ai/v1
     steps:
       - name: Check that the secrets are set
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TYPHOON_API_KEY: ${{ secrets.TYPHOON_API_KEY_1 }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          test -n "$GEMINI_API_KEY" || { echo "::error::Add the repository secret GEMINI_API_KEY"; exit 1; }
+          if [ "$MODEL_CHOICE" = typhoon ]; then
+            test -n "$TYPHOON_API_KEY" || { echo "::error::Add the repository secret TYPHOON_API_KEY_1"; exit 1; }
+          else
+            test -n "$GEMINI_API_KEY" || { echo "::error::Add the repository secret GEMINI_API_KEY"; exit 1; }
+          fi
           test -n "$HF_TOKEN" || { echo "::error::Add the repository secret HF_TOKEN"; exit 1; }
 
       - uses: actions/checkout@v4
@@ -121,7 +142,118 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets
 
+      - name: Check the Typhoon API and switch this run to it (test only)
+        if: env.MODEL_CHOICE == 'typhoon'
+        env:
+          MODEL_API_KEY: ${{ secrets.TYPHOON_API_KEY_1 }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          base = os.environ["TYPHOON_BASE_URL"]
+          model = os.environ["TYPHOON_MODEL"]
+          key = os.environ["MODEL_API_KEY"]
+
+
+          def stop(message):
+              print(f"::error::{message}")
+              raise SystemExit(1)
+
+
+          def call(path, body=None):
+              request = urllib.request.Request(
+                  base + path,
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=180) as response:
+                      return response.status, json.load(response)
+              except urllib.error.HTTPError as error:
+                  return error.code, error.read().decode(errors="replace")[:1500]
+
+
+          window = None
+          status, listing = call("/models")
+          if status == 200:
+              served = {m.get("id"): m for m in listing.get("data", [])}
+              print("Typhoon models for this key:", ", ".join(sorted(m for m in served if m)))
+              if model not in served:
+                  stop(f"{model} is not in that list: change TYPHOON_MODEL in this workflow")
+              window = served[model].get("max_model_len")
+          else:
+              print(f"::warning::GET /models answered HTTP {status}: {listing}")
+          print("context window:", window or "not reported")
+
+          # one small call with a tool, sent the way serve.py sends its calls
+          tool = {
+              "type": "function",
+              "function": {
+                  "name": "add",
+                  "description": "Add two numbers.",
+                  "parameters": {
+                      "type": "object",
+                      "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                      "required": ["a", "b"],
+                  },
+              },
+          }
+          ask = {
+              "model": model,
+              "messages": [{"role": "user", "content": "Use the add tool to add 2 and 3."}],
+              "tools": [tool],
+              "max_completion_tokens": 300,
+          }
+          effort = "high"
+          status, reply = call("/chat/completions", {**ask, "tool_choice": "auto", "reasoning_effort": effort})
+          if status == 400 and "reasoning" in str(reply).lower():
+              print("The API does not take reasoning_effort, so the harness leaves it out.")
+              effort = "off"
+              status, reply = call("/chat/completions", {**ask, "tool_choice": "auto"})
+          if status != 200:
+              stop(f"A chat call with a tool answered HTTP {status}: {reply}")
+          message = reply["choices"][0]["message"]
+          calls = message.get("tool_calls") or []
+          if calls:
+              print("tool call:", calls[0]["function"]["name"], calls[0]["function"]["arguments"])
+          else:
+              print("::warning::The model answered without calling the tool:", (message.get("content") or "")[:300])
+
+          # serve.py's wrap-up call near the time limit uses tool_choice none
+          extra = {} if effort == "off" else {"reasoning_effort": effort}
+          status, reply = call("/chat/completions", {**ask, "tool_choice": "none", **extra})
+          if status != 200:
+              print(f"::warning::tool_choice none answered HTTP {status}: {reply}")
+
+          limit = 8192 if not isinstance(window, int) else max(2048, min(16384, window // 4))
+          print(f"MAX_OUTPUT_TOKENS={limit} REASONING_EFFORT={effort}")
+
+          path = Path("entry/submission.yaml")
+          text, count = re.subn(
+              r"(?m)^model_api:.*$",
+              "# TEST ONLY, switched by the PLE run workflow: never submit this\n"
+              f"model_api: openai-compatible/{model}\nmodel_base_url: {base}",
+              path.read_text(),
+          )
+          if count != 1 or re.search(r"(?m)^env:", text):
+              stop("submission.yaml changed shape: update this step of the workflow")
+          path.write_text(
+              text.rstrip("\n")
+              + f'\nenv:\n  MAX_OUTPUT_TOKENS: "{limit}"\n  REASONING_EFFORT: "{effort}"\n'
+          )
+          PY
+          git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \
+            commit -qam "TEST ONLY: run with Typhoon, never submit this"
+          git -C entry show --stat --format='%h %s' HEAD
+          (cd ple && uv run python -m kit validate ../entry)
+
       - name: Verify the Google API model ID
+        if: env.MODEL_CHOICE == 'gemma'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
@@ -130,12 +262,17 @@ jobs:
             | python3 -c 'import json, sys; m = json.load(sys.stdin); assert m["name"] == "models/gemma-4-26b-a4b-it"; print(m["name"])'
 
       - name: Start the model proxy (Google AI Studio)
+        if: env.MODEL_CHOICE == 'gemma'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           key=$(openssl rand -hex 24)
           echo "::add-mask::$key"
-          echo "MODEL_PROXY_KEY=$key" >> "$GITHUB_ENV"
+          {
+            echo "MODEL_PROXY_KEY=$key"
+            echo "MODEL_PROXY_URL=http://localhost:4000"
+            echo "JUDGE_MODEL=gemma-4-26b"
+          } >> "$GITHUB_ENV"
           MODEL_PROXY_KEY="$key" nohup uv run --no-project --python 3.11 \
             --with 'litellm[proxy,google]==1.90.0' litellm \
             --config entry/tools/aistudio_proxy.yaml --host 0.0.0.0 --port 4000 \
@@ -151,14 +288,18 @@ jobs:
         working-directory: ple
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_API_KEY: ${{ env.MODEL_CHOICE == 'typhoon' && secrets.TYPHOON_API_KEY_1 || '' }}
         run: uv run python -m kit check ../entry
 
+      # With Typhoon, the judge is Typhoon too: eval/run.py falls back to the
+      # entry's own model and key when no JUDGE_* or MODEL_PROXY_* is set.
       - name: Run the dev tasks
         if: env.MODE == 'dev'
         timeout-minutes: 330
         working-directory: ple
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_API_KEY: ${{ env.MODEL_CHOICE == 'typhoon' && secrets.TYPHOON_API_KEY_1 || '' }}
         run: uv run python eval/run.py ../entry --tasks "$TASKS" --trials 1 --attempts 1
 
       - name: Remove secrets from the files to upload
@@ -166,13 +307,14 @@ jobs:
         if: always() && !cancelled()
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TYPHOON_API_KEY_1: ${{ secrets.TYPHOON_API_KEY_1 }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           python3 - <<'PY'
           import os
           from pathlib import Path
 
-          keys = ("GEMINI_API_KEY", "HF_TOKEN", "MODEL_PROXY_KEY")
+          keys = ("GEMINI_API_KEY", "TYPHOON_API_KEY_1", "HF_TOKEN", "MODEL_PROXY_KEY")
           secrets = [os.environ[key].encode() for key in keys if os.environ.get(key)]
 
           def fail_walk(error):
@@ -209,7 +351,7 @@ jobs:
         if: always() && !cancelled() && steps.redact.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: ple-${{ env.MODE }}-${{ github.run_number }}
+          name: ple-${{ env.MODE }}-${{ env.MODEL_CHOICE == 'typhoon' && 'typhoon-test-only' || 'gemma' }}-${{ github.run_number }}
           path: |
             ple/runs/
             entry/artifacts/

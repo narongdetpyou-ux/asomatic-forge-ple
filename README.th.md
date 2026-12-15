@@ -49,8 +49,13 @@ harness สำหรับการแข่ง Physical-Engineering's Last Exam
 
 workflow **PLE run** (`.github/workflows/ple-run.yml`) รันบนเครื่องของ GitHub ซึ่งฟรีสำหรับ repo สาธารณะ และเรียกโมเดล `gemma-4-26b-a4b-it` ด้วย key ของ AI Studio ผ่านตัวกลางใน `tools/aistudio_proxy.yaml` เอกสารของผู้จัดอนุญาตให้ใช้ตัวกลางแบบนี้ ถ้าตัวกลางใช้ชื่อโมเดลเดียวกับที่ผู้จัดกำหนด
 
-ก่อนรัน ต้องมีรหัสลับของ repo สองตัว ตั้งที่ Settings → Secrets and variables → Actions:
-- `GEMINI_API_KEY`: key ของ AI Studio
+ช่อง `model` ของ workflow เลือกโมเดลได้สองแบบ:
+- `typhoon` (ค่าเริ่มต้น และเป็นแบบที่การรันจาก label `run-ple-dev` ใช้): **ใช้ทดลองเท่านั้น** เรียก `typhoon-v2.5-30b-a3b-instruct` ของ SCB 10X ด้วยรหัสลับ `TYPHOON_API_KEY_1` เครื่องของ GitHub จะเปลี่ยน `submission.yaml` เป็น Typhoon เฉพาะรอบนั้น (commit ไว้ในเครื่องรัน ไม่ push กลับ repo) ก่อนเริ่มจะลองเรียก API หนึ่งครั้งพร้อมเครื่องมือ ถ้า key หรือชื่อโมเดลผิดจะหยุดทันทีพร้อมบอกสาเหตุ คะแนนที่ได้ใช้ Typhoon ตัดสินด้วย จึงเทียบกับกระดานคะแนนไม่ได้ และผลรอบนี้ส่งแข่งไม่ได้ เพราะการแข่งรับเฉพาะโมเดล `google-cloud/...`
+- `gemma`: โมเดลที่ประกาศใน `submission.yaml` ผ่าน AI Studio
+
+ก่อนรัน ต้องมีรหัสลับของ repo ตั้งที่ Settings → Secrets and variables → Actions:
+- `TYPHOON_API_KEY_1`: key ของ Typhoon (สำหรับ `typhoon`)
+- `GEMINI_API_KEY`: key ของ AI Studio (สำหรับ `gemma`)
 - `HF_TOKEN`: token ชนิด Read ของ Hugging Face หลังกดยอมรับเงื่อนไขของ [ชุดงาน](https://huggingface.co/datasets/google/physical-engineerings-last-exam)
 
 หลัง workflow เข้า `main` แล้ว รันจากมือถือหรือเบราว์เซอร์ได้:
@@ -58,7 +63,7 @@ workflow **PLE run** (`.github/workflows/ple-run.yml`) รันบนเคร�
 2. กด **Run workflow** แล้วเลือก branch `main`
 3. ช่อง `mode`: `check` รัน `kit check` ซึ่ง build และเรียกโมเดลใน smoke test / `dev` รันงานในช่อง `tasks` โดยตรง งานละหนึ่งครั้ง
 4. ช่อง `tasks`: ชื่องานคั่นด้วยจุลภาค เช่น `roof-deck-design`
-5. รอจนรันจบ แล้วโหลดผลจากหัวข้อ **Artifacts** ท้ายหน้าการรัน (`ple-<mode>-<เลขรอบ>`): `ple/runs/` มีคะแนนใน `results.json` และ log ส่วน `entry/artifacts/` มีไฟล์งาน
+5. รอจนรันจบ แล้วโหลดผลจากหัวข้อ **Artifacts** ท้ายหน้าการรัน (`ple-<mode>-typhoon-test-only-<เลขรอบ>` หรือ `ple-<mode>-gemma-<เลขรอบ>`): `ple/runs/` มีคะแนนใน `results.json` และ log ส่วน `entry/artifacts/` มีไฟล์งาน
 
 ข้อจำกัดของทางนี้:
 - เครื่องของ GitHub มี 4 CPU หน่วยความจำ 16 GB ดิสก์ว่างราว 14 GB (workflow ลบโปรแกรมที่ไม่ใช้ออกก่อนเพื่อเพิ่มพื้นที่) และรันได้ไม่เกิน 6 ชั่วโมงต่อครั้ง workflow จึงรันทีละงาน และหยุดงานที่ 330 นาทีเพื่อเหลือเวลาอัปโหลดผล
