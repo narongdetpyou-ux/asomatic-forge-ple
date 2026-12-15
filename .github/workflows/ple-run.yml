@@ -198,7 +198,10 @@ jobs:
               print(f"::warning::GET /models answered HTTP {status}: {listing}")
           print("context window:", window or "not reported")
 
-          # one small call with a tool, sent the way serve.py sends its calls
+          # Calls shaped like serve.py's: a tool, tool_choice, reasoning_effort
+          # and the output limit the harness will use; then the assistant turn
+          # sent back as returned (serve.py uses model_dump(exclude_none=True))
+          # with the tool's result, as in every step of the harness's loop.
           tool = {
               "type": "function",
               "function": {
@@ -211,18 +214,43 @@ jobs:
                   },
               },
           }
-          ask = {
-              "model": model,
-              "messages": [{"role": "user", "content": "Use the add tool to add 2 and 3."}],
-              "tools": [tool],
-              "max_completion_tokens": 300,
-          }
+          question = [{"role": "user", "content": "Use the add tool to add 2 and 3, then give the sum."}]
           effort = "high"
-          status, reply = call("/chat/completions", {**ask, "tool_choice": "auto", "reasoning_effort": effort})
-          if status == 400 and "reasoning" in str(reply).lower():
-              print("The API does not take reasoning_effort, so the harness leaves it out.")
-              effort = "off"
-              status, reply = call("/chat/completions", {**ask, "tool_choice": "auto"})
+          limit = 8192 if not isinstance(window, int) else max(2048, min(16384, window // 4))
+
+
+          def ask(messages, choice="auto"):
+              body = {
+                  "model": model,
+                  "messages": messages,
+                  "tools": [tool],
+                  "tool_choice": choice,
+                  "max_completion_tokens": limit,
+              }
+              if effort != "off":
+                  body["reasoning_effort"] = effort
+              return call("/chat/completions", body)
+
+
+          def without_none(value):
+              if isinstance(value, dict):
+                  return {k: without_none(v) for k, v in value.items() if v is not None}
+              if isinstance(value, list):
+                  return [without_none(v) for v in value]
+              return value
+
+
+          while True:
+              status, reply = ask(question)
+              said = str(reply).lower()
+              if status == 400 and effort != "off" and "reasoning" in said:
+                  print("The API does not take reasoning_effort, so the harness leaves it out.")
+                  effort = "off"
+              elif status == 400 and limit > 2048 and "token" in said:
+                  print(f"The API refuses {limit} output tokens: {reply}")
+                  limit //= 2
+              else:
+                  break
           if status != 200:
               stop(f"A chat call with a tool answered HTTP {status}: {reply}")
           try:
@@ -230,18 +258,38 @@ jobs:
           except (KeyError, IndexError, TypeError):
               stop(f"Unexpected chat answer: {json.dumps(reply)[:800]}")
           calls = message.get("tool_calls") or []
-          if calls:
-              print("tool call:", calls[0]["function"]["name"], calls[0]["function"]["arguments"])
-          else:
+          if not calls:
               print("::warning::The model answered without calling the tool:", (message.get("content") or "")[:300])
+          else:
+              print("tool call:", calls[0]["function"]["name"], calls[0]["function"]["arguments"])
+              results = [
+                  {"role": "tool", "tool_call_id": c.get("id", ""), "content": "5"} for c in calls
+              ]
+              status, reply = ask(question + [without_none(message)] + results)
+              if status != 200:
+                  plain = {
+                      "role": "assistant",
+                      "content": message.get("content") or "",
+                      "tool_calls": [
+                          {"id": c.get("id", ""), "type": "function", "function": c["function"]}
+                          for c in calls
+                      ],
+                  }
+                  plain_status, plain_reply = ask(question + [plain] + results)
+                  stop(
+                      f"Sending the tool result back answered HTTP {status}: {reply} || "
+                      + ("A plain assistant turn works: serve.py has to send that instead."
+                         if plain_status == 200
+                         else f"A plain assistant turn failed too: HTTP {plain_status}: {plain_reply}")
+                  )
+              answer = (reply.get("choices") or [{}])[0].get("message") or {}
+              print("answer after the tool result:", (answer.get("content") or "")[:200])
 
           # serve.py's wrap-up call near the time limit uses tool_choice none
-          extra = {} if effort == "off" else {"reasoning_effort": effort}
-          status, reply = call("/chat/completions", {**ask, "tool_choice": "none", **extra})
+          status, reply = ask(question, "none")
           if status != 200:
               print(f"::warning::tool_choice none answered HTTP {status}: {reply}")
 
-          limit = 8192 if not isinstance(window, int) else max(2048, min(16384, window // 4))
           print(f"MAX_OUTPUT_TOKENS={limit} REASONING_EFFORT={effort}")
 
           path = Path("entry/submission.yaml")
@@ -357,6 +405,19 @@ jobs:
                       changed += 1
           print(f"files with a secret removed: {changed}")
           PY
+
+      # Only the harness's own error lines, read after the secrets were removed:
+      # the uploaded results cannot be read from every device.
+      - name: Show why the harness stopped
+        if: failure() && env.MODE == 'dev' && steps.redact.outcome == 'success'
+        run: |
+          find ple/runs -path '*/agent/*' -type f \( -name serve.log -o -name '*.txt' \) | sort | while read -r log; do
+            lines=$(grep -E '^harness error: |model call failed' "$log" | tail -n 3 | cut -c1-500)
+            if [ -n "$lines" ]; then
+              echo "== ${log#ple/runs/}"
+              printf '%s\n' "$lines"
+            fi
+          done
 
       - name: Upload the results
         if: always() && !cancelled() && steps.redact.outcome == 'success'
