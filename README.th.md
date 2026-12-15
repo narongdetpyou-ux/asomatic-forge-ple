@@ -49,13 +49,20 @@ harness สำหรับการแข่ง Physical-Engineering's Last Exam
 
 workflow **PLE run** (`.github/workflows/ple-run.yml`) รันบนเครื่องของ GitHub ซึ่งฟรีสำหรับ repo สาธารณะ และเรียกโมเดล `gemma-4-26b-a4b-it` ด้วย key ของ AI Studio ผ่านตัวกลางใน `tools/aistudio_proxy.yaml` เอกสารของผู้จัดอนุญาตให้ใช้ตัวกลางแบบนี้ ถ้าตัวกลางใช้ชื่อโมเดลเดียวกับที่ผู้จัดกำหนด
 
-ช่อง `model` ของ workflow เลือกโมเดลได้สองแบบ:
-- `typhoon` (ค่าเริ่มต้น และเป็นแบบที่การรันจาก label `run-ple-dev` ใช้): **ใช้ทดลองเท่านั้น** เรียก `typhoon-v2.5-30b-a3b-instruct` ของ SCB 10X ด้วยรหัสลับ `TYPHOON_API_KEY_1` เครื่องของ GitHub จะเปลี่ยน `submission.yaml` เป็น Typhoon เฉพาะรอบนั้น (commit ไว้ในเครื่องรัน ไม่ push กลับ repo) ก่อนเริ่มจะลองเรียก API หนึ่งครั้งพร้อมเครื่องมือ ถ้า key หรือชื่อโมเดลผิดจะหยุดทันทีพร้อมบอกสาเหตุ รอบทดลองนี้ให้ harness ทำงานได้ 1 ชั่วโมง (`TIME_CAP_SEC`) แทน 6 ชั่วโมงของโจทย์ เพื่อให้จบและได้คะแนนก่อนเพดาน 6 ชั่วโมงของ GitHub คะแนนที่ได้ใช้ Typhoon ตัดสินด้วย จึงเทียบกับกระดานคะแนนไม่ได้ และผลรอบนี้ส่งแข่งไม่ได้ เพราะการแข่งรับเฉพาะโมเดล `google-cloud/...`
+ช่อง `model` ของ workflow เลือกโมเดลได้ดังนี้ (การรันจาก label ใช้ `auto`):
+- `auto` (ค่าเริ่มต้น): ใช้ `nvidia` ถ้ามีรหัสลับ `NVIDIA_API_KEY` ไม่เช่นนั้นใช้ `gpt-oss`
+- `nvidia`: gpt-oss-120b (โมเดลหนึ่งในรายการแข่ง) จากแคตตาล็อก API ฟรีของ NVIDIA (build.nvidia.com ใช้สำหรับพัฒนาและทดสอบ มีเพดานจำนวนคำขอต่อนาที) ผ่านตัวกลาง `tools/nvidia_proxy.yaml` ในชื่อ `google-cloud/gpt-oss-120b` คนตัดสินงานแบบ rubric เป็น gpt-oss-120b เอง เพราะแคตตาล็อกนี้ไม่มี Claude คะแนน rubric จึงไม่ใช่แบบเดียวกับกระดานคะแนน
+- `gpt-oss`: โมเดลเดียวกันผ่าน OpenRouter (`tools/openrouter_proxy.yaml` รหัสลับ `OPENROUTER_API_KEY`) ตัดสินด้วย Claude Opus 5.5 แบบเดียวกับกระดานคะแนน ทางนี้ต้องซื้อเครดิตของ OpenRouter ก่อน บัญชีที่ยังไม่เคยซื้อใช้ได้เพียงไม่กี่เซนต์ แล้ว OpenRouter จะปฏิเสธคำขอที่ใหญ่กว่านั้น
+- `typhoon`: **ใช้ทดลองเท่านั้น** เรียก `typhoon-v2.5-30b-a3b-instruct` ของ SCB 10X ด้วยรหัสลับ `TYPHOON_API_KEY_1` เครื่องของ GitHub จะเปลี่ยน `submission.yaml` เฉพาะรอบนั้น (commit ไว้ในเครื่องรัน ไม่ push กลับ repo) คะแนนที่ได้เทียบกับกระดานคะแนนไม่ได้ และส่งแข่งไม่ได้ เพราะการแข่งรับเฉพาะโมเดล `google-cloud/...`
 - `gemma`: โมเดลที่ประกาศใน `submission.yaml` ผ่าน AI Studio
 
+รอบทดลองให้ harness ทำงานได้ 1 ชั่วโมง (`TIME_CAP_SEC`) แทน 6 ชั่วโมงของโจทย์ เพื่อให้จบและได้คะแนนก่อนเพดาน 6 ชั่วโมงของ GitHub ระหว่างที่ API สั่งให้รอ (งบ in-flight ของ OpenRouter เต็ม หรือเกินเพดานคำขอต่อนาที) นาฬิกาของรอบทดลองจะหยุด (`PAUSE_MAX_SEC` รวมไม่เกิน 1 ชั่วโมง และไม่เกินเวลาของโจทย์เอง) เพื่อให้แต่ละขั้นได้เวลาทำงานเท่ากับตอนที่ไม่ถูกสั่งให้รอ การรันจาก label จะบันทึกเส้นทางของ harness (`TRACE=1`) แล้วส่งออกจากเครื่องรันแบบเข้ารหัสเท่านั้น
+
 ก่อนรัน ต้องมีรหัสลับของ repo ตั้งที่ Settings → Secrets and variables → Actions:
+- `NVIDIA_API_KEY`: key จาก build.nvidia.com (สำหรับ `nvidia`)
+- `OPENROUTER_API_KEY`: key ของ OpenRouter (สำหรับ `gpt-oss`)
 - `TYPHOON_API_KEY_1`: key ของ Typhoon (สำหรับ `typhoon`)
-- `GEMINI_API_KEY`: key ของ AI Studio (สำหรับ `gemma`)
+- `GEMINI_API_KEY`: key ของ AI Studio (สำหรับ `gemma` และการตรวจความจุ)
 - `HF_TOKEN`: token ชนิด Read ของ Hugging Face หลังกดยอมรับเงื่อนไขของ [ชุดงาน](https://huggingface.co/datasets/google/physical-engineerings-last-exam)
 
 หลัง workflow เข้า `main` แล้ว รันจากมือถือหรือเบราว์เซอร์ได้:

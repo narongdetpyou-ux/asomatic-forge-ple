@@ -13,7 +13,10 @@ segment, and reports per run:
   operator and a deliverable folder in the same command), share of repeated
   tool calls (same tool, same arguments).
 - C5 verification: the verifier's verdicts beside the score.
-- C6 robustness: model errors, retries, give-ups, and an end with an error.
+- C6 robustness: model errors, retries, give-ups, and an end with an error;
+  throttles (the model API's in-flight budget or rate limit) and their waits.
+  A wait during which serve.py stopped a test run's clock (PAUSE_MAX_SEC) is
+  left out of every time above, so that shares compare with an unthrottled run.
 - C8 cost: tokens and an estimate at the given prices.
 
 Usage:
@@ -73,7 +76,14 @@ def measure(events, task=None, run_dir=None, deliverables=None, scores=None,
   calls = [e for e in events if e["ev"] == "call"]
   tools = [e for e in events if e["ev"] == "tool"]
   stages = [e for e in events if e["ev"] == "stage"]
-  worker_start = next((e["t"] for e in stages if e["seat"] == "worker"), None)
+  throttles = [e for e in events if e["ev"] == "throttle"]
+  pauses = [(e["t"], e.get("wait_s") or 0) for e in throttles if e.get("paused")]
+
+  def active(t):
+    """Task time at trace time `t`, without the paused waits before it."""
+    return None if t is None else round(t - sum(w for at, w in pauses if at < t), 2)
+
+  worker_start = active(next((e["t"] for e in stages if e["seat"] == "worker"), None))
 
   seen, repeats = set(), 0
   for e in tools:
@@ -85,7 +95,7 @@ def measure(events, task=None, run_dir=None, deliverables=None, scores=None,
     return e.get("name") == "write_file" or (
         e.get("name") == "bash" and WRITE_HINT.search(e.get("args") or ""))
 
-  first_write = next((e["t"] for e in tools if writes(e)), None)
+  first_write = active(next((e["t"] for e in tools if writes(e)), None))
   first_deliverable = None
   if deliverables:
     # a folder deliverable, or the folder of a file deliverable (a shell often
@@ -102,7 +112,7 @@ def measure(events, task=None, run_dir=None, deliverables=None, scores=None,
         return any(str(path).startswith(r) for r in roots)
       return writes(e) and any(r in args for r in roots)
 
-    first_deliverable = next((e["t"] for e in tools if into_deliverable(e)), None)
+    first_deliverable = active(next((e["t"] for e in tools if into_deliverable(e)), None))
 
   by_seat = collections.defaultdict(float)
   for e in calls + tools:
@@ -119,7 +129,8 @@ def measure(events, task=None, run_dir=None, deliverables=None, scores=None,
       "model": start.get("model"),
       "C1_complete": bool(end) and bool(calls),
       "events": len(events),
-      "harness_s": end["t"] if end else (events[-1]["t"] if events else None),
+      "harness_s": active(end["t"] if end else (events[-1]["t"] if events else None)),
+      "wall_s": end["t"] if end else (events[-1]["t"] if events else None),
       "budget_s": round(budget, 1) if budget else None,
       "end_error": end.get("error") if end else "no end event",
       "calls": len(calls),
@@ -134,6 +145,9 @@ def measure(events, task=None, run_dir=None, deliverables=None, scores=None,
       "C6_errors": collections.Counter(str(e.get("status")) for e in errors),
       "C6_retries": sum(e["ev"] == "retry" for e in events),
       "C6_gave_up": sum(e["ev"] == "gave_up" for e in events),
+      "C6_throttles": collections.Counter(str(e.get("status")) for e in throttles),
+      "C6_throttle_wait_s": sum(e.get("wait_s") or 0 for e in throttles),
+      "C6_paused_s": sum(w for _, w in pauses),
       "context_events": collections.Counter(
           e["ev"] for e in events if e["ev"] in ("fold", "shorten", "nudge", "timeout", "wrap_up")),
       "C8_prompt_tokens": prompt,
@@ -183,13 +197,15 @@ def main(argv=None):
   if a.json:
     a.json.write_text(json.dumps(results, indent=2, default=str))
   print("| task | C1 complete | harness s | calls | tools | planner share | first write | "
-        "first deliverable | repeats | verdicts | errors | tokens in/out | est. US$ | score |")
-  print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+        "first deliverable | repeats | verdicts | errors | throttles (paused s) | tokens in/out |"
+        " est. US$ | score |")
+  print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
   for r in results:
     verdicts = " ".join("P" if v["passed"] else "G" for v in r["C5_verdicts"]) or "-"
     print(f"| {r['task'] or '-'} | {r['C1_complete']} | {r['harness_s']} | {r['calls']} | {r['tools']} |"
           f" {r['C4_planner_share']} | {r['C4_first_write_share']} | {r['C4_first_deliverable_share']} |"
           f" {r['C4_repeated_tool_share']} | {verdicts} | {dict(r['C6_errors']) or '-'} |"
+          f" {sum(r['C6_throttles'].values())} ({r['C6_paused_s']}) |"
           f" {r['C8_prompt_tokens']}/{r['C8_completion_tokens']} | {r['C8_cost_estimate_usd']} |"
           f" {r.get('score', '-')} |")
   return 0 if results and all(r["C1_complete"] for r in results) else 1

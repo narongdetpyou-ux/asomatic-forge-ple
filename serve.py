@@ -81,6 +81,24 @@ CONTEXT_FULL = re.compile(
 # included, with this 400 alone. The conversation is shortened as for a full
 # context; with nothing left to cut, the call is retried as for a server error.
 OPAQUE_400 = re.compile(r"error occurred during model processing", re.I)
+# OpenRouter holds the largest possible cost of each paid request until a short
+# while after it ends, and answers 402 when a new request's hold does not fit in
+# the account's in-flight budget (small for new or low-balance accounts). This
+# is not a lack of credit: it clears once the holds settle, after the answer's
+# Retry-After.
+IN_FLIGHT = re.compile(
+    r"in_flight_budget_exhausted|openrouter_in_flight_budget"
+    r"|given your current in-flight requests",
+    re.I,
+)
+RETRY_AFTER = re.compile(r"retry-after\W{1,6}(\d+)", re.I)
+IN_FLIGHT_WAIT = 120  # seconds, when the answer names no Retry-After
+# A test run (TIME_CAP_SEC) may stop its clock while it waits out that 402, for
+# up to this many seconds in all (unset or 0: waits count against the time
+# limit), so that its steps keep the working time they would have on a server
+# without the hold. The task's own time limit is never passed.
+PAUSE_MAX_SEC = float(os.environ.get("PAUSE_MAX_SEC") or 0)
+_PAUSE = {"used": 0.0, "hard": None}  # seconds paused; the task's own deadline
 CUT_KEEP = 1000  # characters a tool result keeps once the context is full
 # Most servers take any number of messages in a request; Typhoon's API takes
 # at most 50. With MAX_MESSAGES set (0: no limit), or once the API names its
@@ -732,8 +750,11 @@ async def recover(session, messages, exc, waits, until):
   On a 400 context-overflow error, shortens the oldest tool results. On a rate
   limit, server error, or connection drop, sleeps for the next interval in
   `RETRY_WAITS` (capped at the step's wrap-up deadline). `OPAQUE_400` gets both,
-  shortening first. Errors are logged rather than added to the conversation,
-  and an error that ends the step is logged with the conversation's size.
+  shortening first. OpenRouter's in-flight 402 (`IN_FLIGHT`) waits for its
+  Retry-After, however often it comes. A test run with `PAUSE_MAX_SEC` stops
+  its clock during in-flight and rate-limit waits (`pause`). Errors are logged
+  rather than added to the conversation, and an error that ends the step is
+  logged with the conversation's size.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -748,6 +769,21 @@ async def recover(session, messages, exc, waits, until):
   global MAX_MESSAGES
   status = getattr(exc, "status_code", None)  # None: no HTTP answer
   message = str(exc)
+  if status == 402 and IN_FLIGHT.search(message):
+    found = RETRY_AFTER.search(message)
+    wait = float(found.group(1)) if found else IN_FLIGHT_WAIT
+    paused = pause(session, wait)
+    left = session.time_left()
+    if not paused and left is not None and left > until:
+      wait = min(wait, left - until)
+    trace("throttle", status=402, wait_s=round(wait), paused=paused,
+          paused_total_s=round(_PAUSE["used"]))
+    await session.log(
+        f"the model API's in-flight budget is full; again in {wait:.0f} s"
+        + (" (the test run's clock is stopped meanwhile)" if paused else "")
+    )
+    await asyncio.sleep(wait)
+    return True
   if status in (403, 429) and (
       "generate_content_free_tier_requests" in message
       or "GenerateRequestsPerDayPerProjectPerModel-FreeTier" in message
@@ -774,13 +810,42 @@ async def recover(session, messages, exc, waits, until):
       opaque or status is None or status in (408, 409, 429) or status >= 500
   ):
     return await give_up(session, messages, message)
+  # a rate limit is the test server's, not the task's: a test run may stop
+  # its clock meanwhile, as for the in-flight budget
+  paused = status == 429 and pause(session, wait)
   left = session.time_left()
-  if left is not None and left > until:
+  if not paused and left is not None and left > until:
     wait = min(wait, left - until)
+  if paused:
+    trace("throttle", status=429, wait_s=round(wait), paused=True,
+          paused_total_s=round(_PAUSE["used"]))
   await session.log(
       f"model call failed ({str(exc)[:200]}); again in {wait:.0f} s"
+      + (" (the test run's clock is stopped meanwhile)" if paused else "")
   )
   await asyncio.sleep(wait)
+  return True
+
+
+def pause(session, wait):
+  """Moves a test run's deadline `wait` seconds later, if `PAUSE_MAX_SEC` allows.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    wait: Seconds the run is about to wait for the model API.
+
+  Returns:
+    Whether the deadline moved, so that the wait does not count.
+  """
+  if TIME_CAP_SEC <= 0 or PAUSE_MAX_SEC <= 0 or session.deadline is None:
+    return False
+  later = session.deadline + wait
+  if _PAUSE["used"] + wait > PAUSE_MAX_SEC or (
+      _PAUSE["hard"] is not None and later > _PAUSE["hard"]
+  ):
+    return False
+  session.deadline = later
+  _PAUSE["used"] += wait
   return True
 
 
@@ -1163,13 +1228,14 @@ async def run_team(session):
     mcp = await connect_mcp(session)
     await session.log(f"preflight: no model calls; {len(mcp)} MCP tools offered")
     return "Preflight run for capacity checks: no work was done."
+  _PAUSE["used"], _PAUSE["hard"] = 0.0, session.deadline
   if TIME_CAP_SEC > 0:  # every later time_left() counts down to the cap
     cap = time.monotonic() + TIME_CAP_SEC
     session.deadline = cap if session.deadline is None else min(session.deadline, cap)
   total = session.time_left()
   trace("start", model=MODEL, budget_s=total, time_cap_s=TIME_CAP_SEC,
         max_output_tokens=MAX_OUTPUT_TOKENS, result_chars=RESULT_CHARS,
-        max_messages=MAX_MESSAGES, effort=EFFORT)
+        max_messages=MAX_MESSAGES, effort=EFFORT, pause_max_s=PAUSE_MAX_SEC)
 
   def until(share):
     """Computes the remaining seconds when `share` of total task time is left.

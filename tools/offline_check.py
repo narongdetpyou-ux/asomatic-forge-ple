@@ -156,9 +156,15 @@ class Model:
     self.lock = threading.Lock()
     self.reset(None)
 
-  def reset(self, scenario):
+  def reset(self, scenario, failures=()):
     with self.lock:
       self.scenario, self.requests, self.rounds, self.count = scenario, [], 0, 0
+      # (status, body, headers) answered, in order, before any model reply
+      self.failures = list(failures)
+
+  def next_failure(self):
+    with self.lock:
+      return self.failures.pop(0) if self.failures else None
 
   def answer(self, body):
     messages = body["messages"]
@@ -213,8 +219,16 @@ def model_handler(model):
       if not self.path.endswith("/chat/completions"):
         self.send_error(404)
         return
-      data = json.dumps(model.answer(body)).encode()
-      self.send_response(200)
+      failure = model.next_failure()
+      status, headers = 200, {}
+      if failure:
+        status, answer, headers = failure
+      else:
+        answer = model.answer(body)
+      data = json.dumps(answer).encode()
+      self.send_response(status)
+      for name, value in headers.items():
+        self.send_header(name, value)
       self.send_header("Content-Type", "application/json")
       self.send_header("Content-Length", str(len(data)))
       self.end_headers()
@@ -584,8 +598,99 @@ async def scenarios(model, port):
     )
     check(model.rounds == 1, "**PASS** ends the checking after one round")
 
+  with tempfile.TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    model.reset("plain", [(402, IN_FLIGHT_BODY, {"Retry-After": "1"})])
+    final, logs = await evaluate(port, work, None, "Write out/memo.md.")
+    planner, worker, verifier = (model.seats(s) for s in DIRECTED)
+    print("-- OpenRouter's in-flight budget is full once --")
+    check(
+        final.get("final_message") == "Summary: out/memo.md"
+        and (len(planner), len(worker), len(verifier)) == (1, 2, 1),
+        "the run waits, retries and ends as without the 402",
+    )
+    check(
+        any("in-flight budget is full; again in 1 s" in line for line in logs),
+        "the wait follows the answer's Retry-After",
+    )
+
 
 DIRECTED = ("planner", "worker", "verifier")
+# OpenRouter's answer when a request's hold does not fit the in-flight budget
+IN_FLIGHT_BODY = {"error": {
+    "message": "This request would exceed your available credits given your"
+               " current in-flight requests. Retry after in-flight requests"
+               " settle, or add credits.",
+    "code": 402,
+    "metadata": {"reason": "in_flight_budget_exhausted",
+                 "limit_source": "openrouter_in_flight_budget",
+                 "headers": {"Retry-After": "1"}},
+}}
+
+
+async def throttle_checks(serve):
+  """Checks recover() on throttles: waits, and when a test run stops its clock."""
+
+  class Failed(Exception):
+
+    def __init__(self, status, text):
+      super().__init__(text)
+      self.status_code = status
+
+  class Session:
+    """The parts of a taskbridge.Session that recover() uses."""
+
+    def __init__(self, left):
+      self.deadline, self.lines = time.monotonic() + left, []
+
+    def time_left(self):
+      return self.deadline - time.monotonic()
+
+    async def log(self, text):
+      self.lines.append(text)
+
+  slept = []
+
+  async def no_sleep(seconds):
+    slept.append(seconds)
+
+  in_flight = "Error code: 402 - " + json.dumps({"error": {
+      **IN_FLIGHT_BODY["error"],
+      "metadata": {**IN_FLIGHT_BODY["error"]["metadata"], "headers": {"Retry-After": "120"}}}})
+  saved = serve.TIME_CAP_SEC, serve.PAUSE_MAX_SEC, serve.asyncio.sleep
+  serve.asyncio.sleep = no_sleep
+  try:
+    async def case(status, text, cap, pause_max, hard=10000.0):
+      serve.TIME_CAP_SEC, serve.PAUSE_MAX_SEC = cap, pause_max
+      session = Session(1000)
+      serve._PAUSE["used"], serve._PAUSE["hard"] = 0.0, session.deadline + hard
+      before, slept[:] = session.deadline, []
+      again = await serve.recover(
+          session, [], Failed(status, text), iter(serve.RETRY_WAITS), 100)
+      return again, round(session.deadline - before), list(slept), " ".join(session.lines)
+
+    again, moved, waits, log = await case(402, in_flight, 600, 300)
+    check(again and moved == 120 and waits == [120] and "clock is stopped" in log,
+          "in-flight 402: waits its Retry-After, the test run's clock stopped")
+    again, moved, waits, _ = await case(402, in_flight, 600, 100)
+    check(again and moved == 0 and waits == [120],
+          "past PAUSE_MAX_SEC the wait counts against the time limit")
+    again, moved, waits, _ = await case(402, in_flight, 0, 300)
+    check(again and moved == 0 and waits == [120], "without a test cap the clock runs on")
+    again, moved, _, _ = await case(402, in_flight, 600, 300, hard=60)
+    check(again and moved == 0, "the task's own time limit is never passed")
+    again, moved, waits, _ = await case(
+        402, "Error code: 402 - given your current in-flight requests", 600, 300)
+    check(again and waits == [serve.IN_FLIGHT_WAIT], "no Retry-After: waits IN_FLIGHT_WAIT")
+    again, moved, waits, _ = await case(429, "Error code: 429 - rate limited", 600, 300)
+    check(again and moved == serve.RETRY_WAITS[0] and waits == [serve.RETRY_WAITS[0]],
+          "429: the retry wait stops the test run's clock too")
+    again, _, waits, _ = await case(
+        402, "Error code: 402 - {'metadata': {'limit_source': 'openrouter_credits'}}", 600, 300)
+    check(not again and not waits, "a 402 for a balance that cannot pay ends the step")
+  finally:
+    serve.TIME_CAP_SEC, serve.PAUSE_MAX_SEC, serve.asyncio.sleep = saved
+    serve._PAUSE["used"], serve._PAUSE["hard"] = 0.0, None
 
 
 def unit_checks():
@@ -617,6 +722,8 @@ def unit_checks():
         serve.changes_things(spec) == expected,
         f"{spec['name']} changes things: {expected}",
     )
+  print("-- model API throttles --")
+  asyncio.run(throttle_checks(serve))
 
 
 def main():
