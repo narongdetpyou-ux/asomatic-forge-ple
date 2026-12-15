@@ -98,7 +98,102 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Check Google AI Studio (the Gemma key)
+        env:
+          GEMINI_API_KEY_GEMMA: ${{ secrets.GEMINI_API_KEY_GEMMA }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          key = os.environ.get("GEMINI_API_KEY_GEMMA", "")
+          if not key:
+              print("::notice::the GEMINI_API_KEY_GEMMA secret is not set: nothing to check")
+              raise SystemExit(0)
+          base = "https://generativelanguage.googleapis.com/v1beta"
+          GEMMA = "gemma-4-26b-a4b-it"
+          FLASH = "gemini-3.8-flash"
+
+
+          def call(method, path, body=None):
+              request = urllib.request.Request(
+                  f"{base}/{path}",
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                  method=method,
+              )
+              began = time.monotonic()
+              try:
+                  with urllib.request.urlopen(request, timeout=300) as response:
+                      return response.status, json.load(response), time.monotonic() - began
+              except urllib.error.HTTPError as error:
+                  text = error.read().decode(errors="replace")
+                  try:
+                      return error.code, json.loads(text), time.monotonic() - began
+                  except ValueError:
+                      return error.code, text[:300], time.monotonic() - began
+
+
+          def quota(reply):
+              """The quota ids, values and retry delay that a Google API error names."""
+              if isinstance(reply, list) and reply:
+                  reply = reply[0]
+              error = reply.get("error", {}) if isinstance(reply, dict) else {}
+              found = []
+              for detail in error.get("details", []):
+                  for violation in detail.get("violations", []):
+                      if "quotaId" in violation:
+                          found.append(f'{violation["quotaId"]}={violation.get("quotaValue")}')
+                  if "retryDelay" in detail:
+                      found.append(f'retry after {detail["retryDelay"]}')
+              return "; ".join(found) or str(error.get("message", reply))[:300]
+
+
+          status, listing, _ = call("GET", "models?pageSize=1000")
+          names = sorted(m["name"].split("/", 1)[1] for m in listing.get("models", [])) if status == 200 else []
+          print(f"models: HTTP {status}, {len(names)} listed")
+          print("  gemma:", [n for n in names if n.startswith("gemma-4")])
+          print("  gemini 3.8 / 4:", [n for n in names if n.startswith(("gemini-3.8", "gemini-4"))])
+          for name in (GEMMA, FLASH):
+              status, info, _ = call("GET", f"models/{name}")
+              limits = f": input {info.get('inputTokenLimit')}, output {info.get('outputTokenLimit')} tokens" if status == 200 else f": {quota(info)}"
+              print(f"{name}: HTTP {status}{limits}")
+
+          filler = "The quick brown fox jumps over the lazy dog. "  # about 10 tokens
+
+
+          def ask(model, tokens):
+              return call("POST", f"models/{model}:generateContent", {
+                  "contents": [{"role": "user", "parts": [{"text": filler * (tokens // 10) + "Reply with OK."}]}],
+                  "generationConfig": {"maxOutputTokens": 16},
+              })
+
+
+          # The free tier refused one 30,000-token Gemma request
+          # (GenerateContentInputTokensPerModelPerMinute-FreeTier=16000).
+          for tokens in (1_000, 8_000, 30_000, 60_000):
+              status, reply, sec = ask(GEMMA, tokens)
+              if status == 200:
+                  counted = (reply.get("usageMetadata") or {}).get("promptTokenCount")
+                  print(f"gemma, about {tokens} tokens: HTTP 200 in {sec:.1f} s ({counted} counted)")
+              else:
+                  print(f"gemma, about {tokens} tokens: HTTP {status} in {sec:.1f} s: {quota(reply)}")
+                  break
+              time.sleep(2)
+
+          # one paid model, small: does billing answer at all?
+          status, reply, sec = ask(FLASH, 200)
+          usage = (reply.get("usageMetadata") or {}) if status == 200 else {}
+          print(f"{FLASH}, about 200 tokens: HTTP {status} in {sec:.1f} s"
+                + (f" ({usage.get('promptTokenCount')} in, {usage.get('candidatesTokenCount')} out,"
+                   f" {usage.get('thoughtsTokenCount')} thinking)" if status == 200 else f": {quota(reply)}"))
+          PY
+
       - name: Check NVIDIA's API catalog
+        if: always()
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: |
