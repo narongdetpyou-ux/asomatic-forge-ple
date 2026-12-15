@@ -84,8 +84,10 @@ jobs:
           PY
 
   # The run-ple-probe label: checks the OpenRouter key without building any task.
-  # Lists the gpt-oss endpoints with their prices and makes one small call with a
-  # tool, only on an endpoint priced at zero.
+  # The owner approved spending its trial credit (2026-12-15). Reads the key's
+  # usage, lists the gpt-oss and Claude Opus endpoints with prices, then calls
+  # gpt-oss-120b the way serve.py does (a tool, the turn sent back with the
+  # tool's result, tool_choice none) and Claude Opus 5.5 once as a judge would.
   probe:
     name: PLE API probe (no task)
     if: >-
@@ -120,72 +122,78 @@ jobs:
               )
               began = time.monotonic()
               try:
-                  with urllib.request.urlopen(request, timeout=180) as response:
-                      limits = {k: v for k, v in response.headers.items() if k.lower().startswith("x-ratelimit")}
-                      return response.status, json.load(response), limits, time.monotonic() - began
+                  with urllib.request.urlopen(request, timeout=300) as response:
+                      return response.status, json.load(response), time.monotonic() - began
               except urllib.error.HTTPError as error:
-                  limits = {k: v for k, v in error.headers.items() if k.lower().startswith("x-ratelimit")}
                   text = error.read().decode(errors="replace")
                   try:
-                      return error.code, json.loads(text), limits, time.monotonic() - began
+                      return error.code, json.loads(text), time.monotonic() - began
                   except ValueError:
-                      return error.code, text[:300], limits, time.monotonic() - began
+                      return error.code, text[:300], time.monotonic() - began
 
 
-          for path in ("/key", "/auth/key"):
-              status, info, _, _ = call("GET", path)
-              if status == 200:
-                  data = info.get("data", info) if isinstance(info, dict) else {}
-                  fields = ("is_free_tier", "limit", "limit_remaining", "usage", "rate_limit")
-                  print("key:", json.dumps({k: data.get(k) for k in fields}))
-                  break
-          else:
-              print(f"key details: HTTP {status}")
+          def usage():
+              status, info, _ = call("GET", "/key")
+              data = info.get("data", {}) if status == 200 and isinstance(info, dict) else {}
+              return data.get("usage"), data
 
-          endpoints = {}
-          status, listing, _, _ = call("GET", "/models")
+
+          before, data = usage()
+          print("key:", json.dumps({k: data.get(k) for k in ("is_free_tier", "limit", "limit_remaining", "usage")}))
+          status, credits, _ = call("GET", "/credits")
+          print("credits:", json.dumps(credits.get("data") if status == 200 else f"HTTP {status}"))
+
+          listed = {}
+          status, listing, _ = call("GET", "/models")
           for model in listing.get("data", []) if status == 200 else []:
-              if model.get("id", "").startswith(("openai/gpt-oss-120b", "openai/gpt-oss-20b")):
+              mid = model.get("id", "")
+              if mid.startswith(("openai/gpt-oss-120b", "anthropic/claude-opus")):
                   price = model.get("pricing") or {}
-                  endpoints[model["id"]] = price
-                  print(f'{model["id"]}: context {model.get("context_length")},'
-                        f' price per token in {price.get("prompt")} out {price.get("completion")},'
-                        f' tools {"tools" in (model.get("supported_parameters") or [])}')
-          if status != 200:
-              print(f"model list: HTTP {status}")
-
-
-          def zero(price):
-              try:
-                  return float(price.get("prompt")) == 0 and float(price.get("completion")) == 0
-              except (TypeError, ValueError):
-                  return False
-
+                  listed[mid] = model
+                  print(f"{mid}: context {model.get('context_length')}, US$ per million tokens"
+                        f" in {float(price.get('prompt', 0)) * 1e6:g} out {float(price.get('completion', 0)) * 1e6:g}")
 
           tool = {"type": "function", "function": {
               "name": "add", "description": "Add two numbers.",
               "parameters": {"type": "object",
                              "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
                              "required": ["a", "b"]}}}
-          free = [m for m in ("openai/gpt-oss-120b:free", "openai/gpt-oss-120b") if zero(endpoints.get(m, {}))]
-          if not free:
-              print("::warning::no gpt-oss-120b endpoint is priced at zero, so no model call was made")
+          question = [{"role": "user", "content": "Use the add tool to add 2 and 3, then give the sum."}]
+          ask = {"model": "openai/gpt-oss-120b", "tools": [tool], "max_tokens": 2000,
+                 "reasoning": {"effort": "high"}}
+          status, reply, sec = call("POST", "/chat/completions", {**ask, "messages": question, "tool_choice": "auto"})
+          print(f"gpt-oss-120b with a tool: HTTP {status} in {sec:.1f} s")
+          if status != 200:
+              raise SystemExit(f"::error::answer: {json.dumps(reply)[:500]}")
+          message = reply["choices"][0]["message"]
+          calls = message.get("tool_calls") or []
+          print("  provider:", reply.get("provider"), "usage:", json.dumps(reply.get("usage")))
+          print("  tool call:", f'{calls[0]["function"]["name"]} {calls[0]["function"]["arguments"]}' if calls
+                else f"none; text: {(message.get('content') or '')[:200]}")
+          if calls:
+              turn = {k: v for k, v in message.items() if v is not None}
+              results = [{"role": "tool", "tool_call_id": c.get("id", ""), "content": "5"} for c in calls]
+              status, reply, sec = call("POST", "/chat/completions",
+                                        {**ask, "messages": question + [turn] + results, "tool_choice": "auto"})
+              answer = (reply.get("choices") or [{}])[0].get("message", {}).get("content") if status == 200 else json.dumps(reply)[:300]
+              print(f"  turn sent back with the tool's result: HTTP {status} in {sec:.1f} s: {(answer or '')[:150]}")
+          status, reply, sec = call("POST", "/chat/completions", {**ask, "messages": question, "tool_choice": "none"})
+          print(f"  tool_choice none: HTTP {status} in {sec:.1f} s")
+
+          judges = sorted(m for m in listed if m.startswith("anthropic/claude-opus-5.5") or m.startswith("anthropic/claude-opus-5-5"))
+          if not judges:
+              print("::warning::no Claude Opus 5.5 endpoint listed on OpenRouter")
           else:
-              status, reply, limits, sec = call("POST", "/chat/completions", {
-                  "model": free[0],
-                  "messages": [{"role": "user", "content": "Use the add tool to add 2 and 3."}],
-                  "tools": [tool],
-                  "max_tokens": 300,
-              })
-              print(f"{free[0]} call with a tool: HTTP {status} in {sec:.1f} s; rate-limit headers {limits}")
-              if status == 200:
-                  message = reply["choices"][0]["message"]
-                  calls = message.get("tool_calls") or []
-                  print("tool call:", calls[0]["function"]["name"], calls[0]["function"]["arguments"]
-                        if calls else f"none; text: {(message.get('content') or '')[:200]}")
-                  print("usage:", json.dumps(reply.get("usage")), "provider:", reply.get("provider"))
-              else:
-                  print("answer:", json.dumps(reply)[:400])
+              status, reply, sec = call("POST", "/chat/completions", {
+                  "model": judges[0], "max_tokens": 20,
+                  "messages": [{"role": "user", "content": "Reply with the single word OK."}]})
+              text = (reply.get("choices") or [{}])[0].get("message", {}).get("content") if status == 200 else json.dumps(reply)[:300]
+              print(f"judge {judges[0]}: HTTP {status} in {sec:.1f} s: {(text or '')[:80]}")
+
+          time.sleep(5)
+          after, _ = usage()
+          if before is not None and after is not None:
+              print(f"key usage: US${before:.6f} before, US${after:.6f} after, this probe US${after - before:.6f}")
           PY
 
   run:
