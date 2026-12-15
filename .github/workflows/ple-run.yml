@@ -140,6 +140,7 @@ jobs:
 
           before, data = usage()
           print("key:", json.dumps({k: data.get(k) for k in ("is_free_tier", "limit", "limit_remaining", "usage")}))
+          print("key budgets:", json.dumps({k: data.get(k) for k in ("budgets", "effective_budget", "free_model_daily_requests")}))
           status, credits, _ = call("GET", "/credits")
           print("credits:", json.dumps(credits.get("data") if status == 200 else f"HTTP {status}"))
 
@@ -189,6 +190,55 @@ jobs:
                   "messages": [{"role": "user", "content": "Reply with the single word OK."}]})
               text = (reply.get("choices") or [{}])[0].get("message", {}).get("content") if status == 200 else json.dumps(reply)[:300]
               print(f"judge {judges[0]}: HTTP {status} in {sec:.1f} s: {(text or '')[:80]}")
+
+          # The in-flight budget: OpenRouter holds each paid request's largest
+          # possible cost (input plus max_tokens at the endpoint's prices) and
+          # refuses a request whose hold does not fit. A one-word reply costs
+          # almost nothing, so raising max_tokens on it measures the largest
+          # hold the budget takes without spending it. A refused request is not
+          # sent to a provider and costs nothing.
+          if judges:
+              price = listed[judges[0]].get("pricing") or {}
+              out_price = float(price.get("completion", 0))
+              in_price = float(price.get("prompt", 0))
+
+              def hold(n):
+                  return n * out_price + 20 * in_price
+
+              def try_hold(n):
+                  status, reply, sec = call("POST", "/chat/completions", {
+                      "model": judges[0], "max_tokens": n,
+                      "messages": [{"role": "user", "content": "Reply with the single word OK."}]})
+                  meta = (reply.get("error") or {}).get("metadata") or {} if isinstance(reply, dict) else {}
+                  reason = meta.get("reason") or meta.get("limit_source") or ""
+                  if status != 200 and not reason:
+                      reason = json.dumps(reply)[:200]
+                  print(f"  hold US${hold(n):.4f} (max_tokens {n}): HTTP {status} {reason} in {sec:.1f} s")
+                  time.sleep(3)
+                  return status == 200, reason
+
+              print(f"in-flight budget, measured with {judges[0]}:")
+              fits, refused = 0, None
+              for n in (500, 1000, 2000, 3000, 4000, 6000, 8000, 12000, 16000, 24000, 32000, 48000, 64000):
+                  ok, reason = try_hold(n)
+                  if ok:
+                      fits = n
+                      continue
+                  refused = n
+                  break
+              if refused:
+                  for _ in range(4):
+                      middle = (fits + refused) // 2
+                      if middle in (fits, refused):
+                          break
+                      ok, _ = try_hold(middle)
+                      if ok:
+                          fits = middle
+                      else:
+                          refused = middle
+                  print(f"largest hold taken: US${hold(fits):.4f}; smallest refused: US${hold(refused):.4f}")
+              else:
+                  print(f"every hold up to US${hold(fits):.4f} was taken")
 
           time.sleep(5)
           after, _ = usage()
