@@ -311,7 +311,22 @@ jobs:
               if not fits:
                   stop(f"Even a prompt of about 6000 tokens fails next to {limit} output tokens")
           result_chars = max(2000, min(20_000, fits // 2))
-          print(f"MAX_OUTPUT_TOKENS={limit} REASONING_EFFORT={effort} RESULT_CHARS={result_chars}")
+
+          # Some APIs cap the messages in one request (Typhoon's at 50); serve.py
+          # folds its oldest steps into a note to stay within MAX_MESSAGES.
+          many = [
+              {"role": "user" if n % 2 == 0 else "assistant", "content": "ok"} for n in range(60)
+          ] + [{"role": "user", "content": "Reply with OK."}]
+          status, reply = call("/chat/completions", {"model": model, "messages": many, "max_completion_tokens": 20})
+          cap = re.search(r"at most (\d+) items", str(reply)) if status != 200 else None
+          max_messages = max(4, int(cap.group(1)) - 2) if cap else 0
+          if status != 200 and not cap:
+              print(f"::warning::61 messages answered HTTP {status}: {str(reply)[:300]}")
+          print("message limit:", cap.group(1) if cap else "none up to 61")
+          print(
+              f"MAX_OUTPUT_TOKENS={limit} REASONING_EFFORT={effort}"
+              f" RESULT_CHARS={result_chars} MAX_MESSAGES={max_messages}"
+          )
 
           path = Path("entry/submission.yaml")
           text, count = re.subn(
@@ -325,7 +340,7 @@ jobs:
           path.write_text(
               text.rstrip("\n")
               + f'\nenv:\n  MAX_OUTPUT_TOKENS: "{limit}"\n  REASONING_EFFORT: "{effort}"\n'
-              + f'  RESULT_CHARS: "{result_chars}"\n'
+              + f'  RESULT_CHARS: "{result_chars}"\n  MAX_MESSAGES: "{max_messages}"\n'
           )
           PY
           git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \

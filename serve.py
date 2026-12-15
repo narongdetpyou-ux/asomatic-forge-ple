@@ -80,6 +80,17 @@ CONTEXT_FULL = re.compile(
 # context; with nothing left to cut, the call is retried as for a server error.
 OPAQUE_400 = re.compile(r"error occurred during model processing", re.I)
 CUT_KEEP = 1000  # characters a tool result keeps once the context is full
+# Most servers take any number of messages in a request; Typhoon's API takes
+# at most 50. With MAX_MESSAGES set (0: no limit), or once the API names its
+# limit, the oldest steps are folded into one note so that a request fits.
+MAX_MESSAGES = int(os.environ.get("MAX_MESSAGES", "0"))
+TOO_MANY = re.compile(r"at most (\d+) items", re.I)
+FOLD_NOTE = (
+    "Earlier steps were removed to keep this conversation within the model"
+    " API's message limit. What they did (their results are gone; run a tool"
+    " again if you need its output):"
+)
+FOLD_CHARS = 6000  # the note keeps its newest lines within this length
 # times in a row an empty or cut-off reply gets a "continue" before the run
 # stops
 MAX_NUDGES = 3
@@ -692,6 +703,7 @@ async def recover(session, messages, exc, waits, until):
   Returns:
     `True` to retry the call, `False` to re-raise.
   """
+  global MAX_MESSAGES
   status = getattr(exc, "status_code", None)  # None: no HTTP answer
   message = str(exc)
   if status in (403, 429) and (
@@ -699,6 +711,15 @@ async def recover(session, messages, exc, waits, until):
       or "GenerateRequestsPerDayPerProjectPerModel-FreeTier" in message
   ):
     # A daily cap will not clear during a short retry backoff.
+    return await give_up(session, messages, message)
+  cap = TOO_MANY.search(message) if status == 422 and "messages" in message else None
+  if cap:  # the API names its message limit
+    limit = max(4, int(cap.group(1)) - 2)
+    if MAX_MESSAGES <= 0 or MAX_MESSAGES > limit:
+      MAX_MESSAGES = limit
+    if fold(messages):
+      await session.log(f"the API takes at most {cap.group(1)} messages: folded old steps")
+      return True
     return await give_up(session, messages, message)
   opaque = status == 400 and bool(OPAQUE_400.search(message))
   if status == 400 and (opaque or CONTEXT_FULL.search(message)):
@@ -738,6 +759,84 @@ async def give_up(session, messages, message):
       f" {len(messages)} messages, {size} characters"
   )
   return False
+
+
+def one_line(text, limit):
+  """Returns `text` on one line, cut to `limit` characters."""
+  text = " ".join(str(text).split())
+  return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def describe(message):
+  """Returns the note lines that stand for a folded message."""
+  role = message.get("role")
+  if role == "tool":
+    return []
+  content = message.get("content") or ""
+  if not isinstance(content, str):  # a list of content parts
+    content = " ".join(
+        str(part.get("text", "")) for part in content if isinstance(part, dict)
+    )
+  if role != "assistant":
+    return [f"- message: {one_line(content, 200)}"] if content.strip() else []
+  lines = [f"- you wrote: {one_line(content, 300)}"] if content.strip() else []
+  for call in message.get("tool_calls") or []:
+    fn = call.get("function") or {}
+    lines.append(
+        f"- you called {fn.get('name')} {one_line(fn.get('arguments') or '', 200)}"
+    )
+  return lines
+
+
+def fold(messages):
+  """Folds the oldest steps into one note while `messages` is over the limit.
+
+  Keeps the system prompt, the first user message and the latest step. A step
+  is an assistant turn with the tool results that answer it, or one other
+  message. The note is a user message right after the first one, and lists
+  the removed calls and replies.
+
+  Args:
+    messages: The conversation, modified in place.
+
+  Returns:
+    How many messages were removed.
+  """
+  if MAX_MESSAGES <= 0 or len(messages) <= MAX_MESSAGES:
+    return 0
+  start, lines = 2, []
+  if len(messages) > 2 and str(messages[2].get("content") or "").startswith(
+      FOLD_NOTE
+  ):
+    start, lines = 3, messages[2]["content"][len(FOLD_NOTE) :].split("\n")[1:]
+  steps, n = [], start
+  while n < len(messages):
+    end = n + 1
+    if messages[n].get("role") == "assistant" and messages[n].get("tool_calls"):
+      while end < len(messages) and messages[end].get("role") == "tool":
+        end += 1
+    steps.append((n, end))
+    n = end
+  target = MAX_MESSAGES if start == 3 else MAX_MESSAGES - 1  # room for the note
+  cut = start
+  for first, end in steps[:-1]:  # the latest step stays
+    if len(messages) - (cut - start) <= target:
+      break
+    for message in messages[first:end]:
+      lines.extend(describe(message))
+    cut = end
+  if cut == start:
+    return 0
+  body = "\n".join(lines)
+  if len(body) > FOLD_CHARS:
+    body = "- ...\n" + body[-FOLD_CHARS:].split("\n", 1)[-1]
+  del messages[start:cut]
+  note = {"role": "user", "content": f"{FOLD_NOTE}\n{body}"}
+  if start == 3:
+    messages[2] = note
+  else:
+    messages.insert(2, note)
+  return cut - start
 
 
 async def shorten(session, messages):
@@ -828,6 +927,8 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
       timeout = min(WRAP_UP_SEC, left)
     else:
       timeout = left - until
+    if fold(messages):
+      await session.log(f"folded old steps to stay within {MAX_MESSAGES} messages")
     try:
       reply = await asyncio.wait_for(
           client.chat.completions.create(
