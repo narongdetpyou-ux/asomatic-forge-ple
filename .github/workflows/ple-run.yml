@@ -31,6 +31,11 @@ on:
         type: choice
         options: [auto, aistudio, nvidia, gpt-oss, typhoon]
         default: auto
+      time_cap:
+        description: "Harness time per task in seconds (study AF-PLE-S01, the budget sweep; the entry uses 1200)"
+        type: choice
+        options: ["1200", "300", "600", "2400", "4800"]
+        default: "1200"
       judge:
         description: "model: the run's own model judges (gpt-oss runs: Claude Opus 5.5 on OpenRouter). opus: Claude Opus 5.5, the leaderboard's judge, on OpenRouter for aistudio runs too (needs OpenRouter credit)"
         type: choice
@@ -471,7 +476,7 @@ jobs:
       # smoke check). Cycle AF-PLE-C01 sizes it to the owner's US$10 credit: on
       # Gemini 3.8 Flash each call resends the whole stage so far, so a task
       # costs about US$2.5 at 20 minutes but about US$15-19 at 1 hour.
-      RUN_TIME_CAP_SEC: ${{ github.event.label.name == 'run-ple-smoke' && '300' || '1200' }}
+      RUN_TIME_CAP_SEC: ${{ github.event.label.name == 'run-ple-smoke' && '300' || inputs.time_cap || '1200' }}
       # Waits for the model API's throttles (OpenRouter's in-flight budget, rate
       # limits) do not count against that hour, for up to this long in all.
       RUN_PAUSE_MAX_SEC: ${{ github.event.label.name == 'run-ple-smoke' && '600' || '3600' }}
