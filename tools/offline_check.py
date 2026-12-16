@@ -608,6 +608,10 @@ async def scenarios(model, port):
         "the fix round rewrote the deliverable",
     )
     check(
+        "changed no deliverable" not in final.get("final_message", ""),
+        "a fix round that changed the deliverable keeps its own summary (R12)",
+    )
+    check(
         all(tool_names(b) == look for b in planner + verifier),
         "planner and verifier get only read-only tools",
     )
@@ -842,8 +846,13 @@ async def scenarios(model, port):
     notes = [x for b in worker for x in b["messages"]
              if x["role"] == "tool" and MIDWAY_TEXT in text_of(x)]
     check(
-        notes and "out/memo.md" in text_of(notes[0]),
-        "the check halfway names the unwritten deliverable in a tool result",
+        notes and "out/memo.md" in text_of(notes[0]) and "smallest valid version" in text_of(notes[0]),
+        "the check halfway names the unwritten deliverable and asks for the smallest valid version (R13)",
+    )
+    check(
+        all(text_of(m).startswith("Note from the harness: these Python modules do not import")
+            for m in firsts),
+        "each seat's first message starts with the modules that do not import (R5)",
     )
     check(
         (work / "out/memo.md").is_file()
@@ -907,9 +916,10 @@ async def scenarios(model, port):
     started = sum(len(b["messages"]) == 2 for b in verifier)  # a fresh check
     check(started == 2 and len(asked) == 2,
           "each empty verdict leads to a self-check round, not a pass")
+    message = final.get("final_message", "")
     check(
-        final.get("final_message", "").startswith("Summary v3"),
-        "the answer is the summary after the last self-check",
+        message.startswith("Summary v1") and "changed no deliverable" in message,
+        "rounds that write nothing keep the summary from before them, and the answer says so (R12)",
     )
 
 
@@ -1079,6 +1089,13 @@ async def agent_checks(serve):
   )
   text, requests, _, _ = await run([(0, reply("")), (0, reply(""))], 10, 20)
   check(text == "" and len(requests) == 2, "and only once")
+  stray = reply("I will now fix it.", calls=[("bash", {"command": "true"})])
+  text, requests, writes, messages = await run([(0, stray), (0, reply("Summary"))], 10, 20)
+  check(
+      text == "Summary" and len(requests) == 2 and not writes
+      and text_of(requests[1]["messages"][-1]) == serve.WRAP_UP_NO_TOOLS["content"],
+      "a tool call returned to a wrap-up without tools is not run, and the text is asked again (R12)",
+  )
   refused = openai.BadRequestError(
       "Error code: 400 - Requests which include tool_use or tool_result blocks must define tools.",
       response=httpx.Response(400, request=httpx.Request("POST", "http://x")), body=None)
@@ -1176,9 +1193,14 @@ def main():
     kinds = {e.get("ev") for e in events}
     check(events and all(isinstance(e.get("t"), (int, float)) for e in events),
           "TRACE=1 prints one JSON event per line")
-    wanted = {"start", "probe", "stage", "call", "tool", "plan", "summary", "verdict",
-              "deliverables", "midway", "end"}
+    wanted = {"start", "probe", "prompt", "stage", "call", "tool", "plan", "summary", "verdict",
+              "deliverables", "midway", "round_print", "unchanged_round", "skip_fix", "end"}
     check(wanted <= kinds, f"the trace has every kind of event (missing: {sorted(wanted - kinds)})")
+    prompts = [e for e in events if e.get("ev") == "prompt"]
+    check(prompts and all(e.get("env") and e.get("note") and e.get("env_hash") for e in prompts),
+          f"every seat's first message carries the probe and its note ({len(prompts)} prompts) (K5)")
+    plans = [e for e in events if e.get("ev") == "plan"]
+    check(plans and all(isinstance(e.get("words"), int) for e in plans), "the plan event counts words (K5)")
     print(f"the trace is in {log.name}")
   print(f"\n{len(FAILED)} failed" if FAILED else "\nall checks passed")
   if FAILED:

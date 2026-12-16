@@ -41,6 +41,7 @@ do not appear to change anything, and are told not to modify any file.
 
 import asyncio
 import contextvars
+import hashlib
 import json
 import os
 import posixpath
@@ -78,6 +79,13 @@ WRAP_UP_AGAIN = {
     "content": (
         "Time is up for this step, and your last reply was empty. Reply now with"
         " your answer as text; no tools are available."
+    ),
+}
+WRAP_UP_NO_TOOLS = {
+    "role": "user",
+    "content": (
+        "No tools are available now, so that tool call did not run. Reply now with"
+        " your answer as text."
     ),
 }
 REASK_MIN_SEC = 5
@@ -332,19 +340,27 @@ the parts you have), one file per call, then improve it only if time allows. If 
 correct the summary instead. Then reply with your full summary."""
 # R9 (cycle AF-PLE-C03): the harness's check halfway through the worker's time,
 # added to the tool result that crosses the midpoint
-MIDWAY = """[The harness checked the plan's deliverables halfway through your time: {missing} not written yet. Write a \
-first complete version of each now at its exact path, then improve it.]"""
+MIDWAY = """[The harness checked the plan's deliverables halfway through your time: {missing} not written yet. Write the \
+smallest valid version of each now at its exact path (the right format, with the parts you have), then improve it.]"""
 # R10: an empty verdict is no verdict, never PASS; with time for a fix round
 # the engineer checks its own work instead
 SELF_CHECK = """The independent check gave no verdict, so check your own work: open each deliverable again, compare it \
-with every part the task asks for and with each HARD requirement, and fix what is missing or wrong. Update the files \
-in place, open them again to check, then reply with your updated summary."""
+with every part the task asks for and with each HARD requirement, and fix what is missing or wrong, writing the \
+smallest correct change into the deliverable first. Open each changed file again to check it, then reply with your \
+updated summary."""
+# R12 (cycle AF-PLE-C04): a round that changes no deliverable keeps the summary
+# from before it, and the answer says so in this line
+UNCHANGED = (
+    "Note from the harness: the fix round after the independent check changed no"
+    " deliverable, so the summary above is the one from before that round."
+)
 
 FIX = """An independent checker opened your files and found these gaps:
 {verdict}
 
-Fix every [HOLD] item first, then the [NEED_INFO] items, then [REVIEW] if time allows. Update the files in place, \
-open them again to check, then reply with your updated summary."""
+Time is short. In your first call, write the smallest correct change for the most serious [HOLD] item into the \
+deliverable itself; then the other items in order: [HOLD], then [NEED_INFO], then [REVIEW] if time allows. Open each \
+changed file again to check it, then reply with your updated summary."""
 
 MCP_DIRECT = """
 
@@ -974,6 +990,23 @@ async def check_deliverables(session, declared, summary, at, start=None):
   return items
 
 
+async def deliverables_print(session, declared):
+  """A short digest of the declared deliverables' files: path, size and mtime.
+
+  Two equal digests mean that a round changed no deliverable (cycle
+  AF-PLE-C04, R12). None when nothing is declared or the command fails.
+  """
+  if not declared:
+    return None
+  paths = " ".join(shlex.quote(p) for p in declared)
+  out = await harness_exec(
+      session,
+      f"find {paths} -type f -printf '%p %s %T@\\n' 2>/dev/null | sort | sha256sum | cut -c1-16",
+  )
+  out = out.strip()
+  return out if re.fullmatch(r"[0-9a-f]{16}", out) else None
+
+
 def listing_block(items):
   """Formats a deliverables check for the verifier and for the answer."""
   if not items:
@@ -991,24 +1024,31 @@ async def probe(session):
     session: Active `taskbridge.Session` for the task.
 
   Returns:
-    `(start, block)`: the container's clock at the start in whole seconds (or
-    None), and the probe's output as a section for the seats' first messages
-    (empty if the probe failed).
+    `(start, block, note)`: the container's clock at the start in whole seconds
+    (or None), the probe's output as a section for the seats' first messages
+    (empty if the probe failed), and a one-line note naming the Python modules
+    that do not import, for the top of those messages (cycle AF-PLE-C04).
   """
   out = await harness_exec(session, PROBE)
   found = re.search(r"^start_epoch (\d+)\s*$", out, re.M)
   start = int(found.group(1)) if found else None
   if out.startswith("error:"):
     trace("probe", start_epoch=start, chars=0, error=clipped(out, 400))
-    return start, ""
+    return start, "", ""
   body = "\n".join(
       line for line in out.splitlines() if not line.startswith("start_epoch ")
   ).strip()
   if len(body) > PROBE_CHARS:
     body = body[:PROBE_CHARS] + "\n[...]"
   block = f"## Environment (the harness's probe at the start)\n{body}"
-  trace("probe", start_epoch=start, chars=len(block), text=clipped(block))
-  return start, block
+  absent = re.search(r"^python modules that do not:[ \t]*(\S.*)$", body, re.M)
+  note = (
+      f"Note from the harness: these Python modules do not import here: {absent.group(1).strip()}."
+      " Use the ones that do (see the environment section)."
+      if absent else ""
+  )
+  trace("probe", start_epoch=start, chars=len(block), absent=bool(note), text=clipped(block))
+  return start, block, note
 
 
 async def recover(session, messages, exc, waits, until):
@@ -1403,15 +1443,22 @@ async def agent(session, messages, tools, until, final=False, mcp=None, grace=0,
         # a fix round, or the request to go on after a cut-off reply, continues
         # from this answer
         messages.append(turn)
+      # R12 (cycle AF-PLE-C04): a tool call returned to a request without tools
+      # cannot run; it is traced, and the answer is asked for again as text
+      dropped = [c.function.name for c in message.tool_calls or []] if wrap_up else []
+      if dropped:
+        trace("dropped_calls", step=step, names=dropped)
       now = session.time_left()
-      if wrap_up and not text.strip() and not again and (now is None or now > REASK_MIN_SEC):
+      if (wrap_up and (dropped or not text.strip()) and not again
+          and (now is None or now > REASK_MIN_SEC)):
         # R10: an empty wrap-up answer is asked for once more
         again = True
+        ask = WRAP_UP_NO_TOOLS if dropped else WRAP_UP_AGAIN
         if messages[-1] == WRAP_UP:
-          messages[-1] = dict(WRAP_UP_AGAIN)
+          messages[-1] = dict(ask)
         else:
-          messages.append(dict(WRAP_UP_AGAIN))
-        trace("re_ask", step=step)
+          messages.append(dict(ask))
+        trace("re_ask", step=step, dropped=bool(dropped))
         continue
       if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
         return text
@@ -1550,8 +1597,20 @@ async def run_team(session):
         max_output_tokens=MAX_OUTPUT_TOKENS, result_chars=RESULT_CHARS,
         max_messages=MAX_MESSAGES, effort=EFFORT, pause_max_s=PAUSE_MAX_SEC)
   # R5: one probe of the environment for every seat; R11: its clock
-  start, env = await probe(session)
-  with_env = (lambda text: f"{text}\n\n{env}") if env else (lambda text: text)
+  start, env, note = await probe(session)
+
+  def with_env(text):
+    """The probe's note on top of a seat's first message and its block below."""
+    return "\n\n".join(part for part in (note, text, env) if part)
+
+  env_hash = hashlib.sha256(env.encode()).hexdigest()[:12] if env else ""
+
+  def traced(messages):
+    """K5 (cycle AF-PLE-C04): records what a seat's first message carries."""
+    first = messages[1]["content"]
+    trace("prompt", chars=len(first), env=bool(env) and env in first, env_hash=env_hash,
+          note=bool(note) and first.startswith(note))
+    return messages
 
   def until(share):
     """Computes the remaining seconds when `share` of total task time is left.
@@ -1578,17 +1637,31 @@ async def run_team(session):
   work_until = max(until(CHECK_SHARE) + reserve, save_until + min_step + reserve)
   fix_until = WRAP_UP_SEC if total is None else reserve
 
-  def time_for(wrap_up):
-    """Checks whether at least the step minimum remains before `wrap_up`.
+  def time_for(wrap_up, steps=1):
+    """Checks whether at least `steps` step minimums remain before `wrap_up`.
 
     Args:
       wrap_up: Remaining seconds threshold at which the next step wraps up.
+      steps: How many step minimums the next step needs.
 
     Returns:
-      `True` if there is no deadline or at least `min_step` before `wrap_up`.
+      `True` if there is no deadline or at least `steps * min_step` before
+      `wrap_up`.
     """
     left = session.time_left()
-    return left is None or left - wrap_up >= min_step
+    return left is None or left - wrap_up >= steps * min_step
+
+  unchanged = []  # rounds that changed no deliverable
+
+  async def kept(round_, previous, before, summary):
+    """R12: the summary from before a round that changed no deliverable."""
+    after = await deliverables_print(session, declared)
+    trace("round_print", round=round_, before=before, after=after)
+    if before is None or before != after or not previous:
+      return summary
+    unchanged.append(round_)
+    trace("unchanged_round", round=round_)
+    return previous
 
   task = session.instruction
   mcp = await connect_mcp(session)
@@ -1600,7 +1673,7 @@ async def run_team(session):
   # planner's share ends, so that the plan is written within the share
   plan = await agent(
       session,
-      conversation(PLANNER, session, with_env(task), mcp=look_note),
+      traced(conversation(PLANNER, session, with_env(task), mcp=look_note)),
       look_tools,
       until(1 - PLAN_SHARE) + reserve,
       mcp=look_mcp,
@@ -1609,16 +1682,17 @@ async def run_team(session):
   named = disciplines(plan)
   notes = briefs(named)
   await session.log(f"disciplines: {', '.join(named)}")
-  trace("plan", chars=len(plan or ""), disciplines=named, text=clipped(plan or ""))
+  trace("plan", chars=len(plan or ""), words=len((plan or "").split()), disciplines=named,
+        text=clipped(plan or ""))
   _SEAT.set("worker")
   trace("stage")
-  work = conversation(
+  work = traced(conversation(
       WORKER,
       session,
       with_env(f"{task}\n\n## Plan\n{plan}"),
       mcp=work_note,
       briefs=notes,
-  )
+  ))
   declared = [p.strip("*`'\" ") for p in DECLARED.findall(plan or "")]
   declared = list(dict.fromkeys(p for p in declared if p))[:MAX_CHECKED]
   checkpoint = None
@@ -1653,11 +1727,13 @@ async def run_team(session):
     # at most a step and a wrap-up allowance, and never into the check's time;
     # R9: a call still running at the line may finish within half the allowance
     save_at = save_until if left is None else max(save_until, left - min_step - reserve)
+    previous, before = summary, await deliverables_print(session, declared)
     summary = (
         await agent(session, work, work_tools, save_at, final=True, mcp=work_mcp,
                     grace=reserve / 2)
         or summary
     )
+    summary = await kept(0, previous, before, summary)
     trace("summary", round=0, chars=len(summary or ""), text=clipped(summary or ""))
     items = await check_deliverables(session, declared, summary, "save", start)
     missing = [p for s, p, _ in items if s != "present"]
@@ -1681,7 +1757,7 @@ async def run_team(session):
       review += "\n\n" + listing_block(items)
     verdict = await agent(
         session,
-        conversation(VERIFIER, session, with_env(review), mcp=look_note, briefs=notes),
+        traced(conversation(VERIFIER, session, with_env(review), mcp=look_note, briefs=notes)),
         look_tools,
         check_until,
         mcp=look_mcp,
@@ -1690,7 +1766,11 @@ async def run_team(session):
     # R10: an empty verdict is no verdict; a fix round then checks the work
     empty = not (verdict or "").strip()
     trace("verdict", round=check, passed=passed(verdict), empty=empty, text=clipped(verdict))
-    if passed(verdict) or not time_for(fix_until):
+    if passed(verdict):
+      break
+    # R12: a fix round starts only with two step minimums before its wrap-up
+    if not time_for(fix_until, 2):
+      trace("skip_fix", round=check, left_s=session.time_left())
       break
     work.append({
         "role": "user",
@@ -1698,16 +1778,20 @@ async def run_team(session):
     })
     _SEAT.set("fixer")
     trace("stage", round=check)
+    previous, before = summary, await deliverables_print(session, declared)
     summary = (
         await agent(
             session, work, work_tools, fix_until, final=True, mcp=work_mcp
         )
         or summary
     )
+    summary = await kept(check, previous, before, summary)
     trace("summary", round=check, chars=len(summary or ""), text=clipped(summary or ""))
     items = await check_deliverables(session, declared, summary, f"fix {check}", start)
     missing = [p for s, p, _ in items if s != "present"]
   answer = summary or session.final_message or ""
+  if answer and any(r > 0 for r in unchanged):
+    answer = f"{answer.rstrip()}\n\n{UNCHANGED}"
   # R1: the answer carries the harness's own listing of the deliverables as
   # they are at the end
   left = session.time_left()
