@@ -357,9 +357,10 @@ print("python modules that do not: " + " ".join(absent))
 PY
 )
 echo "output folders found (named output, outputs, deliverables or submission, 4 levels from /):"
-find / -maxdepth 4 -type d \( -iname output -o -iname outputs -o -iname deliverables -o -iname 'submission*' \) \
-  -not -path '/proc/*' -not -path '/sys/*' -not -path '/usr/*' -not -path '/opt/*' 2>/dev/null | head -n 20 |
-  while read -r d; do echo "$d/ ($(find "$d" -type f 2>/dev/null | wc -l) files)"; done
+F=; command -v timeout >/dev/null 2>&1 && F="timeout 15"
+$F find / -maxdepth 4 \( -path /proc -o -path /sys -o -path /dev -o -path /usr -o -path /opt -o -path /run \) -prune \
+  -o -type d \( -iname output -o -iname outputs -o -iname deliverables -o -iname 'submission*' \) -print 2>/dev/null |
+  head -n 20 | while read -r d; do echo "$d/ ($($F find "$d" -type f 2>/dev/null | wc -l) files)"; done
 echo "files and folders, 3 levels deep (file sizes in bytes):"
 find . -mindepth 1 -maxdepth 3 -not -path '*/.*' \( -type d -printf '%p/\n' -o -type f -printf '%p %s\n' \) 2>/dev/null | sort | head -n 200
 n=$(find . -mindepth 1 -maxdepth 3 -not -path '*/.*' 2>/dev/null | wc -l)
@@ -875,7 +876,7 @@ async def run_tool(session, fn, mcp):
       server, t = mcp[name]
       return clip(await server.call(t["name"], args))
     if name == "mcp_find":
-      return find_mcp(mcp, str(args.get("query", "")))
+      return clip(find_mcp(mcp, str(args.get("query", ""))))
     if name == "bash":
       result = await session.exec(args["command"])
       return clip(f"exit code {result['exit_code']}\n{result['output']}")
@@ -1097,7 +1098,7 @@ async def probe(session):
       if absent else ""
   )
   trace("probe", start_epoch=start, chars=len(block), absent=bool(note),
-        output_folders="output folders found" in body, folders=len(FOLDER_LINE.findall(body)),
+        output_folders="output folders found" in out, folders=len(FOLDER_LINE.findall(out)),
         text=clipped(block))
   return start, block, note
 
@@ -1609,7 +1610,7 @@ def briefs(names):
   )
 
 
-VERDICT_LINE = re.compile(r"^\W*VERDICT\W*:?\W*(PASS|GAPS)\b", re.I | re.M)
+VERDICT_LINE = re.compile(r"^\W*(?:(?:final|overall)\s+)?VERDICT\W*:?\W*(PASS|GAPS)\b", re.I | re.M)
 GAP_TAG = re.compile(r"\[(HOLD|NEED_INFO)\]")
 OK_TAG = re.compile(r"\[OK\]")
 
@@ -1766,13 +1767,13 @@ async def run_team(session):
       until(1 - PLAN_SHARE) + reserve,
       mcp=look_mcp,
   )
-  if plan and not DECLARED.search(plan):
+  if not DECLARED.search(plan or ""):
     # R14: one short request, without tools, for the missing lines
     lines = await agent(session, planning, look_tools, 0, mcp=look_mcp, ask=ASK_DELIVERABLES)
     found = DECLARED.findall(lines or "")
     trace("deliverables_asked", found=len(found))
     if found:
-      plan = f"{plan.rstrip()}\n\n{lines.strip()}"
+      plan = f"{(plan or '').rstrip()}\n\n{lines.strip()}".strip()
   await session.log(f"plan: {plan[:1000]}")
   named = disciplines(plan)
   notes = briefs(named)

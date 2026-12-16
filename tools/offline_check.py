@@ -1188,6 +1188,9 @@ async def agent_checks(serve):
                             ("- [OK] a\n- [HOLD] b\nVERDICT: PASS", False),
                             ("- [OK] a\nVERDICT: GAPS", False), ("VERDICT: PASS", False)):
     check(serve.passed(verdict) == expected, f"passed({verdict!r}) is {expected} (R3, R10)")
+  for verdict, expected in (("- [OK] a: holds\n**Final verdict: PASS**", True),
+                            ("- [OK] a\n- [HOLD] b\nOverall verdict: GAPS", False)):
+    check(serve.passed(verdict) == expected, f"passed({verdict!r}) is {expected} (a final or overall verdict line)")
   check(not serve.has_gaps("PASS") and serve.has_gaps("- [REVIEW] b"),
         "a bare PASS names no gap, so it leads to a self-check, not a fix (R3)")
   # R6 (C05): with three calls of about 1 s, a call is not started 0.5 s before the line
@@ -1244,6 +1247,10 @@ def unit_checks():
   text = asyncio.run(serve.run_tool(Files(), {"name": "read_file", "arguments": '{"path": "a.xlsx"}'}, {}))
   check(text.startswith("a.xlsx is a binary file (zip container") and len(text) < 400,
         "read_file names a binary file instead of returning its bytes")
+  huge = {f"tool{i}": ("srv", {"name": f"tool{i}", "description": "x", "inputSchema": {"p": "y" * 30000}})
+          for i in range(2)}
+  text = asyncio.run(serve.run_tool(Files(), {"name": "mcp_find", "arguments": '{"query": "tool0"}'}, huge))
+  check(len(text) <= serve.RESULT_CHARS + 150, f"an MCP search result is cut like the others ({len(text)} characters)")
   text = asyncio.run(serve.run_tool(Files(), {"name": "read_file", "arguments": '{"path": "b.md"}'}, {}))
   check(text == "# notes\n", "read_file returns a text file as it is")
   check("/out/memo\u2011v1\u202fa.md".translate(serve.PLAIN) == "/out/memo-v1 a.md",
