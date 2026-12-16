@@ -45,35 +45,45 @@ harness สำหรับการแข่ง Physical-Engineering's Last Exam
 
 ชุดโปรแกรมเดิม (`team.py`, `.codex/agents`) ไม่ได้อยู่ในโฟลเดอร์นี้ ยังใช้กับงานตรวจเอกสารจริงได้ตามเดิม
 
-## ลองรัน 3 งาน
+## รันบน GitHub Actions (ไม่ต้องมีคอม)
 
-ต้องมี Docker (พื้นที่ว่างอย่างน้อย 10 GB บวกพื้นที่ภาพของงาน), [uv](https://docs.astral.sh/uv/), `gcloud` ที่ผูกกับโปรเจกต์ Google Cloud ซึ่งเปิดใช้ Vertex AI (ถ้าใช้ Claude ผ่าน Vertex AI อาจต้องกดเปิดใช้โมเดลใน Model Garden ก่อน) และ token อ่านของ Hugging Face หลังกดยอมรับเงื่อนไขของ [ชุดงาน](https://huggingface.co/datasets/google/physical-engineerings-last-exam)
+workflow **PLE run** (`.github/workflows/ple-run.yml`) รันบนเครื่องของ GitHub ซึ่งฟรีสำหรับ repo สาธารณะ และเรียกโมเดล `gemini-3.8-flash` ด้วย key ของ AI Studio ผ่านตัวกลางใน `tools/aistudio_proxy.yaml` เอกสารของผู้จัดอนุญาตให้ใช้ตัวกลางแบบนี้ ถ้าตัวกลางใช้ชื่อโมเดลเดียวกับที่ผู้จัดกำหนด
 
-บน Windows ให้รันทุกอย่างใน WSL 2 เก็บโฟลเดอร์ไว้ใต้ `~` (ไม่ใช่ `/mnt/c`) และตั้ง Docker Desktop ให้ใช้ได้อย่างน้อย 6 CPU กับหน่วยความจำ 16 GB
+ช่อง `model` ของ workflow เลือกโมเดลได้ดังนี้ (การรันจาก label ใช้ `auto`):
+- `auto` (ค่าเริ่มต้น): ใช้ `aistudio` ถ้ามีรหัสลับ `GEMINI_API_KEY_GEMMA` รองลงมาใช้ `nvidia` ถ้ามี `NVIDIA_API_KEY` ไม่เช่นนั้นใช้ `gpt-oss`
+- `aistudio`: โมเดลที่ประกาศใน `submission.yaml` (Gemini 3.8 Flash) ผ่าน AI Studio คนตัดสินเป็นโมเดลเดียวกันผ่านชื่อ `-judge` แบบเดียวกับตัวกลางของผู้จัด คะแนน rubric จึงไม่ใช่แบบเดียวกับกระดานคะแนน หลังรันเสร็จ workflow จะพิมพ์ค่าใช้จ่ายโดยประมาณจากจำนวน token ในเส้นทาง
+- `nvidia`: gpt-oss-120b (โมเดลหนึ่งในรายการแข่ง) จากแคตตาล็อก API ฟรีของ NVIDIA (build.nvidia.com ใช้สำหรับพัฒนาและทดสอบ มีเพดานจำนวนคำขอต่อนาที) ผ่านตัวกลาง `tools/nvidia_proxy.yaml` ในชื่อ `google-cloud/gpt-oss-120b` คนตัดสินงานแบบ rubric เป็น gpt-oss-120b เอง เพราะแคตตาล็อกนี้ไม่มี Claude คะแนน rubric จึงไม่ใช่แบบเดียวกับกระดานคะแนน
+- `gpt-oss`: โมเดลเดียวกันผ่าน OpenRouter (`tools/openrouter_proxy.yaml` รหัสลับ `OPENROUTER_API_KEY`) ตัดสินด้วย Claude Opus 5.5 แบบเดียวกับกระดานคะแนน ทางนี้ต้องซื้อเครดิตของ OpenRouter ก่อน บัญชีที่ยังไม่เคยซื้อใช้ได้เพียงไม่กี่เซนต์ แล้ว OpenRouter จะปฏิเสธคำขอที่ใหญ่กว่านั้น
+- `typhoon`: **ใช้ทดลองเท่านั้น** เรียก `typhoon-v2.5-30b-a3b-instruct` ของ SCB 10X ด้วยรหัสลับ `TYPHOON_API_KEY_1` เครื่องของ GitHub จะเปลี่ยน `submission.yaml` เฉพาะรอบนั้น (commit ไว้ในเครื่องรัน ไม่ push กลับ repo) คะแนนที่ได้เทียบกับกระดานคะแนนไม่ได้ และส่งแข่งไม่ได้ เพราะการแข่งรับเฉพาะโมเดล `google-cloud/...`
 
-```bash
-# ครั้งแรกครั้งเดียว
-uv tool install harbor==0.20.0 --with websockets
-git clone https://github.com/google-research/ple ~/ple
+รอบทดลองให้ harness ทำงานได้ 1 ชั่วโมง (`TIME_CAP_SEC`) แทน 6 ชั่วโมงของโจทย์ เพื่อให้จบและได้คะแนนก่อนเพดาน 6 ชั่วโมงของ GitHub ระหว่างที่ API สั่งให้รอ (งบ in-flight ของ OpenRouter เต็ม หรือเกินเพดานคำขอต่อนาที) นาฬิกาของรอบทดลองจะหยุด (`PAUSE_MAX_SEC` รวมไม่เกิน 1 ชั่วโมง และไม่เกินเวลาของโจทย์เอง) เพื่อให้แต่ละขั้นได้เวลาทำงานเท่ากับตอนที่ไม่ถูกสั่งให้รอ การรันจาก label จะบันทึกเส้นทางของ harness (`TRACE=1`) แล้วส่งออกจากเครื่องรันแบบเข้ารหัสเท่านั้น
 
-# เอา repo นี้ลงเครื่อง
-git clone https://github.com/narongdetpyou-ux/asomatic-forge-ple ~/asomatic-forge-ple
-git -C ~/asomatic-forge-ple config core.autocrlf input
+ก่อนรัน ต้องมีรหัสลับของ repo ตั้งที่ Settings → Secrets and variables → Actions:
+- `NVIDIA_API_KEY`: key จาก build.nvidia.com (สำหรับ `nvidia`)
+- `OPENROUTER_API_KEY`: key ของ OpenRouter (สำหรับ `gpt-oss`)
+- `TYPHOON_API_KEY_1`: key ของ Typhoon (สำหรับ `typhoon`)
+- `GEMINI_API_KEY_GEMMA`: key ของ AI Studio จากโปรเจกต์ที่เติมเครดิตแล้ว (สำหรับ `aistudio` และการตรวจความจุ ถ้าไม่มีจะใช้ `GEMINI_API_KEY`) โปรเจกต์แบบจ่ายเงินจะตอบก็ต่อเมื่อเครดิตยังเหลือ และยังไม่ถึงเพดานค่าใช้จ่ายรายเดือน (AI Studio > Spend)
+- `HF_TOKEN`: token ชนิด Read ของ Hugging Face หลังกดยอมรับเงื่อนไขของ [ชุดงาน](https://huggingface.co/datasets/google/physical-engineerings-last-exam)
 
-# เปิดตัวกลางเรียกโมเดล (คิดเงินกับโปรเจกต์ Google Cloud ที่ตั้งไว้)
-cd ~/ple
-gcloud auth application-default login
-export VERTEXAI_PROJECT=<รหัสโปรเจกต์> MODEL_PROXY_KEY=$(openssl rand -hex 24)
-kit/model_proxy/start.sh &
-export MODEL_PROXY_URL=http://localhost:4000
-export HF_TOKEN=<token ของ Hugging Face>
+หลัง workflow เข้า `main` แล้ว รันจากมือถือหรือเบราว์เซอร์ได้:
+1. เปิดแท็บ **Actions** ของ repo แล้วเลือก **PLE run**
+2. กด **Run workflow** แล้วเลือก branch `main`
+3. ช่อง `mode`: `check` รัน `kit check` ซึ่ง build และเรียกโมเดลใน smoke test / `dev` รันงานในช่อง `tasks` โดยตรง งานละหนึ่งครั้ง
+4. ช่อง `tasks`: ชื่องานคั่นด้วยจุลภาค เช่น `roof-deck-design`
+5. รอจนรันจบ แล้วโหลดผลจากหัวข้อ **Artifacts** ท้ายหน้าการรัน (`ple-<mode>-typhoon-test-only-<เลขรอบ>` หรือ `ple-<mode>-gemma-<เลขรอบ>`): `ple/runs/` มีคะแนนใน `results.json` และ log ส่วน `entry/artifacts/` มีไฟล์งาน
 
-# ตรวจความพร้อม (ตอนนี้ยังไม่มี artifacts/ จึงยังขึ้นว่าไม่พร้อมส่ง ซึ่งเป็นปกติ)
-uv run python -m kit check ../asomatic-forge-ple
+ข้อจำกัดของทางนี้:
+- เครื่องของ GitHub มี 4 CPU หน่วยความจำ 16 GB ดิสก์ว่างราว 14 GB (workflow ลบโปรแกรมที่ไม่ใช้ออกก่อนเพื่อเพิ่มพื้นที่) และรันได้ไม่เกิน 6 ชั่วโมงต่อครั้ง workflow จึงรันทีละงาน และหยุดงานที่ 330 นาทีเพื่อเหลือเวลาอัปโหลดผล
+- โควตาฟรีของ AI Studio นับรวมทั้งโปรเจกต์ ถ้าเกินจะเห็นรหัส 429 ใน log ของงาน
+- ไฟล์ผลที่อัปโหลดถูกลบรหัสลับออกก่อน เก็บไว้ 14 วัน และใครที่ล็อกอิน GitHub ก็โหลดได้ เพราะ repo นี้เป็นสาธารณะ
+- workflow ไม่ commit ไฟล์งานลง repo ตอนส่งจริงต้องรันครบ 29 งานแล้วเอา `artifacts/` เข้า repo
+- pull request ที่แก้ workflow, proxy หรือ `submission.yaml` จะตรวจ config โดยไม่เรียกโมเดล ผู้ดูแล repo สามารถเพิ่ม label `run-ple-dev` ด้วยมือเพื่อลอง `roof-deck-design` โดยตรงหนึ่งครั้งก่อนรวม สำหรับ PR จากสาขาใน repo นี้ การ push เพิ่มจะไม่สั่งรันโมเดลซ้ำ
 
-# ลอง 3 งาน
-uv run python eval/run.py ../asomatic-forge-ple --tasks roof-deck-design,lv-cable-sizing,fill-compaction-acceptance
-```
+## รันบนคอมของตัวเอง (ทางเลือก)
+
+ถ้ามีคอมภายหลัง ทำตามขั้นใน `.github/workflows/ple-run.yml` ได้ทีละขั้น ต้องมี Docker (พื้นที่ว่างอย่างน้อย 10 GB บวกพื้นที่ภาพของงาน), [uv](https://docs.astral.sh/uv/), Harbor (`uv tool install harbor==0.20.0 --with websockets`) และค่า `GEMINI_API_KEY` กับ `HF_TOKEN` ในเครื่อง บน Windows ให้รันทุกอย่างใน WSL 2 เก็บโฟลเดอร์ไว้ใต้ `~` (ไม่ใช่ `/mnt/c`) และตั้ง Docker Desktop ให้ใช้ได้อย่างน้อย 6 CPU กับหน่วยความจำ 16 GB
+
+## งานที่แนะนำให้ลองก่อน
 
 | งาน | สาขา / การให้คะแนน | ลองเพื่อดูอะไร |
 |---|---|---|
@@ -81,16 +91,15 @@ uv run python eval/run.py ../asomatic-forge-ple --tasks roof-deck-design,lv-cabl
 | `lv-cable-sizing` | ไฟฟ้า / สคริปต์และ LLM | ข้อบังคับเรื่องพิกัดกระแสและแรงดันตก |
 | `fill-compaction-acceptance` | โยธา / rubric | งานตรวจรับที่ทีมเดิมถนัด และการใช้เครื่องมือ MCP ของโจทย์ |
 
-- งานที่สามรันในสภาพแวดล้อมที่มีแอปเอกสาร อีเมล และสเปรดชีต ภาพของมันใหญ่ราว 17 GB และสร้างครั้งแรกนานอย่างน้อยหนึ่งชั่วโมง ถ้าเครื่องไม่พอ ให้ลองสองงานแรกก่อน
-- แต่ละงานมีเวลาสูงสุด 6 ชั่วโมง ชุดที่ทำคะแนนพื้นฐานได้ดีที่สุดในรายงานของผู้จัดใช้เฉลี่ยราว 1 ชั่วโมงและ 17 ดอลลาร์ต่องาน สามงานจึงอาจราว 50 ดอลลาร์ ตัวเลขนี้เป็นการประมาณ ไม่ใช่ราคาของ harness นี้
-- ดูความคืบหน้าด้วย `tail -f runs/<run>/attempt1/harbor.log` ผลและคะแนนอยู่ใน `~/ple/runs/` และไฟล์งานถูกส่งออกไปที่ `~/asomatic-forge-ple/artifacts/`
+- งานที่สามรันในสภาพแวดล้อมที่มีแอปเอกสาร อีเมล และสเปรดชีต ภาพของมันใหญ่ราว 17 GB และสร้างครั้งแรกนานอย่างน้อยหนึ่งชั่วโมง บนเครื่องของ GitHub อาจมีพื้นที่ไม่พอ ให้ลองสองงานแรกก่อน
+- แต่ละงานมีเวลาสูงสุด 6 ชั่วโมง
 
-ถ้าอยากลองแบบถูกก่อน เปลี่ยน `model_api` ใน `submission.yaml` เป็นโมเดลที่ถูกกว่า เช่น `google-cloud/gemini-3.8-flash` (รายชื่อทั้งหมด: `uv run python -m kit models`) แต่ `artifacts/` ที่ส่งจริงต้องมาจากโมเดลเดียวกับที่ประกาศตอนส่ง
+โมเดลตอนนี้คือ `google-cloud/gemini-3.8-flash` (เปลี่ยนจาก `google-cloud/gemma-4-26b` เมื่อ 2026-12-16 เพราะบน AI Studio Gemma 4 ไม่มีระดับจ่ายเงิน และติดเพดาน 16,000 token ต่อนาทีที่จ่ายเงินแล้วก็ไม่ขยาย ขณะที่คำขอหนึ่งครั้งของ harness ยาว 24,000–48,000 token) ถ้าเปลี่ยนโมเดล ต้องแก้ให้ตรงกันสองที่: `model_api` ใน `submission.yaml` และ `model_name` (กับชื่อ `-judge`) ใน `tools/aistudio_proxy.yaml` ส่วน workflow อ่านชื่อคนตัดสินจาก `submission.yaml` เอง และ `artifacts/` ที่ส่งจริงต้องมาจากโมเดลเดียวกับที่ประกาศตอนส่ง
 
 ## ก่อนส่งจริง
 
-1. เลือกโมเดลให้ตรงกติกา: repo ทางการระบุ 11 ตัว แต่สรุปหน้า Kaggle บอกให้เลือกจาก 8 ตัว ต้องเช็กหน้า Rules บน Kaggle ก่อน
-2. รันครบ 29 งานด้วย `eval/run.py` (ไม่ใส่ `--tasks`) ด้วยโมเดลที่จะส่ง
+1. เช็กว่าโมเดลตรงกติกา: repo ทางการระบุ 11 ตัว แต่สรุปหน้า Kaggle บอกให้เลือกจาก 8 ตัว ต้องเช็กหน้า Rules บน Kaggle ว่า `google-cloud/gemini-3.8-flash` อยู่ในนั้น
+2. รันครบ 29 งานด้วย `eval/run.py` ด้วยโมเดลที่จะส่ง
 3. ห้ามแก้ไฟล์ใน `artifacts/` ด้วยมือ ห้ามใส่คำตอบตายตัวหรือแยกทางตามชื่องาน ห้ามให้ harness อ่านไฟล์ grader หรือไฟล์อ้างอิงของโจทย์
 4. commit ทั้ง harness และ `artifacts/` แล้วรัน `kit check` จนขึ้น `ready to submit`
 5. push ขึ้น repo นี้ (เป็นสาธารณะอยู่แล้ว) ลองเปิดลิงก์ repo ในหน้าต่างไม่ระบุตัวตนว่ายังเห็นไฟล์ แล้วเขียน write-up บน Kaggle
@@ -99,7 +108,7 @@ uv run python eval/run.py ../asomatic-forge-ple --tasks roof-deck-design,lv-cabl
 ## ตรวจอะไรไปแล้ว
 
 - `kit validate` ผ่าน และ `kit check` ผ่านขั้น `submission.yaml` กับ `files` ส่วนขั้น build ต้องใช้ Docker จึงยังไม่ได้รัน
-- `tools/offline_check.py` ผ่านครบ 41 ข้อ ตัวทดสอบนี้เปิด `serve.py` เป็น WebSocket server จริง ใช้โมเดลจำลองที่ตอบตามบท และเล่นเป็นผู้ประเมินพร้อม MCP server จำลอง ตรวจลำดับผู้วางแผน ผู้ลงมือ ผู้ตรวจ รอบแก้งาน การเลือกบันทึกตามสาขา และการกันเครื่องมือที่เปลี่ยนข้อมูลออกจากผู้วางแผนและผู้ตรวจ
+- `tools/offline_check.py` ผ่านครบทุกข้อ (93 ข้อ) รวมสามกรณีของรอบ AF-PLE-C02: ไฟล์ส่งงานที่ planner ประกาศไว้มีครบ, summary ว่างแต่ไฟล์ยังไม่มี (harness สั่งขั้นบันทึกงาน 1 ครั้ง), และขั้นบันทึกงานช้าจนเกือบหมดเวลา (ขั้นตรวจยังได้ดูสั้น ๆ ไม่ถูกข้าม) และกรณีของรอบ AF-PLE-C03: ผู้วางแผนส่งแผนภายในส่วนแบ่งเวลา 10% (R4), harness สำรวจสภาพแวดล้อมครั้งเดียวแล้วส่งผลให้ทั้งสามตำแหน่ง (R5), ตรวจไฟล์ส่งงานกลางช่วงเวลาของผู้ลงมือ และให้คำสั่งที่ค้างอยู่ตอนหมดเวลาของขั้นบันทึกงานทำต่อจนจบได้อีกครึ่งหนึ่งของเวลาสำรอง (R9), คำขอสรุปตอนหมดเวลาไม่แนบเครื่องมือ คำตอบว่างถูกถามซ้ำ 1 ครั้ง และคำตัดสินว่างไม่นับเป็น PASS (R10), และรายการไฟล์ส่งงานไม่นับไฟล์ต้นทางที่ไม่ถูกแก้ตั้งแต่เริ่ม หาไฟล์ที่ summary เอ่ยถึงเฉพาะในโฟลเดอร์ทำงาน โฟลเดอร์ของไฟล์ส่งงาน หรือในไฟล์ zip ที่ประกาศไว้ (R11) และกรณีของรอบ AF-PLE-C04: รอบที่ไม่ได้แก้ไฟล์ส่งงานใช้สรุปเดิมและแจ้งในคำตอบ, การเรียกเครื่องมือตอนไม่มีเครื่องมือถูกบันทึกและถามซ้ำให้ตอบเป็นข้อความ, รอบแก้งานเริ่มเมื่อมีเวลาอย่างน้อยสองเท่าของเวลาขั้นต่ำ (R12), คำเตือนกลางทางขอฉบับเล็กที่สุดที่ใช้ได้ (R13), และทุกตำแหน่งได้บรรทัดแจ้งโมดูลที่ใช้ไม่ได้พร้อมบันทึกใน trace (R5, K5) ตัวทดสอบนี้เปิด `serve.py` เป็น WebSocket server จริง ใช้โมเดลจำลองที่ตอบตามบท และเล่นเป็นผู้ประเมินพร้อม MCP server จำลอง ตรวจลำดับผู้วางแผน ผู้ลงมือ ผู้ตรวจ รอบแก้งาน การเลือกบันทึกตามสาขา และการกันเครื่องมือที่เปลี่ยนข้อมูลออกจากผู้วางแผนและผู้ตรวจ
 - ยังไม่ได้รันกับโมเดลจริงหรือโจทย์จริง จึงยังไม่รู้คะแนน
 
 รันตัวทดสอบซ้ำหลังแก้คำสั่ง (ไม่เสียเงิน ไม่ต้องมี Docker):
@@ -120,6 +129,8 @@ uv venv -q .venv && uv pip install -q --python .venv/bin/python -r requirements.
 |---|---|
 | `README.md` | ภาพรวมภาษาอังกฤษของ repo และ harness |
 | `.github/workflows/main.yml` | Forge CI เดิม ตรวจไฟล์และตัวอย่างทางการ ไม่ได้ build harness หรือรันโจทย์ และไม่จำเป็นต่อการส่ง |
+| `.github/workflows/ple-run.yml` | workflow PLE run: `kit check` และรันงานชุดพัฒนาบนเครื่องของ GitHub |
+| `tools/aistudio_proxy.yaml` | ตัวกลางที่ให้ชื่อโมเดลของผู้จัดชี้ไปที่ key ของ AI Studio |
 | `serve.py` | ตัว harness: คำสั่งสามหน้าที่ การเลือกสาขา เครื่องมือ MCP และการแบ่งเวลา |
 | `taskbridge.py` | ตัวช่วยคุยตามโปรโตคอลของผู้จัด (ไม่ได้แก้) |
 | `submission.yaml` | ชื่อ entry โมเดล คำสั่งติดตั้งและเปิดเซิร์ฟเวอร์ |
