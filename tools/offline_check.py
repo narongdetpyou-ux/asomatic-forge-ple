@@ -81,6 +81,33 @@ def say(text):
 
 # What the stand-in model answers: scenario -> seat -> function of (number of
 # its own earlier replies in this conversation, verifier round, messages).
+SAVE_ASKED = "The harness cannot find"
+
+
+def asked_to_save(messages):
+  return any(
+      m["role"] == "user" and text_of(m).startswith(SAVE_ASKED) for m in messages
+  )
+
+
+def empty_worker(done, rounds, m):
+  """Answers empty until the harness asks for a save step, then saves."""
+  if text_of(m[-1]).startswith(SAVE_ASKED):
+    return call("write_file", path="out/memo.md", content="memo\n")
+  if asked_to_save(m):
+    return say("Summary: saved out/memo.md.")
+  return say("")
+
+
+def slow_worker(done, rounds, m):
+  """Works until its wrap-up, then spends the save step on a slow command."""
+  if text_of(m[-1]).startswith(SAVE_ASKED):
+    return call("bash", command="sleep 9")
+  if done == 0 or (m[-1]["role"] == "tool" and not asked_to_save(m)):
+    return call("bash", command="sleep 21")
+  return say("Summary: still in progress.")
+
+
 SCRIPTS = {
     "direct": {
         "planner": lambda done, rounds, m: [
@@ -145,6 +172,32 @@ SCRIPTS = {
             say("Summary: out/memo.md"),
         ][done],
         "verifier": lambda done, rounds, m: say("**PASS**"),
+    },
+    "declared": {
+        "planner": lambda done, rounds, m: say(
+            "Plan.\nDELIVERABLE: out/memo.md\nDISCIPLINES: civil"
+        ),
+        "worker": lambda done, rounds, m: [
+            call("write_file", path="out/memo.md", content="memo\n"),
+            say("Summary: the memo is done."),
+        ][done],
+        "verifier": lambda done, rounds, m: say("PASS"),
+    },
+    "empty": {
+        "planner": lambda done, rounds, m: say(
+            "Plan.\n- DELIVERABLE: `out/memo.md`\nDISCIPLINES: civil"
+        ),
+        "worker": empty_worker,
+        "verifier": lambda done, rounds, m: say("PASS"),
+    },
+    "slow": {
+        "planner": lambda done, rounds, m: say(
+            "Plan.\nDELIVERABLE: out/memo.md\nDISCIPLINES: civil"
+        ),
+        "worker": slow_worker,
+        "verifier": lambda done, rounds, m: say(
+            "1. [HOLD] out/memo.md is missing."
+        ),
     },
 }
 
@@ -400,7 +453,7 @@ async def carry_out(msg, workdir, mcp):
     return {"ok": False, "error": str(exc)}
 
 
-async def evaluate(port, workdir, mcp, instruction):
+async def evaluate(port, workdir, mcp, instruction, timeout=900):
   """Plays the evaluator for one task; returns the last message and the logs."""
   task = {
       "type": "task",
@@ -409,7 +462,7 @@ async def evaluate(port, workdir, mcp, instruction):
       "instruction": instruction,
       "workdir": str(workdir),
       "limits": {
-          "agent_timeout_sec": 900,
+          "agent_timeout_sec": timeout,
           "exec_timeout_sec": 120,
           "max_output_bytes": 100000,
           "max_write_bytes": 10000000,
@@ -576,7 +629,7 @@ async def scenarios(model, port):
         "1 planner, 2 worker and 1 verifier model calls",
     )
     check(
-        final.get("final_message") == "Summary: out/memo.md"
+        final.get("final_message", "").startswith("Summary: out/memo.md")
         and (work / "out/memo.md").exists(),
         "the worker's file and summary come through",
     )
@@ -605,7 +658,7 @@ async def scenarios(model, port):
     planner, worker, verifier = (model.seats(s) for s in DIRECTED)
     print("-- OpenRouter's in-flight budget is full once --")
     check(
-        final.get("final_message") == "Summary: out/memo.md"
+        final.get("final_message", "").startswith("Summary: out/memo.md")
         and (len(planner), len(worker), len(verifier)) == (1, 2, 1),
         "the run waits, retries and ends as without the 402",
     )
@@ -613,6 +666,66 @@ async def scenarios(model, port):
         any("in-flight budget is full; again in 1 s" in line for line in logs),
         "the wait follows the answer's Retry-After",
     )
+
+  with tempfile.TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    model.reset("declared")
+    final, logs = await evaluate(port, work, None, "Write out/memo.md.")
+    planner, worker, verifier = (model.seats(s) for s in DIRECTED)
+    print("-- a declared deliverable, written (R1) --")
+    message = final.get("final_message", "")
+    check(
+        len(worker) == 2 and not any(asked_to_save(b["messages"]) for b in worker),
+        "no save step when the declared deliverable is there",
+    )
+    check(
+        message.startswith("Summary: the memo is done.")
+        and "## Deliverables as the harness found them\n- out/memo.md: present"
+        " (5 bytes)" in message,
+        "the answer carries the harness's own listing",
+    )
+    check(
+        "- out/memo.md: present" in text_of(verifier[0]["messages"][1]),
+        "the verifier gets the listing",
+    )
+
+  with tempfile.TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    model.reset("empty")
+    final, logs = await evaluate(port, work, None, "Write out/memo.md.")
+    planner, worker, verifier = (model.seats(s) for s in DIRECTED)
+    print("-- an empty summary with the deliverable missing (R1) --")
+    asked = [b for b in worker if text_of(b["messages"][-1]).startswith(SAVE_ASKED)]
+    check(
+        len(asked) == 1 and "- out/memo.md" in text_of(asked[0]["messages"][-1]),
+        "one save step names the missing declared deliverable",
+    )
+    check((work / "out/memo.md").is_file(), "the save step wrote it")
+    check(
+        "- out/memo.md: present" in final.get("final_message", ""),
+        "the answer lists it as present",
+    )
+
+  with tempfile.TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    model.reset("slow")
+    began = time.monotonic()
+    final, logs = await evaluate(
+        port, work, None, "Write out/memo.md.", timeout=60
+    )
+    planner, worker, verifier = (model.seats(s) for s in DIRECTED)
+    print("-- a slow save step near the deadline (R2) --")
+    check(
+        any(text_of(b["messages"][-1]).startswith(SAVE_ASKED) for b in worker),
+        "the save step starts after the worker's wrap-up",
+    )
+    check(len(verifier) >= 1, "the check still runs while the deliverable is missing")
+    check(
+        final.get("type") == "done"
+        and "- out/memo.md: missing" in final.get("final_message", ""),
+        "the run ends with an answer that lists the deliverable as missing",
+    )
+    check(time.monotonic() - began < 75, "the run keeps to its 60 s budget")
 
 
 DIRECTED = ("planner", "worker", "verifier")
@@ -771,7 +884,7 @@ def main():
     kinds = {e.get("ev") for e in events}
     check(events and all(isinstance(e.get("t"), (int, float)) for e in events),
           "TRACE=1 prints one JSON event per line")
-    wanted = {"start", "stage", "call", "tool", "plan", "summary", "verdict", "end"}
+    wanted = {"start", "stage", "call", "tool", "plan", "summary", "verdict", "deliverables", "end"}
     check(wanted <= kinds, f"the trace has every kind of event (missing: {sorted(wanted - kinds)})")
     print(f"the trace is in {log.name}")
   print(f"\n{len(FAILED)} failed" if FAILED else "\nall checks passed")

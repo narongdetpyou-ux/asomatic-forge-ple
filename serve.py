@@ -191,8 +191,11 @@ levels and clearances shared between services).
 with its basis. Nobody can answer questions during the task, so never plan to stop or wait.
 6. Method and checks: how to compute each result, and how to verify it against each HARD requirement.
 
-End with one line naming the disciplines that govern the work, chosen from structural, civil, electrical and \
-mechanical, for example:
+End with one line per deliverable giving its exact path as the task states it (a folder path ends with /), then one \
+line naming the disciplines that govern the work, chosen from structural, civil, electrical and mechanical, for \
+example:
+DELIVERABLE: /work/output/design_report.docx
+DELIVERABLE: /work/output/drawings/
 DISCIPLINES: electrical, mechanical"""
 
 # Worker: the discipline engineers (AG-STR, AG-CIV, AG-ENV, AG-ELE, AG-MEC)
@@ -208,7 +211,8 @@ question, a hold or a request for more information earns nothing. Where document
 (normally the latest revision) and say why in the deliverable. Where data is missing after a full search, adopt a \
 conservative assumption, state its basis, and carry on.
 - Write a complete first draft of every deliverable early, exactly at the path and in the format the task asks, then \
-improve it. Files already written still count if time runs out.
+improve it. Files already written still count if time runs out. The harness checks each path on the plan's \
+DELIVERABLE lines when your time is up.
 - Compute with code, not by hand. Keep units explicit, and convert units only with a stated factor.
 - Meet every HARD requirement first. Only then optimize the objective (for example cost), with prices and rates from \
 the task's files, never invented ones. Report the margin to each governing limit.
@@ -228,7 +232,8 @@ graded together with your files."""
 # Verifier: the team's independent reviewers (AG-QA-HSE, AG-COMP-LAW,
 # AG-CX-TC). It sees only the task, the plan and the worker's summary.
 VERIFIER = """You are the independent checker of an engineering team; you did not do this work. You get the task, \
-the plan, and the engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in \
+the plan, the engineer's summary of what was delivered, and the harness's own check of the deliverables' paths. Open \
+every deliverable with your tools (bash starts in \
 {workdir}) and check it against the task and the source documents, but do not create, change, send or delete \
 anything.{mcp}
 
@@ -258,10 +263,14 @@ CLAIMED = re.compile(
     r"(?![\w/-])",
     re.I,
 )
-CLAIMS_FIX = """Your summary names files that the harness cannot find, or that are empty:
+# The plan's DELIVERABLE lines (cycle AF-PLE-C02, R1): the harness checks these
+# paths itself, whatever the summary says
+DECLARED = re.compile(r"^\W*DELIVERABLE:\s*(.+?)\s*$", re.M)
+MAX_CHECKED = 40  # paths one deliverables check looks at
+SAVE_STEP = """The harness cannot find these deliverables, or they are empty:
 {missing}
-Create each of them now where the task asks for it, or, if your summary names it wrongly, correct \
-the summary. Then reply with your full summary again."""
+Save each one now at its exact path from the work you have, even if it is not finished; if your summary names a \
+file wrongly, correct the summary instead. Then reply with your full summary."""
 
 FIX = """An independent checker opened your files and found these gaps:
 {verdict}
@@ -757,39 +766,65 @@ async def run_tool(session, fn, mcp):
     return f"error: {type(exc).__name__}: {exc}"
 
 
-async def missing_claims(session, summary):
-  """Returns the files `summary` names that the task container lacks or holds empty.
+async def check_deliverables(session, declared, summary, at):
+  """Checks the declared deliverables and the files `summary` names in the container.
 
   Absolute paths are tested as given; relative ones are looked for under the
   working directory, at any depth, since a summary may name them from a task
-  folder.
+  folder. A folder counts as present when it holds a non-empty file.
 
   Args:
     session: Active `taskbridge.Session` for the task.
-    summary: The worker's summary.
+    declared: Paths from the plan's DELIVERABLE lines.
+    summary: The worker's latest summary.
+    at: The moment of the check, for the trace.
 
   Returns:
-    The missing or empty paths, in the summary's order.
+    `(state, path, detail)` for each path, declared ones first; the state is
+    "present", "empty" or "missing".
   """
-  paths = list(dict.fromkeys(m.group(1) for m in CLAIMED.finditer(summary or "")))[:40]
+  named = [m.group(1) for m in CLAIMED.finditer(summary or "")]
+  paths = list(dict.fromkeys([*declared, *named]))[:MAX_CHECKED]
   if not paths:
     return []
-  checks = []
+  lines = []
   for path in paths:
+    quoted = shlex.quote(path)
     if path.startswith("/"):
-      checks.append(f"test -s {shlex.quote(path)} || echo {shlex.quote(path)}")
+      find = f'f={quoted}; [ -e "$f" ] || f='
     else:
-      pattern = "*/" + path.lstrip("./")
-      checks.append(
-          f'[ -n "$(find . -maxdepth 8 -path {shlex.quote(pattern)} -size +0 2>/dev/null | head -n 1)" ]'
-          f" || echo {shlex.quote(path)}"
-      )
+      pattern = shlex.quote("*/" + path.lstrip("./").rstrip("/"))
+      find = f"f=$(find . -maxdepth 8 -path {pattern} 2>/dev/null | head -n 1)"
+    lines.append(
+        f'{find}; if [ -z "$f" ]; then s=missing; d=-; elif [ -d "$f" ]; then'
+        f' n=$(find "$f" -type f -size +0 2>/dev/null | wc -l);'
+        f' if [ "$n" -gt 0 ]; then s=present; else s=empty; fi; d="$n files";'
+        f' elif [ -s "$f" ]; then s=present; d="$(stat -c %s "$f") bytes";'
+        f" else s=empty; d='0 bytes'; fi; printf '%s\\t%s\\t%s\\n' \"$s\" {quoted} \"$d\""
+    )
   out = await run_tool(
-      session, {"name": "bash", "arguments": json.dumps({"command": "; ".join(checks)})}, {}
+      session, {"name": "bash", "arguments": json.dumps({"command": "\n".join(lines)})}, {}
   )
-  missing = [line.strip() for line in str(out).splitlines() if line.strip() in paths]
-  trace("claims", named=len(paths), missing=missing)
-  return missing
+  found = {}
+  for line in str(out).splitlines():
+    parts = line.split("\t")
+    if len(parts) == 3 and parts[1] in paths:
+      found[parts[1]] = (parts[0], parts[2])
+  items = []
+  for path in paths:
+    state, detail = found.get(path, ("missing", "-"))
+    items.append((state, path, detail))
+  trace("deliverables", at=at, declared=len(declared), items=[list(i) for i in items])
+  return items
+
+
+def listing_block(items):
+  """Formats a deliverables check for the verifier and for the answer."""
+  if not items:
+    return ""
+  return "## Deliverables as the harness found them\n" + "\n".join(
+      f"- {p}: {s}" + ("" if d == "-" else f" ({d})") for s, p, d in items
+  )
 
 
 async def recover(session, messages, exc, waits, until):
@@ -1281,7 +1316,7 @@ async def run_team(session):
     cap = time.monotonic() + TIME_CAP_SEC
     session.deadline = cap if session.deadline is None else min(session.deadline, cap)
   total = session.time_left()
-  trace("start", model=MODEL, budget_s=total, time_cap_s=TIME_CAP_SEC,
+  trace("start", model=MODEL, budget_s=total, time_cap_s=TIME_CAP_SEC, workdir=session.workdir,
         max_output_tokens=MAX_OUTPUT_TOKENS, result_chars=RESULT_CHARS,
         max_messages=MAX_MESSAGES, effort=EFFORT, pause_max_s=PAUSE_MAX_SEC)
 
@@ -1301,6 +1336,14 @@ async def run_team(session):
   # R2: at 1,200 s a 41 s wrap-up left 258 s, below the 270 s the check needed).
   min_step = MIN_STEP_SEC if total is None else min(MIN_STEP_SEC, 0.05 * total)
   reserve = 0 if total is None else min(WRAP_UP_SEC, 0.05 * total)
+  # R2 (cycle AF-PLE-C02): times counted back from the check. The check needs
+  # check_start seconds left to begin; a save step wraps up a wrap-up allowance
+  # before that; the worker wraps up early enough to leave a save step one step
+  # and its wrap-up. A fix round, like the wrap-up, scales with the budget.
+  check_start = until(CHECK_SHARE / 2) + min_step
+  save_until = check_start + reserve
+  work_until = max(until(CHECK_SHARE) + reserve, save_until + min_step + reserve)
+  fix_until = WRAP_UP_SEC if total is None else reserve
 
   def time_for(wrap_up):
     """Checks whether at least the step minimum remains before `wrap_up`.
@@ -1341,63 +1384,83 @@ async def run_team(session):
       mcp=work_note,
       briefs=notes,
   )
-  # the worker wraps up early enough that its last call leaves the check's time
+  declared = [p.strip("*`'\" ") for p in DECLARED.findall(plan or "")]
+  declared = list(dict.fromkeys(p for p in declared if p))[:MAX_CHECKED]
+  # the worker wraps up early enough that its last call leaves a save step and
+  # the check their time
   summary = await agent(
-      session, work, work_tools, until(CHECK_SHARE) + reserve, final=True, mcp=work_mcp
+      session, work, work_tools, work_until, final=True, mcp=work_mcp
   )
   trace("summary", chars=len(summary or ""), text=clipped(summary or ""))
-  # R1: a summary may name files that were never written; give the worker one
-  # step to make them before the check, which is told about any still missing
-  missing = await missing_claims(session, summary)
-  if missing and time_for(until(CHECK_SHARE / 2) + reserve):
-    work.append({"role": "user", "content": CLAIMS_FIX.format(
+  # R1: the harness checks the plan's declared deliverables and the files the
+  # summary names itself, even when the summary is empty, and gives the worker
+  # one save step for any that are missing
+  items = await check_deliverables(session, declared, summary, "worker")
+  missing = [p for s, p, _ in items if s != "present"]
+  left = session.time_left()
+  if missing and (left is None or left - save_until >= min_step / 2):
+    work.append({"role": "user", "content": SAVE_STEP.format(
         missing="\n".join(f"- {p}" for p in missing))})
     _SEAT.set("fixer")
     trace("stage", round=0)
+    # at most a step and a wrap-up allowance, and never into the check's time
+    save_at = save_until if left is None else max(save_until, left - min_step - reserve)
     summary = (
-        await agent(session, work, work_tools, until(CHECK_SHARE / 2) + reserve,
-                    final=True, mcp=work_mcp)
+        await agent(session, work, work_tools, save_at, final=True, mcp=work_mcp)
         or summary
     )
     trace("summary", round=0, chars=len(summary or ""), text=clipped(summary or ""))
-    missing = await missing_claims(session, summary)
+    items = await check_deliverables(session, declared, summary, "save")
+    missing = [p for s, p, _ in items if s != "present"]
   for check in range(1, MAX_FIX_ROUNDS + 1):
-    if not time_for(until(CHECK_SHARE / 2)):
-      trace("skip_check", round=check, left_s=session.time_left())
-      break
+    check_until = until(CHECK_SHARE / 2)
+    if not time_for(check_until):
+      left = session.time_left()
+      # R2: while a deliverable is missing the check is not skipped; it gets a
+      # short look if half a step still fits before the deadline
+      if not missing or left is None or left <= min_step / 2:
+        trace("skip_check", round=check, left_s=left, missing=len(missing))
+        break
+      check_until = left - min_step / 2
     _SEAT.set("verifier")
     trace("stage", round=check)
     review = (
         f"## Task\n{task}\n\n## Plan\n{plan}\n\n## The engineer's"
         f" summary\n{summary}"
     )
-    if missing:
-      review += (
-          "\n\n## Files the summary names that the harness could not find\n"
-          + "\n".join(f"- {p}" for p in missing)
-      )
+    if items:
+      review += "\n\n" + listing_block(items)
     verdict = await agent(
         session,
         conversation(VERIFIER, session, review, mcp=look_note, briefs=notes),
         look_tools,
-        until(CHECK_SHARE / 2),
+        check_until,
         mcp=look_mcp,
     )
     await session.log(f"verifier: {verdict[:1000]}")
     trace("verdict", round=check, passed=passed(verdict), text=clipped(verdict))
-    if passed(verdict) or not time_for(WRAP_UP_SEC):
+    if passed(verdict) or not time_for(fix_until):
       break
     work.append({"role": "user", "content": FIX.format(verdict=verdict)})
     _SEAT.set("fixer")
     trace("stage", round=check)
     summary = (
         await agent(
-            session, work, work_tools, WRAP_UP_SEC, final=True, mcp=work_mcp
+            session, work, work_tools, fix_until, final=True, mcp=work_mcp
         )
         or summary
     )
     trace("summary", round=check, chars=len(summary or ""), text=clipped(summary or ""))
-  return summary or session.final_message
+    items = await check_deliverables(session, declared, summary, f"fix {check}")
+    missing = [p for s, p, _ in items if s != "present"]
+  answer = summary or session.final_message or ""
+  # R1: the answer carries the harness's own listing of the deliverables as
+  # they are at the end
+  left = session.time_left()
+  if items and (left is None or left > 1):
+    items = await check_deliverables(session, declared, answer, "end")
+  block = listing_block(items)
+  return f"{answer.rstrip()}\n\n{block}" if answer and block else answer or block
 
 
 if __name__ == "__main__":
