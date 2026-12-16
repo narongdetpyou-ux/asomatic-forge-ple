@@ -6,7 +6,10 @@ the evaluator: it sends a task, carries out the harness's requests in a
 temporary folder, answers MCP requests with a small fake MCP server, and
 checks what the harness did. Three scenarios: MCP tools offered directly, a
 large MCP catalog reached through mcp_find and mcp_call, and a task without
-MCP servers. It also checks the discipline routing and the read-only filter.
+MCP servers; then one or two scenarios for each design change of cycles
+AF-PLE-C02 (R1, R2) and AF-PLE-C03 (R4, R5, R9, R10, R11). It also checks the
+discipline routing, the read-only filter, and the agent loop's wrap-up and
+grace rules with a stand-in client.
 
 Run it from the harness folder with the packages in requirements.txt:
     python3 tools/offline_check.py
@@ -28,12 +31,22 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import openai
 import websockets
 
 HERE = pathlib.Path(__file__).resolve().parent.parent  # the harness folder
 MCP_URL = "http://127.0.0.1:8000/mcp/"
 PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
 FAILED = []
+EXECS = []  # every command the harness ran in the task folder
+WRAP_UP_TEXT = "Time is up for this step"
+MIDWAY_TEXT = "[The harness checked the plan's deliverables halfway"
+SELF_CHECK_TEXT = "The independent check gave no verdict"
+PROBE_HEADING = "## Environment (the harness's probe at the start)"
+ZIP_CMD = (
+    "mkdir -p out && python3 -c \"import zipfile; z = zipfile.ZipFile('out/package.zip', 'w');"
+    " z.writestr('calc.xlsx', 'x' * 10); z.writestr('docs/memo.docx', 'y' * 20); z.close()\""
+)
 
 
 def check(ok, what):
@@ -106,6 +119,45 @@ def slow_worker(done, rounds, m):
   if done == 0 or (m[-1]["role"] == "tool" and not asked_to_save(m)):
     return call("bash", command="sleep 21")
   return say("Summary: still in progress.")
+
+
+def wrap_up_asked(m):
+  return text_of(m[-1]).startswith(WRAP_UP_TEXT)
+
+
+def sleepy_planner(done, rounds, m):
+  """Explores with 2 s commands until the harness asks for the plan (R4)."""
+  if wrap_up_asked(m):
+    return say("Plan.\n7. Notes: memo goes to out/.\nDELIVERABLE: out/memo.md\nDISCIPLINES: civil")
+  return call("bash", command="sleep 2")
+
+
+def midway_worker(done, rounds, m):
+  """Works with 3 s commands and writes the memo only after the midway note (R9)."""
+  if wrap_up_asked(m):
+    return say("Summary: out of time.")
+  if m[-1]["role"] == "tool" and text_of(m[-1]).startswith("wrote"):
+    return say("Summary: out/memo.md written after the harness's note.")
+  if any(x["role"] == "tool" and MIDWAY_TEXT in text_of(x) for x in m):
+    return call("write_file", path="out/memo.md", content="memo\n")
+  return call("bash", command="sleep 3")
+
+
+def inputs_worker(done, rounds, m):
+  """Writes an archive, names inputs, leaves a declared template unchanged (R11)."""
+  if text_of(m[-1]).startswith(SAVE_ASKED):
+    return call("write_file", path="out/form.docx", content="form, filled in\n")
+  if asked_to_save(m):
+    return say(
+        "Summary: saved ./out/form.docx; out/package.zip holds calc.xlsx and"
+        " memo.docx, from templates/register.xlsx, register.xlsx and Basis.pdf."
+    )
+  if done == 0:
+    return call("bash", command=ZIP_CMD)
+  return say(
+      "Summary: delivered out/package.zip with calc.xlsx and memo.docx, from"
+      " templates/register.xlsx, register.xlsx and Basis.pdf."
+  )
 
 
 SCRIPTS = {
@@ -199,6 +251,31 @@ SCRIPTS = {
             "1. [HOLD] out/memo.md is missing."
         ),
     },
+    "midway": {
+        "planner": sleepy_planner,
+        "worker": midway_worker,
+        "verifier": lambda done, rounds, m: say("PASS"),
+    },
+    "inputs": {
+        "planner": lambda done, rounds, m: say(
+            "Plan.\nDELIVERABLE: out/package.zip\nDELIVERABLE: out/form.docx\n"
+            "DISCIPLINES: civil"
+        ),
+        "worker": inputs_worker,
+        "verifier": lambda done, rounds, m: say("PASS"),
+    },
+    "noverdict": {
+        "planner": lambda done, rounds, m: say(
+            "Plan.\nDELIVERABLE: out/memo.md\nDISCIPLINES: civil"
+        ),
+        "worker": lambda done, rounds, m: [
+            call("write_file", path="out/memo.md", content="memo\n"),
+            say("Summary v1: out/memo.md"),
+            say("Summary v2: out/memo.md, checked again"),
+            say("Summary v3: out/memo.md, checked again"),
+        ][done],
+        "verifier": lambda done, rounds, m: say(""),
+    },
 }
 
 
@@ -212,6 +289,7 @@ class Model:
   def reset(self, scenario, failures=()):
     with self.lock:
       self.scenario, self.requests, self.rounds, self.count = scenario, [], 0, 0
+      self.times = []
       # (status, body, headers) answered, in order, before any model reply
       self.failures = list(failures)
 
@@ -225,6 +303,7 @@ class Model:
     done = sum(m["role"] == "assistant" for m in messages)
     with self.lock:
       self.requests.append((seat, body))
+      self.times.append(time.monotonic())
       if seat == "verifier" and done == 0:
         self.rounds += 1
       self.count += 1
@@ -405,6 +484,7 @@ async def carry_out(msg, workdir, mcp):
   kind = msg["type"]
   try:
     if kind == "exec":
+      EXECS.append(msg["command"])
       proc = await asyncio.create_subprocess_exec(
           "bash",
           "-c",
@@ -726,6 +806,111 @@ async def scenarios(model, port):
         "the run ends with an answer that lists the deliverable as missing",
     )
     check(time.monotonic() - began < 75, "the run keeps to its 60 s budget")
+    wrap_ups = [b for _, b in model.requests if text_of(b["messages"][-1]).startswith(WRAP_UP_TEXT)]
+    check(
+        wrap_ups and all("tools" not in b and "tool_choice" not in b for b in wrap_ups),
+        f"no wrap-up request offers tools ({len(wrap_ups)} wrap-ups) (R10)",
+    )
+
+  with tempfile.TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    model.reset("midway")
+    EXECS.clear()
+    began = time.monotonic()
+    final, logs = await evaluate(port, work, None, "Write out/memo.md.", timeout=60)
+    planner, worker, verifier = (model.seats(s) for s in DIRECTED)
+    print("-- the plan within its share, one probe, a check halfway (R4, R5, R9) --")
+    asked_plan = [t for (seat, b), t in zip(model.requests, model.times)
+                  if seat == "planner" and wrap_up_asked(b["messages"])]
+    check(
+        len(asked_plan) == 1 and asked_plan[0] - began <= 6.0,
+        "the plan is asked for within the planner's 10 % share"
+        f" ({asked_plan[0] - began:.1f} s of 60 s)" if asked_plan else
+        "the plan is asked for within the planner's 10 % share (not asked)",
+    )
+    check(
+        sum("start_epoch" in c for c in EXECS) == 1,
+        "the harness probes the environment once",
+    )
+    firsts = [b[0]["messages"][1] for b in (planner, worker, verifier) if b]
+    check(
+        len(firsts) == 3
+        and all(PROBE_HEADING in text_of(m) and "python modules that import" in text_of(m)
+                for m in firsts),
+        "planner, worker and verifier each get the probe in their first message",
+    )
+    notes = [x for b in worker for x in b["messages"]
+             if x["role"] == "tool" and MIDWAY_TEXT in text_of(x)]
+    check(
+        notes and "out/memo.md" in text_of(notes[0]),
+        "the check halfway names the unwritten deliverable in a tool result",
+    )
+    check(
+        (work / "out/memo.md").is_file()
+        and not any(asked_to_save(b["messages"]) for b in worker),
+        "the worker wrote it after the note, so no save step was needed",
+    )
+    check(
+        final.get("final_message", "").startswith("Summary: out/memo.md written"),
+        "the run ends with the worker's summary",
+    )
+
+  with tempfile.TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    (work / "templates").mkdir()
+    (work / "out").mkdir()
+    (work / "templates/register.xlsx").write_text("register template\n")
+    (work / "out/form.docx").write_text("form template\n")
+    old = time.time() - 3600
+    for name in ("templates/register.xlsx", "out/form.docx"):
+      os.utime(work / name, (old, old))
+    model.reset("inputs")
+    final, logs = await evaluate(port, work, None, "Deliver out/package.zip and out/form.docx.")
+    planner, worker, verifier = (model.seats(s) for s in DIRECTED)
+    print("-- inputs, an unchanged template, an archive's members (R11) --")
+    asked = [b for b in worker if text_of(b["messages"][-1]).startswith(SAVE_ASKED)]
+    note = text_of(asked[0]["messages"][-1]) if asked else ""
+    check(
+        len(asked) == 1 and "- out/form.docx" in note and "out/package.zip" not in note,
+        "a declared path still holding its template gets a save step",
+    )
+    listing = text_of(verifier[0]["messages"][1]) if verifier else ""
+    # the listing section alone: the probe after it names the input files too
+    listing = listing.split("## Deliverables as the harness found them")[-1].split("\n## ")[0]
+    check(
+        "- out/package.zip: present" in listing and "- out/form.docx: present" in listing,
+        "the verifier's listing has both declared deliverables as present",
+    )
+    check(listing.count("form.docx") == 1,
+          "a file named two ways (./out/form.docx) is listed once")
+    check(
+        "- calc.xlsx (inside out/package.zip): present (10 bytes)" in listing
+        and "- docs/memo.docx (inside out/package.zip): present (20 bytes)" in listing,
+        "files the summary names are found as members of the declared archive",
+    )
+    check(
+        "register.xlsx" not in listing and "Basis.pdf" not in listing,
+        "inputs and names found nowhere else stay out of the listing",
+    )
+    check(
+        "register.xlsx" not in final.get("final_message", "").split("## Deliverables")[-1],
+        "the answer's listing leaves the inputs out too",
+    )
+
+  with tempfile.TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    model.reset("noverdict")
+    final, logs = await evaluate(port, work, None, "Write out/memo.md.")
+    planner, worker, verifier = (model.seats(s) for s in DIRECTED)
+    print("-- an empty verdict is no verdict (R10) --")
+    asked = [b for b in worker if text_of(b["messages"][-1]).startswith(SELF_CHECK_TEXT)]
+    started = sum(len(b["messages"]) == 2 for b in verifier)  # a fresh check
+    check(started == 2 and len(asked) == 2,
+          "each empty verdict leads to a self-check round, not a pass")
+    check(
+        final.get("final_message", "").startswith("Summary v3"),
+        "the answer is the summary after the last self-check",
+    )
 
 
 DIRECTED = ("planner", "worker", "verifier")
@@ -806,6 +991,111 @@ async def throttle_checks(serve):
     serve._PAUSE["used"], serve._PAUSE["hard"] = 0.0, None
 
 
+async def agent_checks(serve):
+  """Checks the agent loop's wrap-up and grace rules with a stand-in client."""
+  try:  # the HTTP package the installed openai SDK builds its errors on
+    import httpx2 as httpx
+  except ImportError:
+    import httpx
+  from openai.types.chat import ChatCompletion
+
+  def reply(content=None, calls=()):
+    message = {"role": "assistant", "content": content}
+    if calls:
+      message["tool_calls"] = [
+          {"id": f"c{i}", "type": "function",
+           "function": {"name": name, "arguments": json.dumps(args)}}
+          for i, (name, args) in enumerate(calls)
+      ]
+    return ChatCompletion.model_validate({
+        "id": "x", "object": "chat.completion", "created": 0, "model": "m",
+        "choices": [{"index": 0, "message": message,
+                     "finish_reason": "tool_calls" if calls else "stop"}],
+    })
+
+  class Completions:
+    def __init__(self, plan):
+      self.plan, self.requests = list(plan), []
+
+    async def create(self, **request):
+      self.requests.append(request)
+      delay, outcome = self.plan.pop(0)
+      await asyncio.sleep(delay)
+      if isinstance(outcome, Exception):
+        raise outcome
+      return outcome
+
+  class Session:
+    def __init__(self, left):
+      self.deadline, self.final_message, self.writes = time.monotonic() + left, "", []
+      self.workdir = "/tmp"
+
+    def time_left(self):
+      return self.deadline - time.monotonic()
+
+    async def log(self, text):
+      pass
+
+    async def usage(self, *args):
+      pass
+
+    async def write_file(self, path, content):
+      self.writes.append(path)
+      return len(content)
+
+  async def run(plan, left, until, grace=0):
+    completions = Completions(plan)
+    saved = serve.client
+    serve.client = type("C", (), {"chat": type("Ch", (), {"completions": completions})})()
+    try:
+      session = Session(left)
+      messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+      text = await serve.agent(session, messages, serve.TOOLS, until, grace=grace)
+      return text, completions.requests, session.writes, messages
+    finally:
+      serve.client = saved
+
+  write = reply(calls=[("write_file", {"path": "out/a.md", "content": "a"})])
+  text, requests, writes, _ = await run([(1.2, write)], 10, 9.5, grace=1.5)
+  check(
+      writes == ["out/a.md"] and len(requests) == 1 and text == "",
+      "a call in flight at the line finishes in its grace; its write runs (R9)",
+  )
+  text, requests, writes, _ = await run([(1.2, write), (0, reply("Answer"))], 10, 9.5)
+  check(
+      writes == [] and len(requests) == 2 and text == "Answer",
+      "without grace the same call is stopped at the line",
+  )
+  check(
+      "tools" not in requests[1] and "tool_choice" not in requests[1],
+      "the wrap-up request offers no tools (R10)",
+  )
+  text, requests, _, messages = await run([(0, reply("")), (0, reply("Answer"))], 10, 20)
+  check(
+      text == "Answer" and len(requests) == 2
+      and text_of(requests[1]["messages"][-1]) == serve.WRAP_UP_AGAIN["content"]
+      and all("tools" not in r for r in requests),
+      "an empty wrap-up answer is asked for once more, without tools (R10)",
+  )
+  text, requests, _, _ = await run([(0, reply("")), (0, reply(""))], 10, 20)
+  check(text == "" and len(requests) == 2, "and only once")
+  refused = openai.BadRequestError(
+      "Error code: 400 - Requests which include tool_use or tool_result blocks must define tools.",
+      response=httpx.Response(400, request=httpx.Request("POST", "http://x")), body=None)
+  try:
+    text, requests, _, _ = await run([(0, refused), (0, reply("Answer"))], 10, 20)
+    check(
+        text == "Answer" and requests[1].get("tool_choice") == "none"
+        and requests[1].get("tools") and serve._WRAP_TOOLS["needed"],
+        "an API that refuses a wrap-up without tools gets them with tool_choice none",
+    )
+  finally:
+    serve._WRAP_TOOLS["needed"] = False
+  for verdict, expected in (("PASS", True), ("**Pass.**", True), ("", False),
+                            ("  \n", False), ("1. [HOLD] x", False)):
+    check(serve.passed(verdict) == expected, f"passed({verdict!r}) is {expected} (R10)")
+
+
 def unit_checks():
   """Checks the routing and the read-only filter directly."""
   os.environ.setdefault("MODEL_NAME", "claude-opus-5-5")
@@ -837,6 +1127,8 @@ def unit_checks():
     )
   print("-- model API throttles --")
   asyncio.run(throttle_checks(serve))
+  print("-- the agent loop's wrap-up and grace --")
+  asyncio.run(agent_checks(serve))
 
 
 def main():
@@ -884,7 +1176,8 @@ def main():
     kinds = {e.get("ev") for e in events}
     check(events and all(isinstance(e.get("t"), (int, float)) for e in events),
           "TRACE=1 prints one JSON event per line")
-    wanted = {"start", "stage", "call", "tool", "plan", "summary", "verdict", "deliverables", "end"}
+    wanted = {"start", "probe", "stage", "call", "tool", "plan", "summary", "verdict",
+              "deliverables", "midway", "end"}
     check(wanted <= kinds, f"the trace has every kind of event (missing: {sorted(wanted - kinds)})")
     print(f"the trace is in {log.name}")
   print(f"\n{len(FAILED)} failed" if FAILED else "\nall checks passed")

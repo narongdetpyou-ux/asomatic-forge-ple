@@ -43,6 +43,7 @@ import asyncio
 import contextvars
 import json
 import os
+import posixpath
 import re
 import shlex
 import time
@@ -67,6 +68,20 @@ WRAP_UP = {
     "role": "user",
     "content": "Time is up for this step. Stop and reply with your answer.",
 }
+# R10 (cycle AF-PLE-C03): a wrap-up request offers no tools, so the answer
+# comes as text; an empty answer is asked for once more, with this request,
+# while this many seconds are left. An API that refuses a request without its
+# tools (because the conversation holds tool calls) gets them back with
+# tool_choice "none" for the rest of the run.
+WRAP_UP_AGAIN = {
+    "role": "user",
+    "content": (
+        "Time is up for this step, and your last reply was empty. Reply now with"
+        " your answer as text; no tools are available."
+    ),
+}
+REASK_MIN_SEC = 5
+_WRAP_TOOLS = {"needed": False}
 # a longer tool result loses its middle; lower it for a small context window
 RESULT_CHARS = int(os.environ.get("RESULT_CHARS", "20000"))
 # Seconds between retries once the SDK's own quick retries are exhausted.
@@ -133,7 +148,8 @@ PREFLIGHT_NOOP = os.environ.get("PREFLIGHT_NOOP") == "1"
 # the path a run took can be reviewed afterwards.
 TRACE = os.environ.get("TRACE") == "1"
 TRACE_CHARS = 1500  # characters of a message or tool result that an event keeps
-# the planner wraps up once it has used this share of the task's time
+# the planner wraps up once it has used this share of the task's time; its
+# plan call starts a wrap-up allowance before that (cycle AF-PLE-C03, R4)
 PLAN_SHARE = 0.1
 # the worker wraps up when this share is left, to keep time for checking and
 # fixing
@@ -175,7 +191,9 @@ client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 # (AG-COMP-LAW).
 PLANNER = """You are the planning lead of an engineering team (structural, civil, electrical and mechanical). \
 Another engineer will carry out your plan in a Linux container with no internet access. Inspect the task's files and \
-messages with your tools (bash starts in {workdir}), but do not create, change, send or delete anything.{mcp}
+messages with your tools (bash starts in {workdir}), but do not create, change, send or delete anything. The harness's \
+probe of the environment follows the task: it lists the folders and the tools that work, so do not list or probe them \
+again.{mcp}
 
 Then reply with the plan, under these headings:
 1. Documents: every file or message that matters, with its revision, date and status. Where a document exists in \
@@ -190,8 +208,11 @@ levels and clearances shared between services).
 5. Gaps: what is still missing after searching every file and tool, and the conservative assumption to use for each, \
 with its basis. Nobody can answer questions during the task, so never plan to stop or wait.
 6. Method and checks: how to compute each result, and how to verify it against each HARD requirement.
+7. Notes for the engineer, so that nothing is opened, listed or probed twice: for each source you read, its path \
+(sheet, page or message) and the values taken from it, with units; and any command or module that failed, with what \
+worked instead.
 
-End with one line per deliverable giving its exact path as the task states it (a folder path ends with /), then one \
+Keep the plan within about 1,500 words: facts, values, paths and decisions, not prose. End with one line per deliverable giving its exact path as the task states it (a folder path ends with /), then one \
 line naming the disciplines that govern the work, chosen from structural, civil, electrical and mechanical, for \
 example:
 DELIVERABLE: /work/output/design_report.docx
@@ -210,9 +231,11 @@ How the team works:
 question, a hold or a request for more information earns nothing. Where documents conflict, use the governing one \
 (normally the latest revision) and say why in the deliverable. Where data is missing after a full search, adopt a \
 conservative assumption, state its basis, and carry on.
+- The plan's notes and the harness's environment probe already cover the folders, the tools that work and the sources \
+the planner read: do not list or probe them again, and open a source again only for values the notes do not give.
 - Write a complete first draft of every deliverable early, exactly at the path and in the format the task asks, then \
 improve it. Files already written still count if time runs out. The harness checks each path on the plan's \
-DELIVERABLE lines when your time is up.
+DELIVERABLE lines halfway through your time and again when it is up.
 - Compute with code, not by hand. Keep units explicit, and convert units only with a stated factor.
 - Meet every HARD requirement first. Only then optimize the objective (for example cost), with prices and rates from \
 the task's files, never invented ones. Report the margin to each governing limit.
@@ -232,10 +255,10 @@ graded together with your files."""
 # Verifier: the team's independent reviewers (AG-QA-HSE, AG-COMP-LAW,
 # AG-CX-TC). It sees only the task, the plan and the worker's summary.
 VERIFIER = """You are the independent checker of an engineering team; you did not do this work. You get the task, \
-the plan, the engineer's summary of what was delivered, and the harness's own check of the deliverables' paths. Open \
-every deliverable with your tools (bash starts in \
-{workdir}) and check it against the task and the source documents, but do not create, change, send or delete \
-anything.{mcp}
+the plan, the engineer's summary of what was delivered, the harness's own check of the deliverables' paths, and its \
+probe of the environment (the folders and the tools that work; do not list or probe them again). Open every \
+deliverable with your tools (bash starts in {workdir}) and check it against the task and the source documents, but do \
+not create, change, send or delete anything.{mcp}
 
 Check, in this order:
 1. Each deliverable exists at the exact path, in the asked format, and opens.
@@ -267,10 +290,55 @@ CLAIMED = re.compile(
 # paths itself, whatever the summary says
 DECLARED = re.compile(r"^\W*DELIVERABLE:\s*(.+?)\s*$", re.M)
 MAX_CHECKED = 40  # paths one deliverables check looks at
-SAVE_STEP = """The harness cannot find these deliverables, or they are empty:
+MAX_ROOTS = 8  # folders a relative file name in a summary is looked for in
+# how the listing words a state other than present, empty or missing
+STATE_WORDS = {
+    "unchanged": "unchanged since the start (an input or a template, not written in this run)",
+}
+# R5 (cycle AF-PLE-C03): the harness probes the environment once, at the start,
+# and gives every seat the result, so that no stage lists or probes it again.
+# The same commands run for every task. start_epoch is the container's clock,
+# against which the deliverables check tells written files from inputs (R11).
+PROBE = r"""echo "start_epoch $(date +%s)"
+echo "working directory: $(pwd)"
+echo "commands found: $(for t in python3 soffice libreoffice pandoc pdftotext pdftoppm unzip zip gs convert dot; do command -v "$t" >/dev/null 2>&1 && printf '%s ' "$t"; done)"
+T=; command -v timeout >/dev/null 2>&1 && T="timeout 60"
+(cd /tmp 2>/dev/null || cd /; $T python3 - 2>&1 <<'PY'
+import importlib, sys
+names = ("numpy scipy pandas openpyxl xlsxwriter docx pptx reportlab fpdf pypdf PyPDF2"
+         " fitz pdfplumber matplotlib ezdxf ifcopenshell shapely sympy CoolProp pint lxml PIL yaml").split()
+found, absent = [], []
+for name in names:
+    try:
+        importlib.import_module(name)
+        found.append(name)
+    except Exception:
+        absent.append(name)
+print("python " + sys.version.split()[0])
+print("python modules that import: " + " ".join(found))
+print("python modules that do not: " + " ".join(absent))
+PY
+)
+echo "files and folders, 3 levels deep (file sizes in bytes):"
+find . -mindepth 1 -maxdepth 3 -not -path '*/.*' \( -type d -printf '%p/\n' -o -type f -printf '%p %s\n' \) 2>/dev/null | sort | head -n 200
+n=$(find . -mindepth 1 -maxdepth 3 -not -path '*/.*' 2>/dev/null | wc -l)
+[ "$n" -gt 200 ] && echo "... and $((n - 200)) more"
+true"""
+PROBE_CHARS = 6000  # characters of the probe's output the seats get
+SAVE_STEP = """The harness cannot find these deliverables, or they are empty or unchanged since the start:
 {missing}
-Save each one now at its exact path from the work you have, even if it is not finished; if your summary names a \
-file wrongly, correct the summary instead. Then reply with your full summary."""
+Save each one now at its exact path from the work you have: first the smallest valid version (the right format, with \
+the parts you have), one file per call, then improve it only if time allows. If your summary names a file wrongly, \
+correct the summary instead. Then reply with your full summary."""
+# R9 (cycle AF-PLE-C03): the harness's check halfway through the worker's time,
+# added to the tool result that crosses the midpoint
+MIDWAY = """[The harness checked the plan's deliverables halfway through your time: {missing} not written yet. Write a \
+first complete version of each now at its exact path, then improve it.]"""
+# R10: an empty verdict is no verdict, never PASS; with time for a fix round
+# the engineer checks its own work instead
+SELF_CHECK = """The independent check gave no verdict, so check your own work: open each deliverable again, compare it \
+with every part the task asks for and with each HARD requirement, and fix what is missing or wrong. Update the files \
+in place, open them again to check, then reply with your updated summary."""
 
 FIX = """An independent checker opened your files and found these gaps:
 {verdict}
@@ -766,55 +834,143 @@ async def run_tool(session, fn, mcp):
     return f"error: {type(exc).__name__}: {exc}"
 
 
-async def check_deliverables(session, declared, summary, at):
+# The deliverables check's shell function: prints a path's state and detail,
+# tab-separated. A file or folder not written since the start ($S, the
+# container's clock at the start; empty when unknown) is "unchanged".
+STATE_SH = r"""S={start}
+state() {{
+  if [ ! -e "$1" ]; then printf 'missing\t-'; return; fi
+  if [ -d "$1" ]; then
+    n=$(find "$1" -type f -size +0 2>/dev/null | wc -l); c=$n
+    [ -n "$S" ] && c=$(find "$1" -type f -size +0 -newermt "@$S" 2>/dev/null | wc -l)
+    if [ "$c" -gt 0 ]; then printf 'present\t%s files' "$c"
+    elif [ "$n" -gt 0 ]; then printf 'unchanged\t%s files' "$n"
+    else printf 'empty\t0 files'; fi
+    return
+  fi
+  if [ ! -s "$1" ]; then printf 'empty\t0 bytes'; return; fi
+  if [ -n "$S" ] && [ "$(stat -c %Y "$1")" -lt "$S" ]; then
+    printf 'unchanged\t%s bytes' "$(stat -c %s "$1")"; return
+  fi
+  printf 'present\t%s bytes' "$(stat -c %s "$1")"
+}}
+members() {{
+  python3 -c 'import sys, zipfile
+for i in zipfile.ZipFile(sys.argv[1]).infolist():
+    print("member\t%s\t%s\t%d" % (sys.argv[1], i.filename, i.file_size))' "$1" 2>/dev/null | head -n 300
+}}"""
+
+
+async def harness_exec(session, command):
+  """Runs one of the harness's own commands in the container.
+
+  Unlike `run_tool`, the output is not clipped, since the harness reads it
+  itself.
+
+  Returns:
+    The command's output, or "error: ..." if it could not run.
+  """
+  try:
+    return str((await session.exec(command)).get("output", ""))
+  except (taskbridge.TaskError, KeyError, ValueError, RuntimeError, AttributeError) as exc:
+    return f"error: {type(exc).__name__}: {exc}"
+
+
+async def check_deliverables(session, declared, summary, at, start=None):
   """Checks the declared deliverables and the files `summary` names in the container.
 
-  Absolute paths are tested as given; relative ones are looked for under the
-  working directory, at any depth, since a summary may name them from a task
-  folder. A folder counts as present when it holds a non-empty file.
+  A declared path is tested as given; a relative one that is not there is also
+  looked for at any depth under the working directory among the files written
+  since the start. A file the summary names counts only where it can be a
+  deliverable (cycle AF-PLE-C03, R11): an absolute path, a path under the
+  working directory or under a declared deliverable's folder, or a member of a
+  declared archive; names found nowhere else, and inputs unchanged since the
+  start, are left out of the listing instead of being matched to any file of
+  that name. A folder counts as present when it holds a non-empty file written
+  since the start.
 
   Args:
     session: Active `taskbridge.Session` for the task.
     declared: Paths from the plan's DELIVERABLE lines.
     summary: The worker's latest summary.
     at: The moment of the check, for the trace.
+    start: The container's clock at the start (whole seconds), or None.
 
   Returns:
     `(state, path, detail)` for each path, declared ones first; the state is
-    "present", "empty" or "missing".
+    "present", "empty", "missing" or, for a declared path, "unchanged".
   """
+  declared = list(declared)[:MAX_CHECKED]
   named = [m.group(1) for m in CLAIMED.finditer(summary or "")]
-  paths = list(dict.fromkeys([*declared, *named]))[:MAX_CHECKED]
-  if not paths:
+  named = [p for p in dict.fromkeys(named) if p not in declared][:MAX_CHECKED]
+  if not declared and not named:
     return []
-  lines = []
-  for path in paths:
+  roots = ["."]
+  for path in declared:
+    folder = path.rstrip("/") if path.endswith("/") else posixpath.dirname(path)
+    roots.append(folder or ("/" if path.startswith("/") else "."))
+  roots = list(dict.fromkeys(roots))[:MAX_ROOTS]
+  candidates = {}
+  for path in named:
+    if not path.startswith("/"):
+      candidates[path] = list(dict.fromkeys(
+          posixpath.normpath(posixpath.join(root, path)) for root in roots))
+  probes = list(dict.fromkeys(
+      [*declared, *(p for p in named if p.startswith("/")),
+       *(c for found in candidates.values() for c in found)]))
+  stamp = "" if start is None else str(int(start))
+  lines = [STATE_SH.format(start=stamp)]
+  for path in probes:
     quoted = shlex.quote(path)
-    if path.startswith("/"):
-      find = f'f={quoted}; [ -e "$f" ] || f='
-    else:
+    find = f"f={quoted}"
+    if path in declared and not path.startswith("/") and stamp:
       pattern = shlex.quote("*/" + path.lstrip("./").rstrip("/"))
-      find = f"f=$(find . -maxdepth 8 -path {pattern} 2>/dev/null | head -n 1)"
-    lines.append(
-        f'{find}; if [ -z "$f" ]; then s=missing; d=-; elif [ -d "$f" ]; then'
-        f' n=$(find "$f" -type f -size +0 2>/dev/null | wc -l);'
-        f' if [ "$n" -gt 0 ]; then s=present; else s=empty; fi; d="$n files";'
-        f' elif [ -s "$f" ]; then s=present; d="$(stat -c %s "$f") bytes";'
-        f" else s=empty; d='0 bytes'; fi; printf '%s\\t%s\\t%s\\n' \"$s\" {quoted} \"$d\""
-    )
-  out = await run_tool(
-      session, {"name": "bash", "arguments": json.dumps({"command": "\n".join(lines)})}, {}
-  )
-  found = {}
-  for line in str(out).splitlines():
+      find += (f'; [ -e "$f" ] || f=$(find . -maxdepth 8 -path {pattern} -newermt "@$S"'
+               f" 2>/dev/null | head -n 1); [ -n \"$f\" ] || f={quoted}")
+    lines.append(f"{find}; printf 'path\\t%s\\t%s\\t%s\\t%s\\n' {quoted} \"$(state \"$f\")\" \"$f\""
+                 f" \"$(realpath -m -- \"$f\" 2>/dev/null)\"")
+  for path in declared:
+    if path.lower().endswith(".zip"):
+      lines.append(f"[ -f {shlex.quote(path)} ] && members {shlex.quote(path)}")
+  out = await harness_exec(session, "\n".join(lines))
+  found, members = {}, []
+  for line in out.splitlines():
     parts = line.split("\t")
-    if len(parts) == 3 and parts[1] in paths:
-      found[parts[1]] = (parts[0], parts[2])
-  items = []
-  for path in paths:
-    state, detail = found.get(path, ("missing", "-"))
-    items.append((state, path, detail))
-  trace("deliverables", at=at, declared=len(declared), items=[list(i) for i in items])
+    if parts[0] == "path" and len(parts) == 6:
+      found[parts[1]] = tuple(parts[2:])
+    elif parts[0] == "member" and len(parts) == 4 and not parts[2].endswith("/"):
+      members.append((parts[1], parts[2], parts[3]))
+  items, left_out, listed = [], [], set()  # listed: real paths already shown
+
+  def add(state, path, detail, real=""):
+    if path not in (p for _, p, _ in items) and not (real and real in listed):
+      items.append((state, path, detail))
+      listed.add(real)
+
+  for path in declared:
+    state, detail, where, real = found.get(path, ("missing", "-", path, ""))
+    if state != "missing" and where not in (path, ""):
+      detail += f", at {where}"
+    add(state, path, detail, real)
+  for path in named:
+    hits = [(c, found.get(c, ("missing", "-", c, ""))) for c in candidates.get(path, [path])]
+    hit = next(((c, f) for c, f in hits if f[0] != "missing"), None)
+    if hit and hit[1][0] == "unchanged":
+      left_out.append(path)  # an input the summary mentions
+    elif hit:
+      add(hit[1][0], hit[0], hit[1][1], hit[1][3])
+    elif path.startswith("/"):
+      add("missing", path, "-")  # the summary names a file that is not there
+    else:
+      base = path[2:] if path.startswith("./") else path
+      member = next((m for m in members if m[1] == base or m[1].endswith("/" + base)), None)
+      if member:
+        add("present", f"{member[1]} (inside {member[0]})", f"{member[2]} bytes")
+      else:
+        left_out.append(path)
+  items = items[:MAX_CHECKED]
+  trace("deliverables", at=at, declared=len(declared), items=[list(i) for i in items],
+        left_out=left_out[:20])
   return items
 
 
@@ -823,8 +979,36 @@ def listing_block(items):
   if not items:
     return ""
   return "## Deliverables as the harness found them\n" + "\n".join(
-      f"- {p}: {s}" + ("" if d == "-" else f" ({d})") for s, p, d in items
+      f"- {p}: {STATE_WORDS.get(s, s)}" + ("" if d == "-" else f" ({d})")
+      for s, p, d in items
   )
+
+
+async def probe(session):
+  """Probes the environment once at the start (cycle AF-PLE-C03, R5).
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+
+  Returns:
+    `(start, block)`: the container's clock at the start in whole seconds (or
+    None), and the probe's output as a section for the seats' first messages
+    (empty if the probe failed).
+  """
+  out = await harness_exec(session, PROBE)
+  found = re.search(r"^start_epoch (\d+)\s*$", out, re.M)
+  start = int(found.group(1)) if found else None
+  if out.startswith("error:"):
+    trace("probe", start_epoch=start, chars=0, error=clipped(out, 400))
+    return start, ""
+  body = "\n".join(
+      line for line in out.splitlines() if not line.startswith("start_epoch ")
+  ).strip()
+  if len(body) > PROBE_CHARS:
+    body = body[:PROBE_CHARS] + "\n[...]"
+  block = f"## Environment (the harness's probe at the start)\n{body}"
+  trace("probe", start_epoch=start, chars=len(block), text=clipped(block))
+  return start, block
 
 
 async def recover(session, messages, exc, waits, until):
@@ -1082,12 +1266,14 @@ def conversation(system, session, prompt, **fields):
   ]
 
 
-async def agent(session, messages, tools, until, final=False, mcp=None):
+async def agent(session, messages, tools, until, final=False, mcp=None, grace=0,
+                checkpoint=None):
   """Runs the tool-calling loop on `messages` until the model answers.
 
   Prompts the model to wrap up immediately once fewer than `until` seconds
-  remain on the task clock. When `final` is `True`, updates
-  `session.final_message` with each non-empty response.
+  remain on the task clock. The wrap-up request offers no tools, and an empty
+  wrap-up answer is asked for once more (cycle AF-PLE-C03, R10). When `final`
+  is `True`, updates `session.final_message` with each non-empty response.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -1097,6 +1283,12 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
       up.
     final: Whether to record responses in `session.final_message`.
     mcp: The MCP tools this seat may call, by function name.
+    grace: Seconds a model call still running at `until` may go on (R9); if
+      it ends with tool calls, they run and the step ends without a wrap-up
+      call, and if it runs out, the step ends.
+    checkpoint: `(left, check)`: once a step's tools have run with `left`
+      seconds or fewer remaining, `check()` runs once and any note it returns
+      is added to the last tool result (R9).
 
   Returns:
     The final text response produced by this agent step.
@@ -1104,52 +1296,67 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
   mcp = mcp or {}
   # head: the start of an answer cut off at the output limit
   nudges, head, waits, step = 0, "", iter(RETRY_WAITS), 0
+  asked = again = False  # the wrap-up request sent; an empty answer asked again
   while True:
     left = session.time_left()  # None when the task has no time limit
     wrap_up = left is not None and left < until
-    if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
+    if wrap_up and not asked:  # asked once, also on a retry
+      asked = True
       messages.append(dict(WRAP_UP))
       trace("wrap_up", left_s=round(left))
-    # A call still running when the wrap-up starts is stopped. The wrap-up call
-    # itself gets at most WRAP_UP_SEC and stops at the time limit; if it takes
-    # longer, the step returns head, its answer so far.
+    # A call still running when the wrap-up starts is stopped, after `grace`
+    # seconds more. The wrap-up call itself gets at most WRAP_UP_SEC and stops
+    # at the time limit; if it takes longer, the step returns head, its answer
+    # so far.
     if left is None:
       timeout = None
     elif wrap_up:
       timeout = min(WRAP_UP_SEC, left)
     else:
-      timeout = left - until
+      timeout = left - until + grace
     removed = fold(messages)
     if removed:
       trace("fold", removed=removed, messages=len(messages))
       await session.log(f"folded old steps to stay within {MAX_MESSAGES} messages")
     step, began = step + 1, time.monotonic()
+    request = {
+        "model": MODEL,
+        "messages": marked(messages),
+        **REASONING,
+        "max_completion_tokens": MAX_OUTPUT_TOKENS,
+    }
+    if not wrap_up:
+      request.update(tools=tools, tool_choice="auto")
+    elif _WRAP_TOOLS["needed"]:
+      request.update(tools=tools, tool_choice="none")
     try:
       reply = await asyncio.wait_for(
-          client.chat.completions.create(
-              model=MODEL,
-              messages=marked(messages),
-              tools=tools,
-              tool_choice="none" if wrap_up else "auto",
-              **REASONING,
-              max_completion_tokens=MAX_OUTPUT_TOKENS,
-          ),
-          timeout,
+          client.chat.completions.create(**request), timeout
       )
     except asyncio.TimeoutError:
-      trace("timeout", step=step, wrap_up=wrap_up)
-      if wrap_up:
+      trace("timeout", step=step, wrap_up=wrap_up, grace=bool(grace))
+      if wrap_up or grace:
         return head
       continue
     except openai.APIError as exc:
-      trace("error", step=step, status=getattr(exc, "status_code", None),
-            message=clipped(str(exc), 400))
+      status = getattr(exc, "status_code", None)
+      trace("error", step=step, status=status, message=clipped(str(exc), 400))
+      if (wrap_up and "tools" not in request and status == 400
+          and not CONTEXT_FULL.search(str(exc)) and not OPAQUE_400.search(str(exc))):
+        # this API wants the tools in every request: offer them, but not for
+        # use, in this and every later wrap-up
+        _WRAP_TOOLS["needed"] = True
+        trace("wrap_up_tools", step=step)
+        await session.log("wrap-up requests now offer the tools with tool_choice none")
+        continue
       if await recover(session, messages, exc, waits, until):
         trace("retry", step=step)
         continue
       trace("gave_up", step=step)
       raise
     waits = iter(RETRY_WAITS)
+    # the call was still running at the wrap-up line and finished in its grace
+    late = not wrap_up and grace > 0 and left is not None and session.time_left() < until
     if reply.usage:
       details = getattr(reply.usage, "prompt_tokens_details", None)
       await session.usage(
@@ -1176,6 +1383,8 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
           cached_tokens=getattr(details, "cached_tokens", None),
           finish=reply.choices[0].finish_reason,
           wrap_up=wrap_up,
+          tools=len(request.get("tools") or []),
+          late=late,
           content=clipped(message.content or ""),
           tool_calls=[
               {"name": c.function.name, "args": clipped(c.function.arguments or "", 400)}
@@ -1194,6 +1403,16 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
         # a fix round, or the request to go on after a cut-off reply, continues
         # from this answer
         messages.append(turn)
+      now = session.time_left()
+      if wrap_up and not text.strip() and not again and (now is None or now > REASK_MIN_SEC):
+        # R10: an empty wrap-up answer is asked for once more
+        again = True
+        if messages[-1] == WRAP_UP:
+          messages[-1] = dict(WRAP_UP_AGAIN)
+        else:
+          messages.append(dict(WRAP_UP_AGAIN))
+        trace("re_ask", step=step)
+        continue
       if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
         return text
       nudges, head = nudges + 1, text
@@ -1227,6 +1446,17 @@ async def agent(session, messages, tools, until, final=False, mcp=None):
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
+    now = session.time_left()
+    if checkpoint and now is not None and now <= checkpoint[0]:
+      note = await checkpoint[1]()
+      checkpoint = None
+      trace("midway", left_s=round(now), note=clipped(note or "", 400))
+      if note:
+        messages[-1]["content"] += f"\n{note}"
+    if late:
+      # R9: the call in flight at the line used its grace; its tools ran
+      trace("grace", step=step, left_s=round(session.time_left()))
+      return head
     if left is not None:
       messages[-1]["content"] += (
           f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
@@ -1273,9 +1503,9 @@ def passed(verdict):
 
   Returns:
     `True` for PASS alone in any letter case (Markdown emphasis and a full stop
-    aside), or for an empty reply.
+    aside). An empty reply is no verdict, not a pass (cycle AF-PLE-C03, R10).
   """
-  return verdict.strip("*_. \r\n\t").upper() in ("", "PASS")
+  return (verdict or "").strip("*_. \r\n\t").upper() == "PASS"
 
 
 async def solve(session):
@@ -1319,6 +1549,9 @@ async def run_team(session):
   trace("start", model=MODEL, budget_s=total, time_cap_s=TIME_CAP_SEC, workdir=session.workdir,
         max_output_tokens=MAX_OUTPUT_TOKENS, result_chars=RESULT_CHARS,
         max_messages=MAX_MESSAGES, effort=EFFORT, pause_max_s=PAUSE_MAX_SEC)
+  # R5: one probe of the environment for every seat; R11: its clock
+  start, env = await probe(session)
+  with_env = (lambda text: f"{text}\n\n{env}") if env else (lambda text: text)
 
   def until(share):
     """Computes the remaining seconds when `share` of total task time is left.
@@ -1363,11 +1596,13 @@ async def run_team(session):
   work_tools, work_mcp, work_note = toolset(TOOLS, mcp, read_only=False)
   _SEAT.set("planner")
   trace("stage", mcp_tools=len(mcp))
+  # R4 (cycle AF-PLE-C03): the plan call starts a wrap-up allowance before the
+  # planner's share ends, so that the plan is written within the share
   plan = await agent(
       session,
-      conversation(PLANNER, session, task, mcp=look_note),
+      conversation(PLANNER, session, with_env(task), mcp=look_note),
       look_tools,
-      until(1 - PLAN_SHARE),
+      until(1 - PLAN_SHARE) + reserve,
       mcp=look_mcp,
   )
   await session.log(f"plan: {plan[:1000]}")
@@ -1380,22 +1615,34 @@ async def run_team(session):
   work = conversation(
       WORKER,
       session,
-      f"{task}\n\n## Plan\n{plan}",
+      with_env(f"{task}\n\n## Plan\n{plan}"),
       mcp=work_note,
       briefs=notes,
   )
   declared = [p.strip("*`'\" ") for p in DECLARED.findall(plan or "")]
   declared = list(dict.fromkeys(p for p in declared if p))[:MAX_CHECKED]
+  checkpoint = None
+  left = session.time_left()
+  if declared and left is not None and left > work_until:
+
+    async def midway():
+      """R9: names the declared deliverables not written by mid-stage."""
+      found = await check_deliverables(session, declared, "", "midway", start)
+      gaps = [p for s, p, _ in found if s != "present"]
+      return MIDWAY.format(missing=", ".join(gaps)) if gaps else ""
+
+    checkpoint = ((left + work_until) / 2, midway)
   # the worker wraps up early enough that its last call leaves a save step and
   # the check their time
   summary = await agent(
-      session, work, work_tools, work_until, final=True, mcp=work_mcp
+      session, work, work_tools, work_until, final=True, mcp=work_mcp,
+      checkpoint=checkpoint,
   )
   trace("summary", chars=len(summary or ""), text=clipped(summary or ""))
   # R1: the harness checks the plan's declared deliverables and the files the
   # summary names itself, even when the summary is empty, and gives the worker
   # one save step for any that are missing
-  items = await check_deliverables(session, declared, summary, "worker")
+  items = await check_deliverables(session, declared, summary, "worker", start)
   missing = [p for s, p, _ in items if s != "present"]
   left = session.time_left()
   if missing and (left is None or left - save_until >= min_step / 2):
@@ -1403,14 +1650,16 @@ async def run_team(session):
         missing="\n".join(f"- {p}" for p in missing))})
     _SEAT.set("fixer")
     trace("stage", round=0)
-    # at most a step and a wrap-up allowance, and never into the check's time
+    # at most a step and a wrap-up allowance, and never into the check's time;
+    # R9: a call still running at the line may finish within half the allowance
     save_at = save_until if left is None else max(save_until, left - min_step - reserve)
     summary = (
-        await agent(session, work, work_tools, save_at, final=True, mcp=work_mcp)
+        await agent(session, work, work_tools, save_at, final=True, mcp=work_mcp,
+                    grace=reserve / 2)
         or summary
     )
     trace("summary", round=0, chars=len(summary or ""), text=clipped(summary or ""))
-    items = await check_deliverables(session, declared, summary, "save")
+    items = await check_deliverables(session, declared, summary, "save", start)
     missing = [p for s, p, _ in items if s != "present"]
   for check in range(1, MAX_FIX_ROUNDS + 1):
     check_until = until(CHECK_SHARE / 2)
@@ -1432,16 +1681,21 @@ async def run_team(session):
       review += "\n\n" + listing_block(items)
     verdict = await agent(
         session,
-        conversation(VERIFIER, session, review, mcp=look_note, briefs=notes),
+        conversation(VERIFIER, session, with_env(review), mcp=look_note, briefs=notes),
         look_tools,
         check_until,
         mcp=look_mcp,
     )
     await session.log(f"verifier: {verdict[:1000]}")
-    trace("verdict", round=check, passed=passed(verdict), text=clipped(verdict))
+    # R10: an empty verdict is no verdict; a fix round then checks the work
+    empty = not (verdict or "").strip()
+    trace("verdict", round=check, passed=passed(verdict), empty=empty, text=clipped(verdict))
     if passed(verdict) or not time_for(fix_until):
       break
-    work.append({"role": "user", "content": FIX.format(verdict=verdict)})
+    work.append({
+        "role": "user",
+        "content": SELF_CHECK if empty else FIX.format(verdict=verdict),
+    })
     _SEAT.set("fixer")
     trace("stage", round=check)
     summary = (
@@ -1451,14 +1705,14 @@ async def run_team(session):
         or summary
     )
     trace("summary", round=check, chars=len(summary or ""), text=clipped(summary or ""))
-    items = await check_deliverables(session, declared, summary, f"fix {check}")
+    items = await check_deliverables(session, declared, summary, f"fix {check}", start)
     missing = [p for s, p, _ in items if s != "present"]
   answer = summary or session.final_message or ""
   # R1: the answer carries the harness's own listing of the deliverables as
   # they are at the end
   left = session.time_left()
   if items and (left is None or left > 1):
-    items = await check_deliverables(session, declared, answer, "end")
+    items = await check_deliverables(session, declared, answer, "end", start)
   block = listing_block(items)
   return f"{answer.rstrip()}\n\n{block}" if answer and block else answer or block
 
