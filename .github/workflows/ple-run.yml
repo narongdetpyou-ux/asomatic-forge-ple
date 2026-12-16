@@ -27,10 +27,15 @@ on:
         description: "Dev task ids, comma-separated (dev and preflight modes)"
         default: seismic-diaphragm-shear,footing-settlement-verification
       model:
-        description: "auto: aistudio when the GEMINI_API_KEY_GEMMA secret is set, else nvidia when NVIDIA_API_KEY is set, else gpt-oss. aistudio: the model in submission.yaml (Gemini 3.8 Flash) through Google AI Studio. nvidia: gpt-oss-120b on NVIDIA's free API catalog. gpt-oss: gpt-oss-120b through OpenRouter. typhoon: test only"
+        description: "auto: aistudio when the GEMINI_API_KEY_GEMMA secret is set, else nvidia when NVIDIA_API_KEY is set, else gpt-oss. aistudio: the model in submission.yaml (Gemini 3.8 Flash) through Google AI Studio. nvidia: gpt-oss-120b on NVIDIA's free API catalog (retired there on 2026-09-03: use gpt-oss). gpt-oss: gpt-oss-120b through OpenRouter. typhoon: test only"
         type: choice
         options: [auto, aistudio, nvidia, gpt-oss, typhoon]
         default: auto
+      judge:
+        description: "model: the run's own model judges (gpt-oss runs: Claude Opus 5.5 on OpenRouter). opus: Claude Opus 5.5, the leaderboard's judge, on OpenRouter for aistudio runs too (needs OpenRouter credit)"
+        type: choice
+        options: [model, opus]
+        default: model
   pull_request:
     types: [opened, synchronize, reopened, labeled]
     paths:
@@ -543,6 +548,7 @@ jobs:
         if: env.MODEL_CHOICE == 'gpt-oss' || env.MODEL_CHOICE == 'nvidia' || env.MODEL_CHOICE == 'aistudio'
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          JUDGE_INPUT: ${{ inputs.judge || 'model' }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: |
           python3 - <<'PY'
@@ -552,8 +558,13 @@ jobs:
           import urllib.request
           from pathlib import Path
 
-          if os.environ["MODEL_CHOICE"] == "gpt-oss":
-              provider = "OpenRouter"
+          # The OpenRouter key's usage before the run: gpt-oss-120b runs there, and
+          # (cycle AF-PLE-C05) Claude Opus 5.5, the leaderboard's judge, grades
+          # the aistudio runs there too when the judge input is opus, so that
+          # every model's dev scores can come from the same judge
+          opus = os.environ["MODEL_CHOICE"] == "gpt-oss" or (
+              os.environ["MODEL_CHOICE"] == "aistudio" and os.environ.get("JUDGE_INPUT") == "opus")
+          if os.environ.get("OPENROUTER_API_KEY") and opus:
               request = urllib.request.Request(
                   "https://openrouter.ai/api/v1/key",
                   headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
@@ -563,7 +574,29 @@ jobs:
               print(f"OpenRouter key: usage US${data['usage']:.4f}, limit {data['limit']},"
                     f" remaining {data['limit_remaining']}")
               with open(os.environ["GITHUB_ENV"], "a") as env:
-                  env.write(f"OPENROUTER_USAGE_BEFORE={data['usage']}\n")
+                  env.write(f"OPENROUTER_USAGE_BEFORE={data['usage']}\nJUDGE_OPUS=1\n")
+              # Paid models need purchased credit: cycle AF-PLE-C04's footing task
+              # was refused with 402 when the account held none
+              try:
+                  request = urllib.request.Request(
+                      "https://openrouter.ai/api/v1/credits",
+                      headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+                  )
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      credits = json.load(response)["data"]
+                  available = float(credits["total_credits"]) - float(credits["total_usage"])
+              except Exception as error:  # the run goes on; the usage above still counts
+                  available = None
+                  print(f"::warning::OpenRouter credits could not be read: {error}")
+              if available is not None:
+                  print(f"OpenRouter account: US${available:.2f} of purchased credit left")
+                  if available < 2:
+                      print("::warning::under US$2 of OpenRouter credit: paid models may be refused (402)")
+                      if os.environ["MODEL_CHOICE"] == "aistudio":
+                          raise SystemExit("::error::the opus judge needs OpenRouter credit (US$2 or more);"
+                                           " run with judge: model, or add credit")
+          if os.environ["MODEL_CHOICE"] == "gpt-oss":
+              provider = "OpenRouter"
           elif os.environ["MODEL_CHOICE"] == "aistudio":
               provider = None  # the declared model, served by tools/aistudio_proxy.yaml
           else:
@@ -944,9 +977,16 @@ jobs:
           {
             echo "MODEL_PROXY_KEY=$key"
             echo "MODEL_PROXY_URL=http://localhost:4000"
-            # the judge: the declared model through its -judge alias, as on
-            # the kit's proxy (not the leaderboard's judge, Claude Opus 5.5)
-            echo "JUDGE_MODEL=$(sed -n 's#^model_api: google-cloud/##p' entry/submission.yaml)"
+            if [ "$JUDGE_OPUS" = 1 ]; then
+              # the leaderboard's judge model, called on OpenRouter directly, as
+              # for gpt-oss (cycle AF-PLE-C05: one judge for every model)
+              echo "JUDGE_BASE_URL=https://openrouter.ai/api/v1"
+              echo "JUDGE_MODEL=anthropic/claude-opus-5.5"
+            else
+              # the judge: the declared model through its -judge alias, as on
+              # the kit's proxy (not the leaderboard's judge, Claude Opus 5.5)
+              echo "JUDGE_MODEL=$(sed -n 's#^model_api: google-cloud/##p' entry/submission.yaml)"
+            fi
           } >> "$GITHUB_ENV"
           MODEL_PROXY_KEY="$key" nohup uv run --no-project --python 3.11 \
             --with 'litellm[proxy,google]==1.90.0' litellm \
@@ -999,7 +1039,8 @@ jobs:
           MODEL_API_KEY: ${{ env.MODEL_CHOICE == 'typhoon' && secrets.TYPHOON_API_KEY_1 || '' }}
         run: uv run python -m kit check ../entry
 
-      # Judges: Claude Opus 5.5 on OpenRouter with gpt-oss; gpt-oss-120b itself
+      # Judges: Claude Opus 5.5 on OpenRouter with gpt-oss, and with aistudio when
+      # the judge input is opus (else Gemini 3.8 Flash); gpt-oss-120b itself
       # through the proxy with nvidia (no Claude there); with Typhoon, Typhoon
       # itself (eval/run.py falls back to the entry's own model when no JUDGE_*
       # or MODEL_PROXY_* is set). The step passes when every task was graded:
@@ -1012,7 +1053,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           MODEL_API_KEY: ${{ env.MODEL_CHOICE == 'typhoon' && secrets.TYPHOON_API_KEY_1 || '' }}
-          JUDGE_API_KEY: ${{ env.MODEL_CHOICE == 'gpt-oss' && secrets.OPENROUTER_API_KEY || '' }}
+          JUDGE_API_KEY: ${{ (env.MODEL_CHOICE == 'gpt-oss' || env.JUDGE_OPUS == '1') && secrets.OPENROUTER_API_KEY || '' }}
         run: |
           ( while true; do
               printf '%s %s %s %s\n' "$(date -u +%s)" "$(free -m | awk '/Mem:/{print $3}')" \
@@ -1236,7 +1277,7 @@ jobs:
           rm -rf "$stage" "$RUNNER_TEMP/trace.tgz"
 
       - name: Report the OpenRouter spend
-        if: always() && env.MODEL_CHOICE == 'gpt-oss' && env.OPENROUTER_USAGE_BEFORE != ''
+        if: always() && (env.MODEL_CHOICE == 'gpt-oss' || env.JUDGE_OPUS == '1') && env.OPENROUTER_USAGE_BEFORE != ''
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |

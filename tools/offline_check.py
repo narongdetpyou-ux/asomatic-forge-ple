@@ -160,6 +160,21 @@ def inputs_worker(done, rounds, m):
   )
 
 
+def ok_list(*items):
+  """A checklist verdict that passes (cycle AF-PLE-C05, R3)."""
+  return say("\n".join(f"- [OK] {i}" for i in items) + "\nVERDICT: PASS")
+
+
+ASK_TEXT = "Your plan has no DELIVERABLE lines"
+
+
+def forgetful_planner(done, rounds, m):
+  """Leaves out the DELIVERABLE lines until the harness asks for them (R14)."""
+  if any(ASK_TEXT in text_of(x) for x in m if x["role"] == "user"):
+    return say("DELIVERABLE: out/memo.md\nDISCIPLINES: civil")
+  return say("Plan without the lines.\nDISCIPLINES: civil")
+
+
 SCRIPTS = {
     "direct": {
         "planner": lambda done, rounds, m: [
@@ -196,7 +211,7 @@ SCRIPTS = {
                 " the 3% limit; resize the conductor."
             )
             if rounds == 1
-            else say("PASS")
+            else ok_list("out/schedule.csv: C3 2.6 % against 3 %, margin 0.4 %, notes.txt rev C")
         ),
     },
     "catalog": {
@@ -213,7 +228,7 @@ SCRIPTS = {
         "worker": lambda done, rounds, m: say(
             "Summary: reviewed, nothing to write."
         ),
-        "verifier": lambda done, rounds, m: say("PASS"),
+        "verifier": lambda done, rounds, m: ok_list("no deliverable asked"),
     },
     "plain": {
         "planner": lambda done, rounds, m: say(
@@ -223,24 +238,24 @@ SCRIPTS = {
             call("bash", command="mkdir -p out && echo ok > out/memo.md"),
             say("Summary: out/memo.md"),
         ][done],
-        "verifier": lambda done, rounds, m: say("**PASS**"),
+        "verifier": lambda done, rounds, m: say("- [OK] out/memo.md: written\n**VERDICT: PASS**"),
     },
     "declared": {
         "planner": lambda done, rounds, m: say(
-            "Plan.\nDELIVERABLE: out/memo.md\nDISCIPLINES: civil"
+            "Plan.\nDELIVERABLE: out/memo.md\nNOT USED: exports/ (nothing asked there)\nDISCIPLINES: civil"
         ),
         "worker": lambda done, rounds, m: [
             call("write_file", path="out/memo.md", content="memo\n"),
             say("Summary: the memo is done."),
         ][done],
-        "verifier": lambda done, rounds, m: say("PASS"),
+        "verifier": lambda done, rounds, m: ok_list("out/memo.md: written"),
     },
     "empty": {
         "planner": lambda done, rounds, m: say(
             "Plan.\n- DELIVERABLE: `out/memo.md`\nDISCIPLINES: civil"
         ),
         "worker": empty_worker,
-        "verifier": lambda done, rounds, m: say("PASS"),
+        "verifier": lambda done, rounds, m: ok_list("out/memo.md: written"),
     },
     "slow": {
         "planner": lambda done, rounds, m: say(
@@ -254,7 +269,7 @@ SCRIPTS = {
     "midway": {
         "planner": sleepy_planner,
         "worker": midway_worker,
-        "verifier": lambda done, rounds, m: say("PASS"),
+        "verifier": lambda done, rounds, m: ok_list("out/memo.md: written"),
     },
     "inputs": {
         "planner": lambda done, rounds, m: say(
@@ -262,18 +277,36 @@ SCRIPTS = {
             "DISCIPLINES: civil"
         ),
         "worker": inputs_worker,
-        "verifier": lambda done, rounds, m: say("PASS"),
+        "verifier": lambda done, rounds, m: ok_list("out/memo.md: written"),
+    },
+    "asked": {
+        "planner": forgetful_planner,
+        "worker": lambda done, rounds, m: [
+            call("write_file", path="out/memo.md", content="memo\n"),
+            say("Summary: the memo is done."),
+        ][done],
+        "verifier": lambda done, rounds, m: ok_list("out/memo.md: written"),
+    },
+    "undeclared": {
+        "planner": lambda done, rounds, m: say("Plan.\nDISCIPLINES: civil"),
+        "worker": lambda done, rounds, m: [
+            call("write_file", path="out/memo.md", content="memo\n"),
+            say("Summary v1: out/memo.md"),
+            say("Summary v2: I will fix it next."),
+        ][done],
+        "verifier": lambda done, rounds, m: (
+            say("- [HOLD] out/memo.md: the value is wrong\nVERDICT: GAPS") if rounds == 1
+            else ok_list("out/memo.md: written")
+        ),
     },
     "noverdict": {
         "planner": lambda done, rounds, m: say(
             "Plan.\nDELIVERABLE: out/memo.md\nDISCIPLINES: civil"
         ),
-        "worker": lambda done, rounds, m: [
-            call("write_file", path="out/memo.md", content="memo\n"),
-            say("Summary v1: out/memo.md"),
-            say("Summary v2: out/memo.md, checked again"),
-            say("Summary v3: out/memo.md, checked again"),
-        ][done],
+        "worker": lambda done, rounds, m: (
+            call("write_file", path="out/memo.md", content="memo\n") if done == 0
+            else say(f"Summary v{done}: out/memo.md" + (", checked again" if done > 1 else ""))
+        ),
         "verifier": lambda done, rounds, m: say(""),
     },
 }
@@ -308,7 +341,13 @@ class Model:
         self.rounds += 1
       self.count += 1
       rounds, n = self.rounds, self.count
-    kind, *rest = SCRIPTS[self.scenario][seat](done, rounds, messages)
+    script = SCRIPTS[self.scenario][seat]
+    if (seat == "planner" and ASK_TEXT in text_of(messages[-1])
+        and script is not forgetful_planner):
+      # R14: a scenario that does not script the request answers it with no lines
+      kind, *rest = say("The task names no file to deliver.")
+    else:
+      kind, *rest = script(done, rounds, messages)
     if kind == "call":
       name, args = rest
       message = {
@@ -595,8 +634,8 @@ async def scenarios(model, port):
     look = {"bash", "read_file", "apps__list_files", "apps__read_email"}
     print("-- MCP tools offered directly --")
     check(
-        (len(planner), len(worker), len(verifier)) == (3, 4, 4),
-        "3 planner, 4 worker and 4 verifier model calls",
+        (len(planner), len(worker), len(verifier)) == (4, 4, 4),
+        "4 planner (one asks for the missing DELIVERABLE lines, R14), 4 worker and 4 verifier model calls",
     )
     check(final.get("type") == "done", "the task ends with done")
     check(
@@ -612,8 +651,9 @@ async def scenarios(model, port):
         "a fix round that changed the deliverable keeps its own summary (R12)",
     )
     check(
-        all(tool_names(b) == look for b in planner + verifier),
-        "planner and verifier get only read-only tools",
+        all(tool_names(b) == look for b in planner + verifier if "tools" in b)
+        and [i for i, b in enumerate(planner) if "tools" not in b] == [len(planner) - 1],
+        "planner and verifier get only read-only tools; the R14 request offers none",
     )
     check(
         tool_names(worker[0]) == look | {
@@ -658,8 +698,8 @@ async def scenarios(model, port):
     planner, worker, verifier = (model.seats(s) for s in DIRECTED)
     print("-- a large MCP catalog --")
     check(
-        (len(planner), len(worker), len(verifier)) == (4, 1, 1),
-        "4 planner, 1 worker and 1 verifier model calls",
+        (len(planner), len(worker), len(verifier)) == (5, 1, 1),
+        "5 planner (one asks for the missing DELIVERABLE lines, R14), 1 worker and 1 verifier model calls",
     )
     check(
         final.get("final_message") == "Summary: reviewed, nothing to write.",
@@ -709,8 +749,8 @@ async def scenarios(model, port):
     planner, worker, verifier = (model.seats(s) for s in DIRECTED)
     print("-- a task without MCP servers --")
     check(
-        (len(planner), len(worker), len(verifier)) == (1, 2, 1),
-        "1 planner, 2 worker and 1 verifier model calls",
+        (len(planner), len(worker), len(verifier)) == (2, 2, 1),
+        "2 planner (one asks for the missing DELIVERABLE lines, R14), 2 worker and 1 verifier model calls",
     )
     check(
         final.get("final_message", "").startswith("Summary: out/memo.md")
@@ -733,7 +773,7 @@ async def scenarios(model, port):
         and "- Electrical:" not in system,
         "structural and civil notes for a structural and civil plan",
     )
-    check(model.rounds == 1, "**PASS** ends the checking after one round")
+    check(model.rounds == 1, "a checklist with **VERDICT: PASS** ends the checking after one round (R3)")
 
   with tempfile.TemporaryDirectory() as tmp:
     work = pathlib.Path(tmp)
@@ -743,7 +783,7 @@ async def scenarios(model, port):
     print("-- OpenRouter's in-flight budget is full once --")
     check(
         final.get("final_message", "").startswith("Summary: out/memo.md")
-        and (len(planner), len(worker), len(verifier)) == (1, 2, 1),
+        and (len(planner), len(worker), len(verifier)) == (2, 2, 1),
         "the run waits, retries and ends as without the 402",
     )
     check(
@@ -771,6 +811,10 @@ async def scenarios(model, port):
     check(
         "- out/memo.md: present" in text_of(verifier[0]["messages"][1]),
         "the verifier gets the listing",
+    )
+    check(
+        "## Output folders the plan leaves empty\n- exports/ (nothing asked there)" in text_of(verifier[0]["messages"][1]),
+        "the verifier sees the output folders the plan leaves empty (C05)",
     )
 
   with tempfile.TemporaryDirectory() as tmp:
@@ -908,14 +952,44 @@ async def scenarios(model, port):
 
   with tempfile.TemporaryDirectory() as tmp:
     work = pathlib.Path(tmp)
+    model.reset("asked")
+    final, logs = await evaluate(port, work, None, "Write out/memo.md.")
+    planner, worker, verifier = (model.seats(s) for s in DIRECTED)
+    print("-- a plan without DELIVERABLE lines is asked for them (R14) --")
+    check(
+        len(planner) == 2 and ASK_TEXT in text_of(planner[1]["messages"][-1])
+        and "tools" not in planner[1]
+        and not any("Time is up" in text_of(x) for x in planner[1]["messages"]),
+        "the planner is asked once, without tools, for the missing lines",
+    )
+    check(
+        "DELIVERABLE: out/memo.md" in text_of(worker[0]["messages"][1])
+        and "- out/memo.md: present" in text_of(verifier[0]["messages"][1]),
+        "the lines reach the worker's plan, and the path is checked as declared",
+    )
+
+  with tempfile.TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    model.reset("undeclared")
+    final, logs = await evaluate(port, work, None, "Write out/memo.md.")
+    planner, worker, verifier = (model.seats(s) for s in DIRECTED)
+    print("-- nothing declared: R12 falls back to the files the listing found --")
+    message = final.get("final_message", "")
+    check(
+        len(planner) == 2 and message.startswith("Summary v1") and "changed no deliverable" in message,
+        "a fix round that changes no listed file keeps the summary from before it",
+    )
+
+  with tempfile.TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
     model.reset("noverdict")
     final, logs = await evaluate(port, work, None, "Write out/memo.md.")
     planner, worker, verifier = (model.seats(s) for s in DIRECTED)
     print("-- an empty verdict is no verdict (R10) --")
     asked = [b for b in worker if text_of(b["messages"][-1]).startswith(SELF_CHECK_TEXT)]
     started = sum(len(b["messages"]) == 2 for b in verifier)  # a fresh check
-    check(started == 2 and len(asked) == 2,
-          "each empty verdict leads to a self-check round, not a pass")
+    check(started == 4 and len(asked) == 4,
+          "each empty verdict leads to a self-check round, not a pass, while time allows (up to the cap of 4)")
     message = final.get("final_message", "")
     check(
         message.startswith("Summary v1") and "changed no deliverable" in message,
@@ -1108,9 +1182,21 @@ async def agent_checks(serve):
     )
   finally:
     serve._WRAP_TOOLS["needed"] = False
-  for verdict, expected in (("PASS", True), ("**Pass.**", True), ("", False),
-                            ("  \n", False), ("1. [HOLD] x", False)):
-    check(serve.passed(verdict) == expected, f"passed({verdict!r}) is {expected} (R10)")
+  for verdict, expected in (("PASS", False), ("**Pass.**", False), ("", False), ("  \n", False),
+                            ("1. [HOLD] x", False), ("- [OK] a: 2 < 3\nVERDICT: PASS", True),
+                            ("- [OK] a\n- [REVIEW] b\n**Verdict: pass**", True),
+                            ("- [OK] a\n- [HOLD] b\nVERDICT: PASS", False),
+                            ("- [OK] a\nVERDICT: GAPS", False), ("VERDICT: PASS", False)):
+    check(serve.passed(verdict) == expected, f"passed({verdict!r}) is {expected} (R3, R10)")
+  check(not serve.has_gaps("PASS") and serve.has_gaps("- [REVIEW] b"),
+        "a bare PASS names no gap, so it leads to a self-check, not a fix (R3)")
+  # R6 (C05): with three calls of about 1 s, a call is not started 0.5 s before the line
+  quick = reply(calls=[("write_file", {"path": "out/q.md", "content": "q"})])
+  text, requests, writes, _ = await run([(1.0, quick), (1.0, quick), (1.0, quick), (0, reply("Done"))], 10, 6.5)
+  check(
+      len(requests) == 4 and "tools" not in requests[3] and text == "Done",
+      "after three 1 s calls, no call starts with 0.5 s to the line: the wrap-up starts early (R6)",
+  )
 
 
 def unit_checks():
@@ -1142,6 +1228,26 @@ def unit_checks():
         serve.changes_things(spec) == expected,
         f"{spec['name']} changes things: {expected}",
     )
+  print("-- binary files and typographic paths (cycle AF-PLE-C05) --")
+  for data, expected in ((b"%PDF-1.7\n", "PDF"), (b"PK\x03\x04rest", "zip container"),
+                         (b"abc\x00def", "binary data"), ("plain text, ünïcode".encode(), None)):
+    kind = serve.binary_kind(data)
+    check((kind or "").startswith(expected) if expected else kind is None,
+          f"binary_kind({data[:8]!r}) is {expected}")
+
+  class Files:
+    workdir = "/tmp"
+
+    async def read_file(self, path):
+      return {"a.xlsx": b"PK\x03\x04" + bytes(range(256)) * 40, "b.md": b"# notes\n"}[path]
+
+  text = asyncio.run(serve.run_tool(Files(), {"name": "read_file", "arguments": '{"path": "a.xlsx"}'}, {}))
+  check(text.startswith("a.xlsx is a binary file (zip container") and len(text) < 400,
+        "read_file names a binary file instead of returning its bytes")
+  text = asyncio.run(serve.run_tool(Files(), {"name": "read_file", "arguments": '{"path": "b.md"}'}, {}))
+  check(text == "# notes\n", "read_file returns a text file as it is")
+  check("/out/memo\u2011v1\u202fa.md".translate(serve.PLAIN) == "/out/memo-v1 a.md",
+        "typographic hyphens and spaces in a declared path become plain ones")
   print("-- model API throttles --")
   asyncio.run(throttle_checks(serve))
   print("-- the agent loop's wrap-up and grace --")
@@ -1194,11 +1300,28 @@ def main():
     check(events and all(isinstance(e.get("t"), (int, float)) for e in events),
           "TRACE=1 prints one JSON event per line")
     wanted = {"start", "probe", "prompt", "stage", "call", "tool", "plan", "summary", "verdict",
-              "deliverables", "midway", "round_print", "unchanged_round", "skip_fix", "end"}
+              "deliverables", "midway", "round_print", "unchanged_round", "skip_fix", "end",
+              "outputs", "deliverables_asked", "rounds_end"}
     check(wanted <= kinds, f"the trace has every kind of event (missing: {sorted(wanted - kinds)})")
     prompts = [e for e in events if e.get("ev") == "prompt"]
     check(prompts and all(e.get("env") and e.get("note") and e.get("env_hash") for e in prompts),
           f"every seat's first message carries the probe and its note ({len(prompts)} prompts) (K5)")
+    probes = [e for e in events if e.get("ev") == "probe"]
+    check(probes and all(e.get("output_folders") is True and isinstance(e.get("folders"), int)
+                         for e in probes),
+          "the probe looks for output folders and the trace counts them")
+    outputs = [e for e in events if e.get("ev") == "outputs"]
+    check(outputs and any(e.get("not_used") for e in outputs),
+          "the trace counts the plan's DELIVERABLE and NOT USED lines")
+    asked = [e for e in events if e.get("ev") == "deliverables_asked"]
+    check(any(e.get("found") for e in asked), "the trace records the request for missing DELIVERABLE lines (R14)")
+    verdicts = [e for e in events if e.get("ev") == "verdict"]
+    check(verdicts and all({"ok_lines", "gap_lines", "verdict_line", "no_verdict"} <= set(e) for e in verdicts),
+          "every verdict event counts its checklist lines (R3)")
+    ends = [e for e in events if e.get("ev") == "rounds_end"]
+    reasons = {"passed", "no time for a check", "no time for a fix", "round cap"}
+    check(ends and {e.get("reason") for e in ends} <= reasons and "round cap" in {e.get("reason") for e in ends},
+          "the trace says why the check-and-fix rounds ended (C04 second review, S2)")
     plans = [e for e in events if e.get("ev") == "plan"]
     check(plans and all(isinstance(e.get("words"), int) for e in plans), "the plan event counts words (K5)")
     print(f"the trace is in {log.name}")

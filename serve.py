@@ -90,8 +90,10 @@ WRAP_UP_NO_TOOLS = {
 }
 REASK_MIN_SEC = 5
 _WRAP_TOOLS = {"needed": False}
-# a longer tool result loses its middle; lower it for a small context window
-RESULT_CHARS = int(os.environ.get("RESULT_CHARS", "20000"))
+# a longer tool result loses its middle; lower it for a small context window.
+# 12,000 since cycle AF-PLE-C05 (was 20,000): each result is resent with every
+# later call of its step, uncached in part (R7)
+RESULT_CHARS = int(os.environ.get("RESULT_CHARS", "12000"))
 # Seconds between retries once the SDK's own quick retries are exhausted.
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word a 400 saying the conversation no longer fits the context
@@ -165,7 +167,10 @@ CHECK_SHARE = 0.25
 # a check or a fix round starts only with this long to work before its own
 # wrap-up
 MIN_STEP_SEC = 120
-MAX_FIX_ROUNDS = 2
+# Check-and-fix rounds run while time_for() lets them; this cap is a safety
+# limit only (2 until cycle AF-PLE-C05: a fast model then left 68 % of its time
+# unused in C04)
+MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "4"))
 # The task's MCP tools are offered as functions while their definitions fit in
 # this many characters of JSON and MAX_TOOLS functions in all; beyond that,
 # through mcp_find and mcp_call.
@@ -207,7 +212,9 @@ Then reply with the plan, under these headings:
 1. Documents: every file or message that matters, with its revision, date and status. Where a document exists in \
 more than one version, the latest governs unless the task says otherwise; name the superseded ones. List every place \
 where documents disagree (values, units, revisions, scope changes in emails) and which one governs.
-2. Deliverables: each one with its exact path, its format, and every part the task asks for.
+2. Deliverables: each one with its exact path, its format, and every part the task asks for; and every output \
+folder the task or the probe names, with what goes there or why it stays empty. Where the task asks for something to \
+be recorded, sent or updated in its project applications, list that too.
 3. Requirements: the codes, standards and editions the files name, and the design criteria. Mark each one HARD \
 (safety, feasibility, code limits: must not be violated) or SOFT. Name the objective, if there is one (such as \
 lowest cost or life-cycle cost), and where its prices and rates come from.
@@ -220,11 +227,12 @@ with its basis. Nobody can answer questions during the task, so never plan to st
 (sheet, page or message) and the values taken from it, with units; and any command or module that failed, with what \
 worked instead.
 
-Keep the plan within about 1,500 words: facts, values, paths and decisions, not prose. End with one line per deliverable giving its exact path as the task states it (a folder path ends with /), then one \
-line naming the disciplines that govern the work, chosen from structural, civil, electrical and mechanical, for \
+Keep the plan within about 1,500 words: facts, values, paths and decisions, not prose. End with one line per deliverable giving its exact path as the task states it (a folder path ends with /), one \
+NOT USED line for each other output folder, with the reason, then one line naming the disciplines that govern the work, chosen from structural, civil, electrical and mechanical, for \
 example:
 DELIVERABLE: /work/output/design_report.docx
 DELIVERABLE: /work/output/drawings/
+NOT USED: /work/exports/ (the task asks for nothing there)
 DISCIPLINES: electrical, mechanical"""
 
 # Worker: the discipline engineers (AG-STR, AG-CIV, AG-ENV, AG-ELE, AG-MEC)
@@ -250,6 +258,9 @@ the task's files, never invented ones. Report the margin to each governing limit
 - Make each deliverable stand on its own for review by a licensed engineer: inputs with their sources (file, sheet or \
 page, revision), assumptions, method, results, and a clear conclusion or recommendation. Present it as a draft for \
 that review, but do not withhold a conclusion.
+- When the task asks you to record, send, file or update something in its project applications (email, \
+registers, spreadsheets, drawings), do it with their tools as well as in your files: what the applications hold is \
+checked too.
 - Produce office and binary formats (docx, xlsx, pdf, ifc, ...) with code, so they are real files of that format, \
 then open each one again to check it.
 
@@ -269,8 +280,10 @@ deliverable with your tools (bash starts in {workdir}) and check it against the 
 not create, change, send or delete anything.{mcp}
 
 Check, in this order:
-1. Each deliverable exists at the exact path, in the asked format, and opens.
-2. Every part the task asks for is there.
+1. Each deliverable exists at the exact path, in the asked format, and opens; each output folder the plan leaves \
+empty is one the task asks nothing of.
+2. Every part the task asks for is there, including what it asks to be recorded, sent or updated in its project \
+applications (look there; do not change anything).
 3. Every HARD requirement: recompute the governing numbers from the source documents and compare each with its \
 limit. One violation is enough to fail the item.
 4. Inputs come from the governing revision, with units and sources stated.
@@ -280,12 +293,16 @@ limit. One violation is enough to fail the item.
 Notes for this task's disciplines:
 {briefs}
 
-If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the \
-gaps, most serious first, each starting with a tag:
+Reply with a checklist: one line for each deliverable and each HARD requirement, most serious first, each \
+starting with a tag:
+[OK] it holds: give the evidence, the value you recomputed or read, its limit and margin, and its source (file, \
+sheet or page);
 [HOLD] a HARD requirement is violated, or a deliverable is missing, unreadable, or at the wrong path or format;
 [NEED_INFO] a part the task asks for is missing, or a value has no stated source or assumption;
 [REVIEW] a smaller error or an improvement.
-Make each gap specific enough to fix: the file, the place in it, what you found, and what it should be."""
+Make each gap specific enough to fix: the file, the place in it, what you found, and what it should be. End with \
+one line: VERDICT: PASS if no line is [HOLD] or [NEED_INFO], otherwise VERDICT: GAPS. A verdict without the \
+checklist does not count."""
 
 # Files a summary names, relative or absolute, by common deliverable extensions
 CLAIMED = re.compile(
@@ -297,6 +314,18 @@ CLAIMED = re.compile(
 # The plan's DELIVERABLE lines (cycle AF-PLE-C02, R1): the harness checks these
 # paths itself, whatever the summary says
 DECLARED = re.compile(r"^\W*DELIVERABLE:\s*(.+?)\s*$", re.M)
+# R14 (cycle AF-PLE-C05): a plan without DELIVERABLE lines is asked for them once
+ASK_DELIVERABLES = (
+    "Your plan has no DELIVERABLE lines. Reply now with those lines alone: one line per deliverable giving its"
+    " exact path as the task states it (a folder path ends with /), one NOT USED line for each other output"
+    " folder with the reason, then the DISCIPLINES line, as in the example. Nothing else."
+)
+# output folders the plan leaves empty, with the reason (cycle AF-PLE-C05)
+NOT_USED = re.compile(r"^\W*NOT USED:\s*(.+?)\s*$", re.M)
+# a folder line of the probe's output-folder section: "/work/output/ (3 files)"
+FOLDER_LINE = re.compile(r"^/\S.*/ \(\d+ files\)$", re.M)
+# typographic hyphens and spaces some models write into paths (C04: U+2011, U+202F)
+PLAIN = str.maketrans({"\u2010": "-", "\u2011": "-", "\u00a0": " ", "\u2007": " ", "\u202f": " "})
 MAX_CHECKED = 40  # paths one deliverables check looks at
 MAX_ROOTS = 8  # folders a relative file name in a summary is looked for in
 # how the listing words a state other than present, empty or missing
@@ -327,6 +356,10 @@ print("python modules that import: " + " ".join(found))
 print("python modules that do not: " + " ".join(absent))
 PY
 )
+echo "output folders found (named output, outputs, deliverables or submission, 4 levels from /):"
+find / -maxdepth 4 -type d \( -iname output -o -iname outputs -o -iname deliverables -o -iname 'submission*' \) \
+  -not -path '/proc/*' -not -path '/sys/*' -not -path '/usr/*' -not -path '/opt/*' 2>/dev/null | head -n 20 |
+  while read -r d; do echo "$d/ ($(find "$d" -type f 2>/dev/null | wc -l) files)"; done
 echo "files and folders, 3 levels deep (file sizes in bytes):"
 find . -mindepth 1 -maxdepth 3 -not -path '*/.*' \( -type d -printf '%p/\n' -o -type f -printf '%p %s\n' \) 2>/dev/null | sort | head -n 200
 n=$(find . -mindepth 1 -maxdepth 3 -not -path '*/.*' 2>/dev/null | wc -l)
@@ -344,7 +377,7 @@ MIDWAY = """[The harness checked the plan's deliverables halfway through your ti
 smallest valid version of each now at its exact path (the right format, with the parts you have), then improve it.]"""
 # R10: an empty verdict is no verdict, never PASS; with time for a fix round
 # the engineer checks its own work instead
-SELF_CHECK = """The independent check gave no verdict, so check your own work: open each deliverable again, compare it \
+SELF_CHECK = """The independent check gave no verdict with evidence, so check your own work: open each deliverable again, compare it \
 with every part the task asks for and with each HARD requirement, and fix what is missing or wrong, writing the \
 smallest correct change into the deliverable first. Open each changed file again to check it, then reply with your \
 updated summary."""
@@ -495,6 +528,18 @@ MCP_TOOLS = [
 ]
 
 
+def binary_kind(data):
+  """Names the kind of a binary file's bytes, or None for text (cycle AF-PLE-C05)."""
+  head = data[:8192]
+  if head.startswith(b"%PDF"):
+    return "PDF"
+  if head.startswith(b"PK\x03\x04"):
+    return "zip container: xlsx, docx, pptx or zip"
+  if b"\x00" in head:
+    return "binary data"
+  return None
+
+
 def clip(text):
   """Truncates `text` in the middle if it exceeds `RESULT_CHARS` characters.
 
@@ -508,8 +553,8 @@ def clip(text):
     return text
   half = RESULT_CHARS // 2
   return (
-      f"{text[:half]}\n[... {len(text) - RESULT_CHARS} characters cut"
-      f" ...]\n{text[-half:]}"
+      f"{text[:half]}\n[... {len(text) - RESULT_CHARS} characters cut; narrow the"
+      f" command (grep, head, tail, sed -n) to see them ...]\n{text[-half:]}"
   )
 
 
@@ -835,9 +880,13 @@ async def run_tool(session, fn, mcp):
       result = await session.exec(args["command"])
       return clip(f"exit code {result['exit_code']}\n{result['output']}")
     if name == "read_file":
-      return clip(
-          (await session.read_file(args["path"])).decode("utf-8", "replace")
-      )
+      data = await session.read_file(args["path"])
+      kind = binary_kind(data)
+      if kind:  # cycle AF-PLE-C05: raw bytes would stay in every later prompt
+        return (f"{args['path']} is a binary file ({kind}, {len(data)} bytes): read_file shows text"
+                " only. Extract what you need with a command (bash), using the tools and Python"
+                " modules the environment section lists.")
+      return clip(data.decode("utf-8", "replace"))
     if name == "write_file":
       return (
           f"wrote {await session.write_file(args['path'], args['content'])}"
@@ -1047,7 +1096,9 @@ async def probe(session):
       " Use the ones that do (see the environment section)."
       if absent else ""
   )
-  trace("probe", start_epoch=start, chars=len(block), absent=bool(note), text=clipped(block))
+  trace("probe", start_epoch=start, chars=len(block), absent=bool(note),
+        output_folders="output folders found" in body, folders=len(FOLDER_LINE.findall(body)),
+        text=clipped(block))
   return start, block, note
 
 
@@ -1307,7 +1358,7 @@ def conversation(system, session, prompt, **fields):
 
 
 async def agent(session, messages, tools, until, final=False, mcp=None, grace=0,
-                checkpoint=None):
+                checkpoint=None, ask=None):
   """Runs the tool-calling loop on `messages` until the model answers.
 
   Prompts the model to wrap up immediately once fewer than `until` seconds
@@ -1329,6 +1380,8 @@ async def agent(session, messages, tools, until, final=False, mcp=None, grace=0,
     checkpoint: `(left, check)`: once a step's tools have run with `left`
       seconds or fewer remaining, `check()` runs once and any note it returns
       is added to the last tool result (R9).
+    ask: A request that starts the step as a wrap-up, in place of WRAP_UP:
+      the step offers no tools from its first call (cycle AF-PLE-C05, R14).
 
   Returns:
     The final text response produced by this agent step.
@@ -1337,9 +1390,21 @@ async def agent(session, messages, tools, until, final=False, mcp=None, grace=0,
   # head: the start of an answer cut off at the output limit
   nudges, head, waits, step = 0, "", iter(RETRY_WAITS), 0
   asked = again = False  # the wrap-up request sent; an empty answer asked again
+  if ask:
+    messages.append({"role": "user", "content": ask})
+    asked = True
+  recent = []  # durations of this step's model calls, wrap-ups aside
   while True:
     left = session.time_left()  # None when the task has no time limit
     wrap_up = left is not None and left < until
+    # R6 (cycle AF-PLE-C05): a call that the step's recent calls say cannot end
+    # before the line (and its grace) is not started; the wrap-up starts instead
+    if not wrap_up and not asked and left is not None and len(recent) >= 3:
+      typical = sorted(recent[-3:])[1]
+      if left - until + grace < 0.8 * typical:
+        wrap_up = True
+        trace("early_wrap_up", left_s=round(left), typical_s=round(typical, 1))
+    wrap_up = wrap_up or asked  # once asked, every later request is a wrap-up
     if wrap_up and not asked:  # asked once, also on a retry
       asked = True
       messages.append(dict(WRAP_UP))
@@ -1395,6 +1460,8 @@ async def agent(session, messages, tools, until, final=False, mcp=None, grace=0,
       trace("gave_up", step=step)
       raise
     waits = iter(RETRY_WAITS)
+    if not wrap_up:
+      recent.append(time.monotonic() - began)
     # the call was still running at the wrap-up line and finished in its grace
     late = not wrap_up and grace > 0 and left is not None and session.time_left() < until
     if reply.usage:
@@ -1542,17 +1609,31 @@ def briefs(names):
   )
 
 
+VERDICT_LINE = re.compile(r"^\W*VERDICT\W*:?\W*(PASS|GAPS)\b", re.I | re.M)
+GAP_TAG = re.compile(r"\[(HOLD|NEED_INFO)\]")
+OK_TAG = re.compile(r"\[OK\]")
+
+
 def passed(verdict):
-  """Tells whether the verifier named no gaps.
+  """Tells whether the verifier's checklist found no gap.
 
   Args:
     verdict: The verifier's reply.
 
   Returns:
-    `True` for PASS alone in any letter case (Markdown emphasis and a full stop
-    aside). An empty reply is no verdict, not a pass (cycle AF-PLE-C03, R10).
+    `True` only for a checklist (at least one [OK] line) ending in VERDICT: PASS
+    with no [HOLD] or [NEED_INFO] line (cycle AF-PLE-C05, R3). A bare PASS, an
+    empty reply or a reply without the checklist is no verdict.
   """
-  return (verdict or "").strip("*_. \r\n\t").upper() == "PASS"
+  text = verdict or ""
+  final = VERDICT_LINE.findall(text)
+  return (bool(final) and final[-1].upper() == "PASS" and bool(OK_TAG.search(text))
+          and not GAP_TAG.search(text))
+
+
+def has_gaps(verdict):
+  """Tells whether the verifier named a gap to fix ([HOLD], [NEED_INFO] or [REVIEW])."""
+  return bool(re.search(r"\[(HOLD|NEED_INFO|REVIEW)\]", verdict or ""))
 
 
 async def solve(session):
@@ -1652,10 +1733,16 @@ async def run_team(session):
     return left is None or left - wrap_up >= steps * min_step
 
   unchanged = []  # rounds that changed no deliverable
+  items = []  # the latest deliverables check
+
+  def targets():
+    """The declared paths, or else the files the latest listing found (R12)."""
+    return declared or [p for s, p, _ in items
+                        if s in ("present", "empty") and " (inside " not in p]
 
   async def kept(round_, previous, before, summary):
     """R12: the summary from before a round that changed no deliverable."""
-    after = await deliverables_print(session, declared)
+    after = await deliverables_print(session, targets())
     trace("round_print", round=round_, before=before, after=after)
     if before is None or before != after or not previous:
       return summary
@@ -1671,13 +1758,21 @@ async def run_team(session):
   trace("stage", mcp_tools=len(mcp))
   # R4 (cycle AF-PLE-C03): the plan call starts a wrap-up allowance before the
   # planner's share ends, so that the plan is written within the share
+  planning = traced(conversation(PLANNER, session, with_env(task), mcp=look_note))
   plan = await agent(
       session,
-      traced(conversation(PLANNER, session, with_env(task), mcp=look_note)),
+      planning,
       look_tools,
       until(1 - PLAN_SHARE) + reserve,
       mcp=look_mcp,
   )
+  if plan and not DECLARED.search(plan):
+    # R14: one short request, without tools, for the missing lines
+    lines = await agent(session, planning, look_tools, 0, mcp=look_mcp, ask=ASK_DELIVERABLES)
+    found = DECLARED.findall(lines or "")
+    trace("deliverables_asked", found=len(found))
+    if found:
+      plan = f"{plan.rstrip()}\n\n{lines.strip()}"
   await session.log(f"plan: {plan[:1000]}")
   named = disciplines(plan)
   notes = briefs(named)
@@ -1693,8 +1788,10 @@ async def run_team(session):
       mcp=work_note,
       briefs=notes,
   ))
-  declared = [p.strip("*`'\" ") for p in DECLARED.findall(plan or "")]
+  declared = [p.translate(PLAIN).strip("*`'\" ") for p in DECLARED.findall(plan or "")]
   declared = list(dict.fromkeys(p for p in declared if p))[:MAX_CHECKED]
+  not_used = [n.strip("*`'\" ") for n in NOT_USED.findall(plan or "")][:MAX_CHECKED]
+  trace("outputs", declared=len(declared), not_used=len(not_used))
   checkpoint = None
   left = session.time_left()
   if declared and left is not None and left > work_until:
@@ -1727,7 +1824,7 @@ async def run_team(session):
     # at most a step and a wrap-up allowance, and never into the check's time;
     # R9: a call still running at the line may finish within half the allowance
     save_at = save_until if left is None else max(save_until, left - min_step - reserve)
-    previous, before = summary, await deliverables_print(session, declared)
+    previous, before = summary, await deliverables_print(session, targets())
     summary = (
         await agent(session, work, work_tools, save_at, final=True, mcp=work_mcp,
                     grace=reserve / 2)
@@ -1745,6 +1842,7 @@ async def run_team(session):
       # short look if half a step still fits before the deadline
       if not missing or left is None or left <= min_step / 2:
         trace("skip_check", round=check, left_s=left, missing=len(missing))
+        trace("rounds_end", round=check, reason="no time for a check")
         break
       check_until = left - min_step / 2
     _SEAT.set("verifier")
@@ -1755,6 +1853,8 @@ async def run_team(session):
     )
     if items:
       review += "\n\n" + listing_block(items)
+    if not_used:
+      review += "\n\n## Output folders the plan leaves empty\n" + "\n".join(f"- {n}" for n in not_used)
     verdict = await agent(
         session,
         traced(conversation(VERIFIER, session, with_env(review), mcp=look_note, briefs=notes)),
@@ -1763,22 +1863,29 @@ async def run_team(session):
         mcp=look_mcp,
     )
     await session.log(f"verifier: {verdict[:1000]}")
-    # R10: an empty verdict is no verdict; a fix round then checks the work
+    # R10: an empty verdict is no verdict; R3 (cycle AF-PLE-C05): so is a PASS
+    # without the checklist; a fix round then checks the work
     empty = not (verdict or "").strip()
-    trace("verdict", round=check, passed=passed(verdict), empty=empty, text=clipped(verdict))
+    no_verdict = not passed(verdict) and not has_gaps(verdict)
+    final = VERDICT_LINE.findall(verdict or "")
+    trace("verdict", round=check, passed=passed(verdict), empty=empty, no_verdict=no_verdict,
+          ok_lines=len(OK_TAG.findall(verdict or "")), gap_lines=len(GAP_TAG.findall(verdict or "")),
+          verdict_line=final[-1].upper() if final else None, text=clipped(verdict))
     if passed(verdict):
+      trace("rounds_end", round=check, reason="passed")
       break
     # R12: a fix round starts only with two step minimums before its wrap-up
     if not time_for(fix_until, 2):
       trace("skip_fix", round=check, left_s=session.time_left())
+      trace("rounds_end", round=check, reason="no time for a fix")
       break
     work.append({
         "role": "user",
-        "content": SELF_CHECK if empty else FIX.format(verdict=verdict),
+        "content": SELF_CHECK if no_verdict else FIX.format(verdict=verdict),
     })
     _SEAT.set("fixer")
     trace("stage", round=check)
-    previous, before = summary, await deliverables_print(session, declared)
+    previous, before = summary, await deliverables_print(session, targets())
     summary = (
         await agent(
             session, work, work_tools, fix_until, final=True, mcp=work_mcp
@@ -1789,6 +1896,8 @@ async def run_team(session):
     trace("summary", round=check, chars=len(summary or ""), text=clipped(summary or ""))
     items = await check_deliverables(session, declared, summary, f"fix {check}", start)
     missing = [p for s, p, _ in items if s != "present"]
+  else:
+    trace("rounds_end", round=MAX_FIX_ROUNDS, reason="round cap")
   answer = summary or session.final_message or ""
   if answer and any(r > 0 for r in unchanged):
     answer = f"{answer.rstrip()}\n\n{UNCHANGED}"
