@@ -1254,9 +1254,12 @@ jobs:
           test -n "$run" || { echo "no run folder to export"; exit 0; }
           stage="$RUNNER_TEMP/stage" bundle="$RUNNER_TEMP/bundle"
           rm -rf "$stage" "$bundle" && mkdir -p "$stage/run" "$bundle"
-          (cd "$run" && find . -type f -size -5M \( -name results.json -o -name export.json -o -name result.json \
-            -o -path './artifacts/*' -o -path '*/agent/*' -o -path '*/verifier/*' \) -print0 \
+          # the run's artifacts in full (the kit's own limit is 95 MiB a file), so that they can be
+          # imported into the entry with `kit artifacts --from`; logs and grader files up to 5 MB
+          (cd "$run" && find . -type f \( \( -path './artifacts/*' -size -95M \) -o \( -size -5M \( -name results.json \
+            -o -name export.json -o -name result.json -o -path '*/agent/*' -o -path '*/verifier/*' \) \) \) -print0 \
             | xargs -0 -r cp --parents -t "$stage/run")
+          echo "artifact files left out (95 MiB or more): $(cd "$run" && find . -path './artifacts/*' -type f -size +95M | wc -l)"
           for f in proxy.log "$RUNNER_TEMP/resources.log"; do if [ -f "$f" ]; then cp "$f" "$stage/"; fi; done
           tar -czf "$RUNNER_TEMP/trace.tgz" -C "$stage" .
           size=$(stat -c%s "$RUNNER_TEMP/trace.tgz")
