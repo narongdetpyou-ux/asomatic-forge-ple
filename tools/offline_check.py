@@ -299,6 +299,15 @@ SCRIPTS = {
             else ok_list("out/memo.md: written")
         ),
     },
+    "gaps": {
+        "planner": lambda done, rounds, m: say("Plan.\nDELIVERABLE: out/memo.md\nDISCIPLINES: civil"),
+        "worker": lambda done, rounds, m: (
+            call("write_file", path="out/memo.md", content="memo\n") if done == 0
+            else say(f"Summary v{done}: out/memo.md is complete")
+        ),
+        "verifier": lambda done, rounds, m: say(
+            "- [OK] out/memo.md: opens\n- [HOLD] out/memo.md: the settlement value is wrong\nVERDICT: GAPS"),
+    },
     "noverdict": {
         "planner": lambda done, rounds, m: say(
             "Plan.\nDELIVERABLE: out/memo.md\nDISCIPLINES: civil"
@@ -982,6 +991,16 @@ async def scenarios(model, port):
 
   with tempfile.TemporaryDirectory() as tmp:
     work = pathlib.Path(tmp)
+    model.reset("gaps")
+    final, logs = await evaluate(port, work, None, "Write out/memo.md.")
+    print("-- the answer names the check's open items (C05 second review, S2) --")
+    message = final.get("final_message", "")
+    check("Open items from the harness's last independent check" in message
+          and "[HOLD] out/memo.md: the settlement value is wrong" in message and "[OK]" not in message,
+          "a GAPS verdict's gap lines reach the final answer, its [OK] lines do not")
+
+  with tempfile.TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
     model.reset("noverdict")
     final, logs = await evaluate(port, work, None, "Write out/memo.md.")
     planner, worker, verifier = (model.seats(s) for s in DIRECTED)
@@ -1231,6 +1250,11 @@ def unit_checks():
         serve.changes_things(spec) == expected,
         f"{spec['name']} changes things: {expected}",
     )
+  print("-- open items (C05 second review, S2) --")
+  items = serve.open_items("- [OK] a\n- [HOLD] b\n- [REVIEW] " + "c" * 400 + "\nVERDICT: GAPS")
+  check(len(items) == 2 and items[0] == "- [HOLD] b" and items[1].endswith(" ...") and len(items[1]) == 304,
+        "open_items keeps the gap lines only, each cut at 300 characters")
+  check(serve.open_items("- [OK] a\nVERDICT: PASS") == [], "a passing checklist has no open items")
   print("-- binary files and typographic paths (cycle AF-PLE-C05) --")
   for data, expected in ((b"%PDF-1.7\n", "PDF"), (b"PK\x03\x04rest", "zip container"),
                          (b"abc\x00def", "binary data"), ("plain text, ünïcode".encode(), None)):

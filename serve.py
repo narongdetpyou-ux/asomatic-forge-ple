@@ -369,8 +369,10 @@ true"""
 PROBE_CHARS = 6000  # characters of the probe's output the seats get
 SAVE_STEP = """The harness cannot find these deliverables, or they are empty or unchanged since the start:
 {missing}
-Save each one now at its exact path from the work you have: first the smallest valid version (the right format, with \
-the parts you have), one file per call, then improve it only if time allows. If your summary names a file wrongly, \
+Save each one now at its exact path from the work you have: first a valid version that carries the content you \
+already have, including any text in your last answer (the right format; for an office format, one bash command that \
+writes the script and runs it), one file per call, then improve it only if time allows. A template or skeleton \
+without that content does not count. If your summary names a file wrongly, \
 correct the summary instead. Then reply with your full summary."""
 # R9 (cycle AF-PLE-C03): the harness's check halfway through the worker's time,
 # added to the tool result that crosses the midpoint
@@ -1632,6 +1634,18 @@ def passed(verdict):
           and not GAP_TAG.search(text))
 
 
+# S2 (cycle AF-PLE-C05's second review): an answer does not claim what the
+# independent check found open; its gap lines are added under one of these
+OPEN_UNFIXED = "Open items from the harness's independent check (no time was left to fix them):"
+OPEN_FIXED = "Open items from the harness's last independent check (a later fix round may have addressed some):"
+
+
+def open_items(verdict, limit=20, width=300):
+  """The [HOLD], [NEED_INFO] and [REVIEW] lines of a verdict, at most `limit`, each cut at `width`."""
+  lines = [l.strip() for l in (verdict or "").splitlines() if re.search(r"\[(HOLD|NEED_INFO|REVIEW)\]", l)]
+  return [l if len(l) <= width else l[:width] + " ..." for l in lines[:limit]]
+
+
 def has_gaps(verdict):
   """Tells whether the verifier named a gap to fix ([HOLD], [NEED_INFO] or [REVIEW])."""
   return bool(re.search(r"\[(HOLD|NEED_INFO|REVIEW)\]", verdict or ""))
@@ -1734,6 +1748,7 @@ async def run_team(session):
     return left is None or left - wrap_up >= steps * min_step
 
   unchanged = []  # rounds that changed no deliverable
+  last_verdict, fixed_after = "", False  # the last check's reply; a fix round ran after it
   items = []  # the latest deliverables check
 
   def targets():
@@ -1872,6 +1887,7 @@ async def run_team(session):
     trace("verdict", round=check, passed=passed(verdict), empty=empty, no_verdict=no_verdict,
           ok_lines=len(OK_TAG.findall(verdict or "")), gap_lines=len(GAP_TAG.findall(verdict or "")),
           verdict_line=final[-1].upper() if final else None, text=clipped(verdict))
+    last_verdict, fixed_after = ("" if passed(verdict) else verdict or ""), False
     if passed(verdict):
       trace("rounds_end", round=check, reason="passed")
       break
@@ -1894,12 +1910,18 @@ async def run_team(session):
         or summary
     )
     summary = await kept(check, previous, before, summary)
+    fixed_after = True
     trace("summary", round=check, chars=len(summary or ""), text=clipped(summary or ""))
     items = await check_deliverables(session, declared, summary, f"fix {check}", start)
     missing = [p for s, p, _ in items if s != "present"]
   else:
     trace("rounds_end", round=MAX_FIX_ROUNDS, reason="round cap")
   answer = summary or session.final_message or ""
+  items_open = open_items(last_verdict)
+  if answer and items_open:
+    trace("open_items", lines=len(items_open), fixed_after=fixed_after)
+    head = OPEN_FIXED if fixed_after else OPEN_UNFIXED
+    answer = f"{answer.rstrip()}\n\n{head}\n" + "\n".join(items_open)
   if answer and any(r > 0 for r in unchanged):
     answer = f"{answer.rstrip()}\n\n{UNCHANGED}"
   # R1: the answer carries the harness's own listing of the deliverables as
