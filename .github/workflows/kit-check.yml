@@ -1,0 +1,120 @@
+# Runs the official PLE readiness check (`kit check`) on GitHub's machines:
+# Docker build, server start, model test, smoke and MCP tasks, cancel test.
+# It calls Gemini 3.8 Flash through your AI Studio key, so it costs a few
+# cents a run. It runs only when you ask: add the label "kit-check" to a pull
+# request, or start it from the Actions tab once this file is on main.
+name: PLE kit check
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: Run the smoke and MCP tasks (uses the model)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+concurrency:
+  group: kit-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kit-check:
+    name: kit check
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'kit-check'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PLE_REV: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+      GIT_LFS_SKIP_SMUDGE: '1'
+    steps:
+      - name: Stop early if the GEMINI_API_KEY secret is missing
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::error::Add the repository secret GEMINI_API_KEY (your AI Studio key) first."
+            exit 1
+          fi
+
+      - name: Check out this entry
+        uses: actions/checkout@v4
+        with:
+          path: entry
+
+      - name: Check out the pinned PLE kit
+        uses: actions/checkout@v4
+        with:
+          repository: google-research/ple
+          ref: ${{ env.PLE_REV }}
+          path: ple
+          lfs: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Start a model proxy backed by the AI Studio key
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          KEY=$(openssl rand -hex 24)
+          echo "::add-mask::$KEY"
+          echo "MODEL_PROXY_KEY=$KEY" >> "$GITHUB_ENV"
+          echo "MODEL_PROXY_URL=http://localhost:4000" >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/proxy.yaml" <<'YAML'
+          model_list:
+            - {model_name: gemini-3.8-flash, litellm_params: {model: gemini/gemini-3.8-flash, api_key: os.environ/GEMINI_API_KEY}}
+          litellm_settings:
+            drop_params: true
+            num_retries: 3
+            request_timeout: 1800
+          general_settings:
+            master_key: os.environ/MODEL_PROXY_KEY
+          YAML
+          MODEL_PROXY_KEY=$KEY nohup uv run --no-project --python 3.11 \
+            --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config "$RUNNER_TEMP/proxy.yaml" --host 0.0.0.0 --port 4000 \
+            > "$RUNNER_TEMP/proxy.log" 2>&1 &
+          for i in $(seq 1 60); do
+            curl -fsS http://localhost:4000/health/liveliness >/dev/null 2>&1 && break
+            sleep 5
+          done
+          curl -fsS http://localhost:4000/health/liveliness || { tail -50 "$RUNNER_TEMP/proxy.log"; exit 1; }
+
+      - name: Offline checks (no model)
+        working-directory: entry
+        run: |
+          python3 -m pip install -q -r requirements.txt pyyaml
+          python3 tools/offline_check.py
+
+      - name: kit check
+        working-directory: ple
+        run: |
+          ARGS="--cancel-test --work $RUNNER_TEMP/kit-work"
+          if [ "${{ inputs.smoke }}" = "false" ]; then ARGS="$ARGS --no-smoke"; fi
+          uv run python -m kit check $ARGS ../entry 2>&1 | tee "$RUNNER_TEMP/kit-check.txt"
+          grep -q "ready to submit" "$RUNNER_TEMP/kit-check.txt"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### kit check result'
+            echo '```'
+            grep -E '^\[(PASS|FAIL|WARN)\]|ready to submit|not ready' "$RUNNER_TEMP/kit-check.txt" 2>/dev/null || echo "kit check did not run"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kit-check-logs
+          path: |
+            ${{ runner.temp }}/kit-check.txt
+            ${{ runner.temp }}/proxy.log
+            ${{ runner.temp }}/kit-work/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
