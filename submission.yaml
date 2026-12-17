@@ -1,9 +1,15 @@
-# Derived from sample_submissions/plan-verify in google-research/ple
+# Derived from sample_submissions/custom-openai in google-research/ple
 # (Copyright 2026 Google LLC, Apache License 2.0; see LICENSE).
 
 name: asomatic-forge
-model_api: google-cloud/claude-opus-5-5
+model_api: google-cloud/gemini-3.8-flash
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  TIME_CAP_SEC: "3600"
+  PAUSE_MAX_SEC: "600"
+  REASONING_EFFORT: "medium"
+  REVIEW_EFFORT: "high"
+  COMPACT_AT_TOKENS: "60000"
