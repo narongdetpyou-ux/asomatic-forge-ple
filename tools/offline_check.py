@@ -66,8 +66,9 @@ def test_config():
   import yaml  # pylint: disable=g-import-not-at-top
   cfg = yaml.safe_load(open(os.path.join(ROOT, "submission.yaml")))
   expect(cfg["model_api"] == "google-cloud/gemini-3.8-flash", "model is gemini-3.8-flash")
-  expect(cfg["env"]["TIME_CAP_SEC"] == "3600", "TIME_CAP_SEC 3600")
-  expect(cfg["env"]["REASONING_EFFORT"] == "medium", "reasoning effort set explicitly")
+  expect("env" not in cfg, "no env block: the PLE run workflow appends its own")
+  expect(harness.TIME_CAP_SEC == 3600, "TIME_CAP_SEC defaults to 3600")
+  expect(harness.EFFORT == "medium", "reasoning effort set explicitly")
   for f in ("serve.py", "harness.py", "taskbridge.py", "LICENSE", "requirements.txt"):
     expect(os.path.exists(os.path.join(ROOT, f)), f"{f} present")
   src = open(os.path.join(ROOT, "harness.py")).read()
@@ -143,7 +144,26 @@ def test_ledger_render():
   expect("/o/a.xlsx" in r and "L/360" in r and "spec.pdf" in r, "ledger renders for re-injection")
 
 
+def test_trace():
+  import contextlib  # pylint: disable=g-import-not-at-top
+  import json  # pylint: disable=g-import-not-at-top
+  harness.TRACE = True
+  buf = io.StringIO()
+  with contextlib.redirect_stdout(buf):
+    harness.trace("call", prompt_tokens=10)
+    led = forge.Ledger()
+    harness.set_phase(led, "compute")
+  harness.TRACE = False
+  lines = [json.loads(l[6:]) for l in buf.getvalue().splitlines() if l.startswith("TRACE ")]
+  expect(lines and lines[0]["ev"] == "call" and lines[1]["ev"] == "stage", "TRACE lines in trace_metrics format")
+  bad = io.StringIO()
+  with contextlib.redirect_stdout(bad):
+    harness.trace("call")
+  expect(bad.getvalue() == "", "no trace output unless TRACE=1")
+
+
 def main():
+  test_trace()
   test_config()
   test_scope()
   test_checker()

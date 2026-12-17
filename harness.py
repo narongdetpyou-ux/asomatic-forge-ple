@@ -55,6 +55,37 @@ REVIEW_EFFORT = os.environ.get("REVIEW_EFFORT") or "high"
 # the longest one command may block.
 TIME_CAP_SEC = int(os.environ.get("TIME_CAP_SEC", "3600"))
 PAUSE_MAX_SEC = int(os.environ.get("PAUSE_MAX_SEC", "600"))
+# TRACE=1 (test runs only, set by the PLE run workflow) prints one JSON line per
+# event, which tools/trace_metrics.py reads. Never set in the submission.
+TRACE = os.environ.get("TRACE") == "1"
+TRACE_CHARS = 1500
+_TRACE = {"start": time.monotonic(), "seat": "scope"}
+
+
+def clipped(value: Any, limit: int = TRACE_CHARS) -> str:
+  text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+  return text if len(text) <= limit else f"{text[:limit]}...[{len(text) - limit} more]"
+
+
+def trace(event: str, **fields: Any) -> None:
+  """Prints one trace event as a JSON line when TRACE=1; never raises."""
+  if not TRACE:
+    return
+  try:
+    record = {"ev": event, "t": round(time.monotonic() - _TRACE["start"], 2),
+              "seat": _TRACE["seat"], **fields}
+    print("TRACE " + json.dumps(record, ensure_ascii=False, default=str), flush=True)
+  except Exception:  # pylint: disable=broad-except
+    pass
+
+
+def set_phase(ledger: Any, phase: str) -> None:
+  if ledger.phase != phase:
+    ledger.phase = phase
+    _TRACE["seat"] = phase
+    trace("stage", phase=phase)
+
+
 # Phase gates as fractions of the task's time (one shared clock).
 SCOPE_BY, DRAFT_BY, RESCUE_AT, REVIEW_AT, FIX_UNTIL = 0.06, 0.30, 0.50, 0.65, 0.88
 # OpenAI's GPT-6 models only support function tools combined with
@@ -958,11 +989,15 @@ class Agent:
         continue
       nudges, head = 0, ""
       for call, args in zip(reply.calls.values(), arguments):
+        started = time.monotonic()
         result = (
             await self.run_tool(call["name"], args)
             if isinstance(args, dict)
             else args
         )
+        trace("tool", name=call["name"], args=clipped(call.get("arguments") or "", 400),
+              dur_s=round(time.monotonic() - started, 2), result_chars=len(result),
+              result=clipped(result, 800))
         if reply.finish == "length" and isinstance(args, str):
           result += (
               f" Your reply hit the {self.max_output}-token output limit; write"
@@ -980,6 +1015,13 @@ class Agent:
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
+  async def checked(self, at: str) -> dict[str, list[str]]:
+    report = await forge.check(self.session, self.ledger)
+    trace("deliverables", at=at, declared=len(report),
+          items=[["present" if not v else ("missing" if v[0] == "missing" else "problem"),
+                  p, "; ".join(v) or "ok"] for p, v in report.items()])
+    return report
+
   async def gates(self) -> str:
     """Applies the phase gates on the shared clock; returns a note or ''."""
     left, total = self.session.time_left(), self.total_time
@@ -989,14 +1031,14 @@ class Agent:
     note = []
     if used >= SCOPE_BY and "scope" not in self.gates_passed:
       self.gates_passed.add("scope")
-      self.ledger.phase = "gather"
+      set_phase(self.ledger, "gather")
       if not self.ledger.deliverables:
         note.append("[harness] Scope time is over and no deliverable is registered."
                     " Register every deliverable with ledger_update now.")
     if used >= DRAFT_BY and "draft" not in self.gates_passed:
       self.gates_passed.add("draft")
-      self.ledger.phase = "compute"
-      report = await forge.check(self.session, self.ledger)
+      set_phase(self.ledger, "compute")
+      report = await self.checked("draft")
       bad = {p: v for p, v in report.items() if v}
       if bad or not report:
         note.append("[harness] DRAFT GATE: every deliverable must exist as a real"
@@ -1005,7 +1047,7 @@ class Agent:
     if used >= RESCUE_AT and "rescue" not in self.gates_passed:
       self.gates_passed.add("rescue")
       written = await forge.guard(self.session, self.ledger)
-      report = await forge.check(self.session, self.ledger)
+      report = await self.checked("rescue")
       if written:
         await self.session.log(f"rescue: wrote {written} from ledger drafts")
       missing = [p for p, v in report.items() if v and v[0] in ("missing", "empty")]
@@ -1015,12 +1057,12 @@ class Agent:
                     + ". Write each one now, even if incomplete, then improve it.")
     if used >= REVIEW_AT and "review" not in self.gates_passed:
       self.gates_passed.add("review")
-      self.ledger.phase = "check"
+      set_phase(self.ledger, "check")
       note.append("[harness] CHECK phase: run check_deliverables, recompute the key"
                   " numbers from calc/ and compare them with each deliverable.")
     if used >= FIX_UNTIL and "issue" not in self.gates_passed:
       self.gates_passed.add("issue")
-      self.ledger.phase = "issue"
+      set_phase(self.ledger, "issue")
       note.append("[harness] ISSUE phase: stop new work. Make sure every deliverable"
                   " is complete and saved, update the ledger facts, then answer"
                   " with your summary.")
@@ -1032,7 +1074,7 @@ class Agent:
       return await self.model_finish(why)
     try:
       written = await forge.guard(self.session, self.ledger)
-      report = await forge.check(self.session, self.ledger)
+      report = await self.checked("end")
     except Exception as exc:  # pylint: disable=broad-except
       await self.session.log(f"guard failed: {exc}")
       return self.session.final_message
@@ -1210,12 +1252,24 @@ class Agent:
     waits = iter(RETRY_WAITS)
     while True:
       try:
+        began = time.monotonic()
         reply = await self.stream(self.messages, tool_choice, reserve, head)
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
         await self.record(reply)
+        usage = reply.usage
+        details = getattr(usage, "prompt_tokens_details", None)
+        trace("call", dur_s=round(time.monotonic() - began, 2), messages=len(self.messages),
+              prompt_tokens=getattr(usage, "prompt_tokens", None),
+              completion_tokens=getattr(usage, "completion_tokens", None),
+              cached_tokens=getattr(details, "cached_tokens", None),
+              finish=reply.finish, wrap_up=tool_choice == "none",
+              content=clipped(reply.text or ""),
+              tool_calls=[{"name": c.get("name"), "args": clipped(c.get("arguments") or "", 400)}
+                          for c in reply.calls.values()])
         return reply
       except openai.APIStatusError as exc:
+        trace("error", status=exc.status_code, message=clipped(str(exc), 400))
         if exc.status_code == 400 and await self.remedy(str(exc)):
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
@@ -1230,7 +1284,9 @@ class Agent:
         failure = exc
       wait = next(waits, None)
       if wait is None:
+        trace("gave_up")
         raise failure
+      trace("retry", wait_s=wait)
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(
@@ -1650,7 +1706,7 @@ class Agent:
       if name == "ledger_update":
         return self.ledger.update(args)
       if name == "check_deliverables":
-        return forge.render_check(await forge.check(self.session, self.ledger))
+        return forge.render_check(await self.checked("tool"))
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
@@ -1932,7 +1988,16 @@ async def solve(session: taskbridge.Session) -> str:
     session.deadline = min(session.deadline, time.monotonic() + TIME_CAP_SEC)
   else:
     session.deadline = time.monotonic() + TIME_CAP_SEC
-  return await Agent(session).run()
+  _TRACE.update(start=time.monotonic(), seat="scope")
+  trace("start", model=MODEL, budget_s=session.time_left(), time_cap_s=TIME_CAP_SEC,
+        workdir=session.workdir, effort=EFFORT)
+  try:
+    answer = await Agent(session).run()
+  except BaseException as exc:
+    trace("end", error=clipped(f"{type(exc).__name__}: {exc}", 400))
+    raise
+  trace("end", answer_chars=len(answer or ""))
+  return answer
 
 
 if __name__ == "__main__":
