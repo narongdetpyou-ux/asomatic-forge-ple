@@ -53,8 +53,12 @@ class FakeSession:
     return len(self.files[path])
 
   async def exec(self, command, timeout_sec=120):
-    path = command.split(" ", 2)[2].strip("'")
-    return {"exit_code": 0 if path in self.files else 1, "output": ""}
+    if command.startswith("test -e "):
+      path = command.split(" ", 2)[2].strip("'")
+      return {"exit_code": 0 if path in self.files else 1, "output": ""}
+    if command.startswith("fakebuild "):  # the model's build command
+      self.files[command.split()[1]] = docx_bytes("Built by the model's script")
+    return {"exit_code": 0, "output": ""}
 
   async def log(self, text):
     self.logs.append(text)
@@ -109,7 +113,9 @@ def test_checker():
     z.writestr("ppt/slides/slide1.xml", "<a:t>Beam B1 passes</a:t>")
   expect(forge.file_problems("/a.pptx", pptx.getvalue(), ins) == [], "Office layout names not flagged")
   expect(forge.file_problems("/a.docx", forge.docx_from_text("line 1\nline 2"), ins) == [], "guard's docx is valid")
-  expect(forge.draft_bytes("/a.xlsx", "x") is None and forge.draft_bytes("/a.pdf", "x") is None, "no text written into xlsx/pdf")
+  expect(forge.file_problems("/a.xlsx", forge.draft_bytes("/a.xlsx", "Case\tkN\nDead\t4.5"), ins) == [], "guard's xlsx is valid")
+  expect(forge.file_problems("/a.pdf", forge.draft_bytes("/a.pdf", "Report (rev A)"), ins) == [], "guard's pdf is valid")
+  expect(forge.draft_bytes("/a.pptx", "x") is None, "no text written into formats without a generator")
   expect("not a valid PDF" in forge.file_problems("/a.pdf", b"text", ins), "fake pdf")
   data = b"same bytes"
   ins.add(forge.hashlib.sha256(data).hexdigest())
@@ -168,6 +174,15 @@ async def test_unreadable_not_overwritten():
          "an unreadable file is never overwritten by the guard")
 
 
+async def test_build_command_any_format():
+  s = FakeSession()
+  led = forge.Ledger()
+  led.update({"deliverables": [{"path": "/o/deck.pptx", "what": "slides",
+                                "build": "fakebuild /o/deck.pptx"}]})
+  written = await forge.guard(s, led)
+  expect(written and "/o/deck.pptx" in s.files, "guard reruns the model's build command for any format")
+
+
 def test_ledger_render():
   led = forge.Ledger()
   led.update({"deliverables": [{"path": "/o/a.xlsx", "what": "calcs"}],
@@ -205,6 +220,7 @@ def main():
   asyncio.run(test_finish_reports_incomplete())
   asyncio.run(test_time_cap())
   asyncio.run(test_unreadable_not_overwritten())
+  asyncio.run(test_build_command_any_format())
   print(f"\n{len(FAILS)} failed" if FAILS else "\nall offline checks passed")
   sys.exit(1 if FAILS else 0)
 

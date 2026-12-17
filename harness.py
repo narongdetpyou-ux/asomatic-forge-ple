@@ -186,6 +186,9 @@ container, so they are real files of that format.
 Work like a licensed engineer, in phases: Scope (list every deliverable, its path and format, and the hard \
 requirements) -> Gather (read the inputs once) -> Basis (codes, criteria, assumptions) -> Compute (scripts in \
 calc/ that write their results to JSON; numbers in deliverables come from those results) -> Check -> Issue.
+- Build each non-text deliverable (docx, xlsx, pdf, pptx, zip, CAD, ...) with a script, such as \
+calc/build_report.py, and register its command as the deliverable's build in ledger_update: if the file is missing \
+or broken at the deadline, the harness reruns that command.
 - Keep the ledger current with ledger_update: register deliverables and requirements first, record a one-line digest \
 of each input you read, key results and assumptions as facts, and the text of each text deliverable as a draft. The \
 ledger is kept when old turns are removed, and it is used to finish the task if time runs out.
@@ -300,6 +303,10 @@ FORGE_TOOLS = [
                 "properties": {
                     "path": {"type": "string"},
                     "what": {"type": "string"},
+                    "build": {
+                        "type": "string",
+                        "description": "Shell command that builds this file",
+                    },
                 },
                 "required": ["path"],
             },
@@ -1064,7 +1071,8 @@ class Agent:
       bad = {p: v for p, v in report.items() if v}
       if bad or not report:
         note.append("[harness] DRAFT GATE: every deliverable must exist as a real"
-                    " first draft now. Stop analysis and write these first:\n"
+                    " first draft now, in its required format (build non-text files with a script and"
+                    " register its build command). Stop analysis and write these first:\n"
                     + forge.render_check(bad or report))
     if used >= RESCUE_AT and "rescue" not in self.gates_passed:
       self.gates_passed.add("rescue")
@@ -1095,10 +1103,11 @@ class Agent:
     if not self.ledger.deliverables:
       return await self.model_finish(why)
     left = self.session.time_left()
-    limit = 60 if left is None else max(5, min(60, left - 10))
+    limit = 120 if left is None else max(5, min(120, left - 15))
     try:
-      written = await asyncio.wait_for(forge.guard(self.session, self.ledger), limit / 2)
-      report = await asyncio.wait_for(self.checked("end"), limit / 2)
+      written = await asyncio.wait_for(
+          forge.guard(self.session, self.ledger, int(limit * 0.6)), limit * 0.75)
+      report = await asyncio.wait_for(self.checked("end"), limit * 0.25)
     except (Exception, asyncio.TimeoutError) as exc:  # pylint: disable=broad-except
       if type(exc).__name__ == "Cancelled":
         raise

@@ -74,6 +74,7 @@ class Deliverable:
   path: str
   what: str = ""
   draft: str = ""  # latest text content the model recorded for the guard
+  build: str = ""  # the model's own command that (re)builds this file, any format
   source: str = "model"  # "scope" when found by regex
 
 
@@ -106,6 +107,8 @@ class Ledger:
     for item in args.get("deliverables") or []:
       if isinstance(item, dict) and item.get("path"):
         self.add_deliverable(str(item["path"]), str(item.get("what", "")))
+        if item.get("build"):
+          self.deliverables[self.norm(item["path"])].build = str(item["build"])[:500]
         done.append(f"deliverable {item['path']}")
       elif isinstance(item, str):
         self.add_deliverable(item)
@@ -255,14 +258,110 @@ def docx_from_text(text: str) -> bytes:
   return buf.getvalue()
 
 
+def xlsx_from_text(text: str) -> bytes:
+  """A minimal valid .xlsx: one row per line, cells split on tab, | or comma."""
+  from xml.sax.saxutils import escape  # pylint: disable=g-import-not-at-top
+  def col(n):
+    name = ""
+    while n:
+      n, r = divmod(n - 1, 26)
+      name = chr(65 + r) + name
+    return name
+  rows = []
+  for i, line in enumerate(text.splitlines(), 1):
+    sep = "\t" if "\t" in line else "|" if "|" in line else ","
+    cells = []
+    for j, raw in enumerate(c.strip() for c in line.strip(sep).split(sep)):
+      ref = f"{col(j + 1)}{i}"
+      try:
+        float(raw)
+        cells.append(f'<c r="{ref}"><v>{raw}</v></c>')
+      except ValueError:
+        cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{escape(raw)}</t></is></c>')
+    rows.append(f'<row r="{i}">{"".join(cells)}</row>')
+  main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+  rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  parts = {
+      "[Content_Types].xml": (
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+          '<Default Extension="xml" ContentType="application/xml"/>'
+          '<Override PartName="/xl/workbook.xml" ContentType="application/'
+          'vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+          '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/'
+          'vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'),
+      "_rels/.rels": (
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+          f'<Relationship Id="rId1" Type="{rel}/officeDocument" Target="xl/workbook.xml"/>'
+          '</Relationships>'),
+      "xl/workbook.xml": (
+          f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="{main}" '
+          f'xmlns:r="{rel}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'),
+      "xl/_rels/workbook.xml.rels": (
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+          f'<Relationship Id="rId1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/>'
+          '</Relationships>'),
+      "xl/worksheets/sheet1.xml": (
+          f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{main}">'
+          f'<sheetData>{"".join(rows)}</sheetData></worksheet>'),
+  }
+  buf = io.BytesIO()
+  with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+    for name, body in parts.items():
+      z.writestr(name, body)
+  return buf.getvalue()
+
+
+def pdf_from_text(text: str) -> bytes:
+  """A minimal valid text PDF (A4, Helvetica 10 pt, 60 lines a page)."""
+  lines = []
+  for line in text.splitlines() or [""]:
+    line = line.encode("latin-1", "replace").decode("latin-1")
+    lines += [line[i:i + 95] for i in range(0, max(len(line), 1), 95)]
+  pages = [lines[i:i + 60] for i in range(0, len(lines), 60)] or [[""]]
+  objs = ["<< /Type /Catalog /Pages 2 0 R >>", None,
+          "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+  kids = []
+  for page in pages:
+    body = "BT /F1 10 Tf 12 TL 50 800 Td " + " ".join(
+        "(" + l.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)") + ") '"
+        for l in page) + " ET"
+    objs.append(f"<< /Length {len(body)} >>\nstream\n{body}\nendstream")
+    objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+                f"/Resources << /Font << /F1 3 0 R >> >> /Contents {len(objs)} 0 R >>")
+    kids.append(f"{len(objs)} 0 R")
+  objs[1] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(kids)} >>"
+  out, offsets = b"%PDF-1.4\n", []
+  for n, obj in enumerate(objs, 1):
+    offsets.append(len(out))
+    out += f"{n} 0 obj\n{obj}\nendobj\n".encode("latin-1")
+  xref = len(out)
+  out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+  out += "".join(f"{o:010d} 00000 n \n" for o in offsets).encode()
+  out += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+  return out
+
+
+GENERATORS = {".docx": docx_from_text, ".xlsx": xlsx_from_text, ".pdf": pdf_from_text}
+
+
 def draft_bytes(path: str, draft: str) -> bytes | None:
-  """The bytes to write for a draft, or None when the format needs real code."""
+  """The bytes to write for a draft, or None when no generator fits the format.
+
+  Text formats get the text; docx, xlsx and pdf get a minimal valid file of that
+  format. Any other format (zip, pptx, dwg, ...) is left to the model's own
+  build command, and is reported as incomplete if that fails too.
+  """
   low = path.lower()
   if low.endswith(TEXT_TYPES):
     return draft.encode()
-  if low.endswith(".docx"):
-    return docx_from_text(draft)
-  return None  # xlsx, pdf, zip, ...: never write text into a binary format
+  for ext, make in GENERATORS.items():
+    if low.endswith(ext):
+      return make(draft)
+  return None
 
 
 def render_check(report: dict[str, list[str]]) -> str:
@@ -274,18 +373,37 @@ def render_check(report: dict[str, list[str]]) -> str:
   return "\n".join(lines)
 
 
-async def guard(session: Any, ledger: Ledger) -> list[str]:
-  """Writes missing deliverables from ledger drafts. Returns paths written.
+REBUILD = ("missing", "empty", "not a valid zip/Office file", "not a valid PDF",
+           "invalid JSON", "zip has no entries")
 
-  Only text drafts are written, and only where the file is missing or empty.
-  A deliverable with no draft is left alone and reported as incomplete.
+
+async def guard(session: Any, ledger: Ledger, build_sec: int = 90) -> list[str]:
+  """Restores deliverables that are missing, empty or invalid. Returns paths fixed.
+
+  In order: (1) rerun the model's own build command for that file, which works
+  for any format; (2) write the ledger draft, as text or as a minimal valid
+  docx, xlsx or pdf; (3) otherwise leave it, and the final message reports it
+  as incomplete. A file that is only unreadable is never touched.
   """
   written = []
   report = await check(session, ledger)
   for path, problems in report.items():
-    draft = ledger.deliverables[path].draft
-    data = draft_bytes(path, draft) if draft else None
-    if problems and problems[0] in ("missing", "empty") and data:
+    if not problems or problems[0] not in REBUILD:
+      continue
+    item = ledger.deliverables[path]
+    if item.build:
+      try:
+        await session.exec(item.build, build_sec)
+      except asyncio.CancelledError:
+        raise
+      except Exception as exc:  # pylint: disable=broad-except
+        if type(exc).__name__ == "Cancelled":
+          raise
+      if not await check_one(session, path, ledger.input_hashes):
+        written.append(f"{path} (rebuilt by {item.build})")
+        continue
+    data = draft_bytes(path, item.draft) if item.draft else None
+    if data:
       try:
         await session.write_file(path, data)
         written.append(path)
