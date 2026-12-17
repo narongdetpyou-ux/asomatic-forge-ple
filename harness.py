@@ -1076,7 +1076,11 @@ class Agent:
                     + forge.render_check(bad or report))
     if used >= RESCUE_AT and "rescue" not in self.gates_passed:
       self.gates_passed.add("rescue")
-      written = await forge.guard(self.session, self.ledger)
+      try:
+        written = await asyncio.wait_for(
+            forge.guard(self.session, self.ledger, budget_sec=60, build_sec=30), 75)
+      except asyncio.TimeoutError:
+        written = []
       report = await self.checked("rescue")
       if written:
         await self.session.log(f"rescue: wrote {written} from ledger drafts")
@@ -1106,7 +1110,9 @@ class Agent:
     limit = 120 if left is None else max(5, min(120, left - 15))
     try:
       written = await asyncio.wait_for(
-          forge.guard(self.session, self.ledger, int(limit * 0.6)), limit * 0.75)
+          forge.guard(self.session, self.ledger, budget_sec=limit * 0.65,
+                      build_sec=min(60, limit * 0.4)),
+          limit * 0.75)
       report = await asyncio.wait_for(self.checked("end"), limit * 0.25)
     except (Exception, asyncio.TimeoutError) as exc:  # pylint: disable=broad-except
       if type(exc).__name__ == "Cancelled":

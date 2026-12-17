@@ -16,6 +16,7 @@ import json
 import posixpath
 import re
 import shlex
+import time
 import zipfile
 from dataclasses import dataclass, field
 from typing import Any
@@ -49,6 +50,8 @@ CONTENT_PARTS = re.compile(
 TAG_RE = re.compile(r"<[^>]+>")
 TEXT_TYPES = (".md", ".txt", ".csv", ".json", ".py", ".html", ".htm", ".tex",
               ".yaml", ".yml", ".xml", ".ifc", ".dxf", ".svg", ".m", ".sh")
+XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+NUMBER = re.compile(r"^-?\d+(\.\d+)?([eE][-+]?\d+)?$")
 NOT_FOUND = re.compile(r"no such file|not found|does not exist|ENOENT", re.I)
 MAX_CHECK_BYTES = 10 * 1024 * 1024
 ZIP_TYPES = (".zip", ".docx", ".xlsx", ".pptx")
@@ -231,7 +234,7 @@ def docx_from_text(text: str) -> bytes:
   from xml.sax.saxutils import escape  # pylint: disable=g-import-not-at-top
   paras = "".join(
       f'<w:p><w:r><w:t xml:space="preserve">{escape(line)}</w:t></w:r></w:p>'
-      for line in text.splitlines() or [""]
+      for line in XML_ILLEGAL.sub("", text).splitlines() or [""]
   )
   ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
   parts = {
@@ -268,15 +271,18 @@ def xlsx_from_text(text: str) -> bytes:
       name = chr(65 + r) + name
     return name
   rows = []
-  for i, line in enumerate(text.splitlines(), 1):
+  for i, line in enumerate(XML_ILLEGAL.sub("", text).splitlines(), 1):
     sep = "\t" if "\t" in line else "|" if "|" in line else ","
+    if sep == "|":  # markdown table row: | a | b |
+      line = line.strip().removeprefix("|").removesuffix("|")
     cells = []
-    for j, raw in enumerate(c.strip() for c in line.strip(sep).split(sep)):
+    for j, raw in enumerate(c.strip() for c in line.split(sep)):
       ref = f"{col(j + 1)}{i}"
-      try:
-        float(raw)
+      if not raw:
+        continue  # an empty cell keeps its column
+      if NUMBER.match(raw):
         cells.append(f'<c r="{ref}"><v>{raw}</v></c>')
-      except ValueError:
+      else:
         cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{escape(raw)}</t></is></c>')
     rows.append(f'<row r="{i}">{"".join(cells)}</row>')
   main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -319,11 +325,11 @@ def pdf_from_text(text: str) -> bytes:
   """A minimal valid text PDF (A4, Helvetica 10 pt, 60 lines a page)."""
   lines = []
   for line in text.splitlines() or [""]:
-    line = line.encode("latin-1", "replace").decode("latin-1")
+    line = XML_ILLEGAL.sub("", line).encode("latin-1", "replace").decode("latin-1")
     lines += [line[i:i + 95] for i in range(0, max(len(line), 1), 95)]
   pages = [lines[i:i + 60] for i in range(0, len(lines), 60)] or [[""]]
   objs = ["<< /Type /Catalog /Pages 2 0 R >>", None,
-          "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+          "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"]
   kids = []
   for page in pages:
     body = "BT /F1 10 Tf 12 TL 50 800 Td " + " ".join(
@@ -377,41 +383,47 @@ REBUILD = ("missing", "empty", "not a valid zip/Office file", "not a valid PDF",
            "invalid JSON", "zip has no entries")
 
 
-async def guard(session: Any, ledger: Ledger, build_sec: int = 90) -> list[str]:
+async def guard(session: Any, ledger: Ledger, budget_sec: float = 60,
+                build_sec: float = 30) -> list[str]:
   """Restores deliverables that are missing, empty or invalid. Returns paths fixed.
 
   In order: (1) rerun the model's own build command for that file, which works
   for any format; (2) write the ledger draft, as text or as a minimal valid
   docx, xlsx or pdf; (3) otherwise leave it, and the final message reports it
-  as incomplete. A file that is only unreadable is never touched.
+  as incomplete. A file that is only unreadable is never touched. The whole
+  call keeps within `budget_sec`; each build gets at most `build_sec`.
   """
-  written = []
+  deadline = time.monotonic() + budget_sec
+  written: list[str] = []
   report = await check(session, ledger)
   for path, problems in report.items():
     if not problems or problems[0] not in REBUILD:
       continue
     item = ledger.deliverables[path]
-    if item.build:
-      try:
-        await session.exec(item.build, build_sec)
-      except asyncio.CancelledError:
-        raise
-      except Exception as exc:  # pylint: disable=broad-except
-        if type(exc).__name__ == "Cancelled":
-          raise
-      if not await check_one(session, path, ledger.input_hashes):
-        written.append(f"{path} (rebuilt by {item.build})")
-        continue
-    data = draft_bytes(path, item.draft) if item.draft else None
-    if data:
-      try:
+    try:
+      if item.build:
+        left = deadline - time.monotonic()
+        if left > 10:
+          wait = min(build_sec, left - 5)
+          try:
+            await asyncio.wait_for(session.exec(item.build, max(1, int(wait))), wait + 3)
+          except asyncio.TimeoutError:
+            pass
+          problems = await check_one(session, path, ledger.input_hashes)
+          if not problems:
+            written.append(f"{path} (rebuilt by {item.build})")
+            continue
+          if problems[0] not in REBUILD:  # unreadable now: leave it alone
+            continue
+      data = draft_bytes(path, item.draft) if item.draft else None
+      if data:
         await session.write_file(path, data)
         written.append(path)
-      except asyncio.CancelledError:
+    except asyncio.CancelledError:
+      raise
+    except Exception as exc:  # pylint: disable=broad-except
+      if type(exc).__name__ == "Cancelled":
         raise
-      except Exception as exc:  # pylint: disable=broad-except
-        if type(exc).__name__ == "Cancelled":
-          raise
   return written
 
 
