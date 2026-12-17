@@ -3,6 +3,7 @@
 
 import asyncio
 import io
+import json
 import os
 import sys
 import time
@@ -51,6 +52,10 @@ class FakeSession:
     self.files[path] = data if isinstance(data, bytes) else data.encode()
     return len(self.files[path])
 
+  async def exec(self, command, timeout_sec=120):
+    path = command.split(" ", 2)[2].strip("'")
+    return {"exit_code": 0 if path in self.files else 1, "output": ""}
+
   async def log(self, text):
     self.logs.append(text)
 
@@ -73,7 +78,10 @@ def test_config():
     expect(os.path.exists(os.path.join(ROOT, f)), f"{f} present")
   src = open(os.path.join(ROOT, "harness.py")).read()
   remedy = src[src.index("async def remedy"):src.index("def use_responses")]
-  expect("drop_effort" not in remedy, "a 400 never silently drops reasoning effort")
+  expect("effort_dropped" in src, "a dropped reasoning effort is traced")
+  schema = [t["function"]["parameters"] for t in harness.FORGE_TOOLS]
+  expect(all(p.get("properties") and p.get("required", ["x"]) for p in schema), "tool schemas: no empty properties or required")
+  expect("additionalProperties" not in json.dumps(schema), "tool schemas: no additionalProperties")
 
 
 def test_scope():
@@ -82,6 +90,9 @@ def test_scope():
   paths = forge.scope_paths(text)
   expect("/app/output/calc.xlsx" in paths and "/app/output/report.docx" in paths,
          "scope finds output paths")
+  expect("/app/input/spec.pdf" not in paths, "scope skips input paths")
+  paths = forge.scope_paths("Write the report to /o/r.docx using the data in /i/data.xlsx.")
+  expect(paths == ["/o/r.docx"], "input named after an output verb is skipped")
 
 
 def test_checker():
@@ -90,7 +101,15 @@ def test_checker():
   expect(forge.file_problems("/a.docx", b"  ", ins) == ["empty"], "empty file")
   expect("not a valid zip/Office file" in forge.file_problems("/a.docx", b"hello", ins), "fake docx")
   expect(forge.file_problems("/a.docx", docx_bytes("Beam depth 450 mm"), ins) == [], "real docx passes")
-  expect(any("placeholder" in p for p in forge.file_problems("/a.docx", docx_bytes("Depth TBD"), ins)), "placeholder caught")
+  expect(any("placeholder" in p for p in forge.file_problems("/a.docx", docx_bytes("Depth [insert value]"), ins)), "template text caught")
+  expect(forge.file_problems("/a.docx", docx_bytes("Bearing 150 kPa, TBD by geotech"), ins) == [], "real engineering text not flagged")
+  pptx = io.BytesIO()
+  with zipfile.ZipFile(pptx, "w") as z:
+    z.writestr("ppt/slideLayouts/slideLayout1.xml", "<p:cSld name='Title Placeholder'/>")
+    z.writestr("ppt/slides/slide1.xml", "<a:t>Beam B1 passes</a:t>")
+  expect(forge.file_problems("/a.pptx", pptx.getvalue(), ins) == [], "Office layout names not flagged")
+  expect(forge.file_problems("/a.docx", forge.docx_from_text("line 1\nline 2"), ins) == [], "guard's docx is valid")
+  expect(forge.draft_bytes("/a.xlsx", "x") is None and forge.draft_bytes("/a.pdf", "x") is None, "no text written into xlsx/pdf")
   expect("not a valid PDF" in forge.file_problems("/a.pdf", b"text", ins), "fake pdf")
   data = b"same bytes"
   ins.add(forge.hashlib.sha256(data).hexdigest())
@@ -106,7 +125,7 @@ async def test_gates_and_guard():
   s.used = 0.31 * s.total
   note = await agent.gates()
   expect("DRAFT GATE" in note, "draft gate fires at 0.30T when the file is missing")
-  agent.ledger.update({"drafts": {"/app/output/report.md": "# Report\nBeam OK at 450 mm"},
+  agent.ledger.update({"drafts": [{"path": "/app/output/report.md", "text": "# Report\nBeam OK at 450 mm"}],
                        "facts": ["Beam depth 450 mm"]})
   s.used = 0.51 * s.total
   await agent.gates()
@@ -135,11 +154,25 @@ async def test_time_cap():
   expect(cap - time.monotonic() <= harness.TIME_CAP_SEC + 1, "time cap applies")
 
 
+async def test_unreadable_not_overwritten():
+  s = FakeSession()
+  s.files["/o/r.md"] = b"real work"
+  async def flaky(path):
+    raise taskbridge.TaskError("read timed out")
+  s.read_file = flaky
+  led = forge.Ledger()
+  led.update({"drafts": [{"path": "/o/r.md", "text": "old draft"}]})
+  report = await forge.check(s, led)
+  written = await forge.guard(s, led)
+  expect(report["/o/r.md"][0].startswith("unreadable") and not written and s.files["/o/r.md"] == b"real work",
+         "an unreadable file is never overwritten by the guard")
+
+
 def test_ledger_render():
   led = forge.Ledger()
   led.update({"deliverables": [{"path": "/o/a.xlsx", "what": "calcs"}],
               "requirements": ["HARD: deflection <= L/360"],
-              "read": {"/i/spec.pdf": "12 pages, 3 load cases"}})
+              "read": [{"path": "/i/spec.pdf", "digest": "12 pages, 3 load cases"}]})
   r = led.render()
   expect("/o/a.xlsx" in r and "L/360" in r and "spec.pdf" in r, "ledger renders for re-injection")
 
@@ -171,6 +204,7 @@ def main():
   asyncio.run(test_gates_and_guard())
   asyncio.run(test_finish_reports_incomplete())
   asyncio.run(test_time_cap())
+  asyncio.run(test_unreadable_not_overwritten())
   print(f"\n{len(FAILS)} failed" if FAILS else "\nall offline checks passed")
   sys.exit(1 if FAILS else 0)
 

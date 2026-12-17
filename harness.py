@@ -232,7 +232,8 @@ def tool(
           "parameters": {
               "type": "object",
               "properties": properties,
-              "required": required,
+              # an empty list is left out: some endpoints refuse it
+              **({"required": required} if required else {}),
           },
       },
   }
@@ -290,7 +291,7 @@ FORGE_TOOLS = [
         "ledger_update",
         "Record task state that must survive: deliverables (path and what),"
         " requirements, facts (key results and assumptions), read (input path"
-        " -> one-line digest), drafts (deliverable path -> full text content).",
+        " and a one-line digest), drafts (deliverable path and its full text).",
         [],
         deliverables={
             "type": "array",
@@ -305,14 +306,35 @@ FORGE_TOOLS = [
         },
         requirements={"type": "array", "items": {"type": "string"}},
         facts={"type": "array", "items": {"type": "string"}},
-        read={"type": "object", "additionalProperties": {"type": "string"}},
-        drafts={"type": "object", "additionalProperties": {"type": "string"}},
+        read={
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "digest": {"type": "string"},
+                },
+                "required": ["path", "digest"],
+            },
+        },
+        drafts={
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "text": {"type": "string"},
+                },
+                "required": ["path", "text"],
+            },
+        },
     ),
     tool(
         "check_deliverables",
         "Check every registered deliverable: present, non-empty, valid format,"
-        " no placeholder text, not a copy of an input.",
+        " no template text left, not a copy of an input.",
         [],
+        note={"type": "string", "description": "Optional; ignored."},
     ),
 ]
 MCP_TOOLS = [
@@ -882,7 +904,7 @@ class Agent:
   def __init__(self, session: taskbridge.Session):
     self.session = session
     self.tools = list(TOOLS) + list(FORGE_TOOLS)
-    self.ledger = forge.Ledger()
+    self.ledger = forge.Ledger(workdir=session.workdir or "/")
     self.gates_passed: set[str] = set()
     self.total_time: float | None = None
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
@@ -1072,10 +1094,14 @@ class Agent:
     """Finishes without a model when the ledger knows the deliverables."""
     if not self.ledger.deliverables:
       return await self.model_finish(why)
+    left = self.session.time_left()
+    limit = 60 if left is None else max(5, min(60, left - 10))
     try:
-      written = await forge.guard(self.session, self.ledger)
-      report = await self.checked("end")
-    except Exception as exc:  # pylint: disable=broad-except
+      written = await asyncio.wait_for(forge.guard(self.session, self.ledger), limit / 2)
+      report = await asyncio.wait_for(self.checked("end"), limit / 2)
+    except (Exception, asyncio.TimeoutError) as exc:  # pylint: disable=broad-except
+      if type(exc).__name__ == "Cancelled":
+        raise
       await self.session.log(f"guard failed: {exc}")
       return self.session.final_message
     note = f"Files written from saved drafts at the deadline: {', '.join(written)}" if written else ""
@@ -1331,6 +1357,7 @@ class Agent:
     return (
         self.use_responses(error)
         or self.use_max_tokens(error)
+        or self.drop_effort(error)
         or self.shrink_output(error)
     )
 
@@ -1380,6 +1407,7 @@ class Agent:
     """
     if not self.effort or not re.search(r"reasoning[._]effort", error):
       return False
+    trace("effort_dropped", effort=self.effort.get("reasoning_effort"))
     self.effort = {}
     return True
 
