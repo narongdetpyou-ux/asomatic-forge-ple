@@ -445,11 +445,11 @@ jobs:
           PY
 
   run:
-    name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || 'dev') }} (${{ inputs.model || 'auto' }})
+    name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || 'dev') }} (${{ inputs.model || 'auto' }})
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-      contains(fromJSON('["run-ple-dev", "run-ple-preflight", "run-ple-smoke"]'), github.event.label.name) &&
+      contains(fromJSON('["run-ple-dev", "run-ple-preflight", "run-ple-smoke", "run-ple-apiprobe"]'), github.event.label.name) &&
       github.event.pull_request.head.repo.full_name == github.repository)
     concurrency:
       group: ple-live-run
@@ -460,7 +460,7 @@ jobs:
       # Labels: run-ple-dev starts the cycle's dev run, run-ple-preflight a
       # capacity preflight, run-ple-smoke a 5-minute pipeline check on
       # roof-deck-design (not a cycle task).
-      MODE: ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || 'dev') }}
+      MODE: ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || 'dev') }}
       TASKS: ${{ inputs.tasks || (github.event.label.name == 'run-ple-smoke' && 'roof-deck-design' || 'seismic-diaphragm-shear,footing-settlement-verification') }}
       # A run started by a label picks the model like the input's "auto": the
       # first step writes the choice to MODEL_CHOICE for the later steps.
@@ -997,6 +997,125 @@ jobs:
             sleep 5
           done
           curl -sf http://localhost:4000/health/liveliness
+
+      # The run-ple-apiprobe label: three questions the harness design needs
+      # answered before coding (fix strategy v3, 2026-12-18), asked through the
+      # same LiteLLM proxy the dev runs use: Q1 a user message right after tool
+      # results, Q2 a forced function tool_choice with reasoning on, Q3 how a
+      # streamed tool call arrives (whole or in pieces) and when. No tasks run.
+      - name: Probe the model API for the harness design (probe mode)
+        if: env.MODE == 'probe' && env.MODEL_CHOICE == 'aistudio'
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          url = os.environ["MODEL_PROXY_URL"].rstrip("/") + "/v1/chat/completions"
+          key = os.environ["MODEL_PROXY_KEY"]
+          model = next(line.split(":", 1)[1].strip().split("/", 1)[1]
+                       for line in open("entry/submission.yaml") if line.startswith("model_api:"))
+          add = {"type": "function", "function": {
+              "name": "add", "description": "Add two numbers.",
+              "parameters": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                             "required": ["a", "b"]}}}
+          write = {"type": "function", "function": {
+              "name": "write_file", "description": "Write text to a file.",
+              "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                             "required": ["path", "content"]}}}
+          base = {"model": model, "reasoning_effort": "medium", "max_completion_tokens": 4096}
+          lines = [f"model: {model}"]
+
+
+          def post(body, stream=False):
+            req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers={
+                "Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+            t0 = time.monotonic()
+            try:
+              resp = urllib.request.urlopen(req, timeout=240)
+            except urllib.error.HTTPError as exc:
+              return exc.code, exc.read().decode(errors="replace")[:500], time.monotonic() - t0
+            except Exception as exc:  # pylint: disable=broad-except
+              return None, repr(exc)[:500], time.monotonic() - t0
+            if not stream:
+              return resp.status, json.loads(resp.read()), time.monotonic() - t0
+            events = []
+            for raw in resp:
+              line = raw.decode(errors="replace").strip()
+              if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                continue
+              try:
+                events.append((time.monotonic() - t0, json.loads(line[5:].strip())))
+              except ValueError:
+                pass
+            return resp.status, events, time.monotonic() - t0
+
+
+          def clean(value):
+            if isinstance(value, dict):
+              return {k: clean(v) for k, v in value.items() if v is not None}
+            if isinstance(value, list):
+              return [clean(v) for v in value]
+            return value
+
+
+          def r1(value):
+            return "-" if value is None else f"{value:.1f}"
+
+
+          try:
+            ask = [{"role": "user", "content": "Use the add tool to add 2 and 3."}]
+            status, reply, sec = post({**base, "messages": ask, "tools": [add], "tool_choice": "auto"})
+            q1 = f"setup call HTTP {status}: {str(reply)[:300]}"
+            if status == 200 and reply["choices"][0]["message"].get("tool_calls"):
+              turn = clean(reply["choices"][0]["message"])
+              results = [{"role": "tool", "tool_call_id": c["id"], "content": "5"} for c in turn["tool_calls"]]
+              nudge = {"role": "user", "content": "[harness] Reply with the word READY and the sum."}
+              status, reply, sec = post({**base, "messages": ask + [turn] + results + [nudge],
+                                         "tools": [add], "tool_choice": "auto"})
+              said = reply["choices"][0]["message"].get("content") if status == 200 else reply
+              q1 = f"HTTP {status} in {r1(sec)} s: {str(said)[:200]}"
+            lines.append(f"PROBE Q1 user message right after tool results: {q1}")
+
+            capital = [{"role": "user", "content": "What is the capital of France?"}]
+            for label, choice in (("Q2 forced function add", {"type": "function", "function": {"name": "add"}}),
+                                  ("Q2b tool_choice required", "required")):
+              status, reply, sec = post({**base, "messages": capital, "tools": [add], "tool_choice": choice})
+              if status == 200:
+                message = reply["choices"][0]["message"]
+                names = [c["function"]["name"] for c in message.get("tool_calls") or []]
+                q2 = f"HTTP 200 in {r1(sec)} s, tool calls {names or 'none'}, text {str(message.get('content'))[:100]!r}"
+              else:
+                q2 = f"HTTP {status}: {str(reply)[:300]}"
+              lines.append(f"PROBE {label} (reasoning medium): {q2}")
+
+            poem = [{"role": "user", "content": "Use write_file to save a 40-line poem about bridges to poem.txt."}]
+            status, events, sec = post({**base, "messages": poem, "tools": [write], "tool_choice": "auto",
+                                        "stream": True, "stream_options": {"include_usage": True}}, stream=True)
+            if status == 200:
+              def deltas(chunk):
+                return (chunk.get("choices") or [{}])[0].get("delta") or {}
+              tool = [(t, c) for t, c in events if deltas(c).get("tool_calls")]
+              chars = sum(len((tc.get("function") or {}).get("arguments") or "")
+                          for _, c in tool for tc in deltas(c)["tool_calls"])
+              pieces = sum(1 for _, c in tool for tc in deltas(c)["tool_calls"]
+                           if (tc.get("function") or {}).get("arguments"))
+              text = sum(1 for _, c in events if deltas(c).get("content"))
+              q3 = (f"HTTP 200 in {r1(sec)} s; {len(events)} chunks, first at {r1(events[0][0] if events else None)} s;"
+                    f" tool-call chunks {len(tool)} carrying arguments in {pieces} pieces ({chars} chars),"
+                    f" first at {r1(tool[0][0] if tool else None)} s, last at {r1(tool[-1][0] if tool else None)} s;"
+                    f" text chunks {text}")
+            else:
+              q3 = f"HTTP {status}: {str(events)[:300]}"
+            lines.append(f"PROBE Q3 streamed write_file call: {q3}")
+          except Exception as exc:  # pylint: disable=broad-except
+            lines.append(f"PROBE stopped early: {exc!r}"[:500])
+          print("\n".join(lines))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+            summary.write("### Model API probe\n\n" + "\n".join(f"- {line}" for line in lines) + "\n")
+          PY
 
       - name: Start the model proxy (OpenRouter or NVIDIA)
         if: env.MODEL_CHOICE == 'gpt-oss' || env.MODEL_CHOICE == 'nvidia'
