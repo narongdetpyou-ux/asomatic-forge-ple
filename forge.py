@@ -894,6 +894,7 @@ class Rescue:
     self.actions: list[str] = []
     self.files: dict[str, tuple[int, float]] | None = None
     self.made: set[str] = set()  # deliverables made by replay, scripts or generate
+    self.marked = False  # a rerun ran with the FORGE_RUN mark
 
   async def run(self) -> dict[str, list[str]]:
     for name, budget in STAGES:
@@ -953,34 +954,74 @@ class Rescue:
     return self.files
 
   async def wrapped(self, command: str, timeout: float) -> dict[str, Any] | None:
-    """Runs a command of the agent's again, from the working folder, with the FORGE_RUN mark."""
-    # the wrapper only once it has worked in this container
-    script = (wrap(command, [], secrets.token_hex(8))
-              if self.ledger.stat_ok and self.ledger.wrapped else None)
-    return await run(self.session, script or command, timeout)
+    """Runs a command of the agent's again, from the working folder, in a child
+    bash with the FORGE_RUN mark, so what it leaves running can be stopped."""
+    self.marked = True
+    if "\0" in command or len(command.encode()) > MAX_WRAP_BYTES:
+      return await run(self.session, command, timeout)
+    return await run(self.session, f"FORGE_RUN={secrets.token_hex(8)} bash -c {shlex.quote(command)}",
+                     timeout)
 
-  async def snapshot(self, skip: set[str]) -> dict[str, bytes | None]:
-    """The bytes of every other deliverable that opens, to put back after a rerun."""
-    snap: dict[str, bytes | None] = {}
+  def run_room(self) -> float:
+    """Seconds a rerun may take: the stage's time, less what checking the
+    deliverables and putting them back needs afterwards."""
+    return self.room() - (2 + 0.5 * len(self.ledger.deliverables))
+
+  async def see_all(self) -> list[str]:
+    for p in self.ledger.deliverables:
+      await self.see(p)
+    return self.bad()
+
+  async def stop_marked(self) -> str:
+    out = ((await run(self.session, KILL_MARKED, 5)) or {}).get("output") or ""
+    return " ".join(l for l in out.splitlines() if l.startswith(("TERM", "KILL")))
+
+  @staticmethod
+  def bak(path: str) -> str:
+    return f"{FORGE_DIR}/bak/{hashlib.sha256(path.encode()).hexdigest()[:16]}"
+
+  async def snapshot(self, skip: set[str]) -> dict[str, Any]:
+    """What to put back after a rerun: the bytes of every other deliverable that
+    opens, and a copy in the container of each one too large to read."""
+    data: dict[str, bytes | None] = {}
+    large: list[str] = []
     for p in self.ledger.deliverables:
       if p not in skip:
-        state, data, _ = await look(self.session, p, self.ledger.input_hashes)
-        snap[p] = data if state == "ok" else None
-    return snap
+        state, body, _ = await look(self.session, p, self.ledger.input_hashes)
+        data[p] = body if state == "ok" else None
+        if state == "ok" and body is None:
+          large.append(p)
+    if large:
+      q = shlex.quote
+      result = await run(self.session, f"mkdir -p {FORGE_DIR}/bak && " + " && ".join(
+          f"cp -p -- {q(p)} {q(self.bak(p))}" for p in large), 30)
+      if not result or result.get("exit_code") != 0:
+        large = []
+    return {"bytes": data, "large": large}
 
-  async def put_back(self, snap: dict[str, bytes | None]) -> list[str]:
+  async def put_back(self, snap: dict[str, Any]) -> list[str]:
+    """Puts back each deliverable the rerun changed or broke; a file that cannot
+    be read now is left alone."""
     back = []
-    for p, data in snap.items():
-      if data is not None and (await self.see(p))[1] != data and await self.put(p, data):
+    for p, data in snap["bytes"].items():
+      if data is None:
+        continue
+      state, now, _ = await self.see(p)
+      if (state in ("missing", "broken") or (state == "ok" and now != data)) and await self.put(p, data):
         back.append(p)
         await self.see(p)
+    if snap["large"]:
+      q = shlex.quote
+      out = ((await run(self.session, "; ".join(
+          f"cmp -s {q(self.bak(p))} {q(p)} || {{ cp -p -- {q(self.bak(p))} {q(p)} && echo {q(p)}; }}"
+          for p in snap["large"]), 30)) or {}).get("output") or ""
+      back += [line for line in out.splitlines() if line in snap["large"]]
     return back
 
   async def do_kill(self) -> str:
     if not self.ledger.wrapped:
       return ""
-    out = ((await run(self.session, KILL_MARKED, max(1, self.room()))) or {}).get("output") or ""
-    stopped = " ".join(l for l in out.splitlines() if l.startswith(("TERM", "KILL")))
+    stopped = await self.stop_marked()
     return f"stopped left-over processes: {stopped}" if stopped else ""
 
   async def do_restore(self) -> str:
@@ -1034,12 +1075,12 @@ class Rescue:
     if not updates:
       return f"{archive}: members up to date"
     new = refreshed(data, updates)
-    if broken(file_problems(archive, new, set())) or not await self.put(archive, new):
+    if broken(file_problems(archive, new, set())):
       return f"{archive}: could not refresh"
-    if (await self.see(archive))[0] != "ok":
-      await self.put(archive, data)
+    if not await self.put(archive, new) or (await self.see(archive))[0] != "ok":
+      await self.put(archive, data)  # a partial write must not leave the agent's zip broken
       await self.see(archive)
-      return f"{archive}: the refreshed copy did not open; the agent's own is back"
+      return f"{archive}: the refreshed copy did not work; the agent's own is back"
     self.actions.append(f"put into {archive} the newer versions of {', '.join(sorted(updates))}")
     return f"{archive}: refreshed {sorted(updates)}"
 
@@ -1072,34 +1113,42 @@ class Rescue:
     return f"{archive}: packed {len(entries)} file(s) ({why})"
 
   async def do_replay(self) -> str:
-    todo = [p for p in self.bad()
-            if self.ledger.deliverables[p].cmds or self.ledger.deliverables[p].build]
     out = []
-    for p in todo:
-      d = self.ledger.deliverables[p]
-      attempts = ([[d.build]] if d.build else []) + ([d.cmds[:d.good_upto] or d.cmds] if d.cmds else [])
-      for cmds in attempts:
-        if self.room() < 2:
-          break
-        snap = await self.snapshot({p})
-        failed = ""
-        for c in cmds:
-          if self.room() < 1:
-            failed = "no time left"
+    try:
+      for p in list(self.ledger.deliverables):
+        d = self.ledger.deliverables[p]
+        # look again first: an earlier rerun may have made this file already,
+        # and nothing is rerun over a file that opens
+        if not (d.cmds or d.build) or (await self.see(p))[0] not in ("missing", "broken"):
+          continue
+        attempts = ([[d.build]] if d.build else []) + ([d.cmds[:d.good_upto] or d.cmds] if d.cmds else [])
+        for cmds in attempts:
+          if self.run_room() < 1:
             break
-          result = await self.wrapped(c, self.room())
-          if result is None or result.get("exit_code") != 0:
-            failed = f"exit {(result or {}).get('exit_code')} from {c[:80]!r}"
+          snap = await self.snapshot({p})
+          failed, back = "", []
+          try:
+            for c in cmds:
+              if self.run_room() < 1:
+                failed = "no time left"
+                break
+              result = await self.wrapped(c, self.run_room())
+              if result is None or result.get("exit_code") != 0:
+                failed = f"exit {(result or {}).get('exit_code')} from {c[:80]!r}"
+                break
+          finally:
+            back = await self.put_back(snap)
+          state = (await self.see(p))[0]
+          tail = f"; put back {', '.join(back)}" if back else ""
+          if state == "ok":
+            self.made.add(p)
+            self.actions.append(f"rebuilt {p} by running again the {len(cmds)} command(s) that built it")
+            out.append(f"{p}: rebuilt by {len(cmds)} command(s){tail}")
             break
-        state = (await self.see(p))[0]
-        back = await self.put_back(snap)
-        tail = f"; put back {', '.join(back)}" if back else ""
-        if state == "ok":
-          self.made.add(p)
-          self.actions.append(f"rebuilt {p} by running again the {len(cmds)} command(s) that built it")
-          out.append(f"{p}: rebuilt by {len(cmds)} command(s){tail}")
-          break
-        out.append(f"{p}: rerun failed ({failed or 'the file still does not open'}){tail}")
+          out.append(f"{p}: rerun failed ({failed or 'the file still does not open'}){tail}")
+    finally:
+      if self.marked:
+        await self.stop_marked()
     return "; ".join(out)
 
   async def find_scripts(self, todo: list[str]) -> list[str]:
@@ -1123,39 +1172,47 @@ class Rescue:
     backup writer's script for that file first, then the agent's own."""
     out: list[str] = []
     ran: set[str] = set()
-    for _ in range(2):
-      todo = self.bad()
-      if not todo or self.room() < 2:
-        break
-      pick = None
-      for p in todo:
-        code = self.ledger.writer_scripts.get(p)
-        path = f"{FORGE_DIR}/w2_{hashlib.sha256(p.encode()).hexdigest()[:10]}.py"
-        if code and path not in ran and await self.put(path, code.encode()):
-          pick = (path, f"python3 {shlex.quote(path)}", f"the backup writer's script for {p}")
+    await self.see_all()
+    try:
+      for _ in range(2):
+        todo = self.bad()
+        if not todo or self.run_room() < 1:
           break
-      if pick is None:
-        found = [f for f in await self.find_scripts(todo) if f not in ran]
-        if not found:
-          break
-        pick = (found[0], ("bash " if found[0].endswith(".sh") else "python3 ") + shlex.quote(found[0]),
-                f"the agent's script {found[0]}")
-      key, command, label = pick
-      ran.add(key)
-      snap = await self.snapshot(set(todo))
-      result = await self.wrapped(command, self.room())
-      fixed = [p for p in todo if (await self.see(p))[0] == "ok"]
-      back = await self.put_back(snap)
-      self.made.update(fixed)
-      if fixed:
-        self.actions.append(f"made {', '.join(fixed)} by running {label}")
-      out.append(f"{label}: exit {(result or {}).get('exit_code')}, made {fixed or 'nothing'}"
-                 + (f"; put back {', '.join(back)}" if back else ""))
+        pick = None
+        for p in todo:
+          code = self.ledger.writer_scripts.get(p)
+          path = f"{FORGE_DIR}/w2_{hashlib.sha256(p.encode()).hexdigest()[:10]}.py"
+          if code and path not in ran and await self.put(path, code.encode()):
+            pick = (path, f"python3 {shlex.quote(path)}", f"the backup writer's script for {p}")
+            break
+        if pick is None:
+          found = [f for f in await self.find_scripts(todo) if f not in ran]
+          if not found:
+            break
+          pick = (found[0], ("bash " if found[0].endswith(".sh") else "python3 ") + shlex.quote(found[0]),
+                  f"the agent's script {found[0]}")
+        key, command, label = pick
+        ran.add(key)
+        snap = await self.snapshot(set(todo))
+        result, back = None, []
+        try:
+          result = await self.wrapped(command, max(1, self.run_room()))
+        finally:
+          back = await self.put_back(snap)
+        fixed = [p for p in todo if (await self.see(p))[0] == "ok"]
+        self.made.update(fixed)
+        if fixed:
+          self.actions.append(f"made {', '.join(fixed)} by running {label}")
+        out.append(f"{label}: exit {(result or {}).get('exit_code')}, made {fixed or 'nothing'}"
+                   + (f"; put back {', '.join(back)}" if back else ""))
+    finally:
+      if self.marked:
+        await self.stop_marked()
     return "; ".join(out)
 
   async def do_generate(self) -> str:
     out = []
-    for p in self.bad():
+    for p in await self.see_all():
       d = self.ledger.deliverables[p]
       if d.draft:
         data, source = draft_bytes(p, d.draft), "its saved draft"

@@ -56,8 +56,9 @@ class FakeSession:
     if command.startswith("test -e "):
       path = command.split(" ", 2)[2].strip("'")
       return {"exit_code": 0 if path in self.files else 1, "output": ""}
-    if command.startswith("fakebuild "):  # the model's build command
-      self.files[command.split()[1]] = docx_bytes("Built by the model's script")
+    if "fakebuild " in command:  # the model's build command, run as it is or in a child bash
+      path = command.split("fakebuild ", 1)[1].split()[0].strip("'\"")
+      self.files[path] = docx_bytes("Built by the model's script")
     return {"exit_code": 0, "output": ""}
 
   async def log(self, text):

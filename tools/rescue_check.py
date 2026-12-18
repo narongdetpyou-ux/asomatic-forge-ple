@@ -693,6 +693,61 @@ async def test_o17_cancel():
          f"O17 cancel during the rescue: stops in {took:.2f} s, nothing sent after it")
 
 
+# --- the second review's findings ---------------------------------------------
+
+async def test_r1_no_rerun_over_made_file():
+  s, agent, work = await make(deliverables=["output/a.md", "output/b.md"])
+  write(work, "calc/both.py", "open('output/a.md', 'w').write('# A\\n')\nopen('output/b.md', 'w').write('# B\\n')\n")
+  await agent.bash("python3 calc/both.py")
+  await agent.bash(": > output/a.md; : > output/b.md")
+  for d in agent.ledger.deliverables.values():
+    d.good = None
+  EVENTS.clear()
+  report, actions = await forge.rescue(s, agent.ledger, 100, trace=record)
+  replay = events("rescue_stage", stage="replay")
+  expect(all(not v for v in report.values()) and replay and replay[0]["result"].count("rebuilt") == 1
+         and len([a for a in actions if a.startswith("rebuilt")]) == 1,
+         "R1 one rerun made two files: the second is not rerun over, since it opens")
+
+
+async def test_r2_put_back_after_timeout():
+  s, agent, work = await make(deliverables=["output/a.docx", "output/b.md"])
+  write(work, "calc/slow.py", "open('output/b.md', 'w').write('')\nimport time\ntime.sleep(100)\n")
+  await agent.write_file(os.path.join(work, "output/b.md"), "# B\nkept")
+  d = agent.ledger.deliverables[os.path.join(work, "output/a.docx")]
+  d.cmds, d.state = ["python3 calc/slow.py"], "broken"
+  write(work, "output/a.docx", "junk")
+  began = time.monotonic()
+  report, _ = await forge.rescue(s, agent.ledger, 18, trace=record)
+  took = time.monotonic() - began
+  expect(open(os.path.join(work, "output/b.md")).read() == "# B\nkept" and took < 19,
+         f"R2 a rerun that runs out its time still has the damage it did put back ({took:.1f} s)")
+
+
+async def test_r3_answer_unchanged():
+  s, agent, work = await make(deliverables=["output/a.md"])
+  await agent.write_file(os.path.join(work, "output/a.md"), "# A\nall good")
+  answer = "Summary: " + "x" * 5000
+  s.final_message = answer
+  text = await agent.finish("The model answered.", answered=True)
+  expect(text == answer, "R3 the model finishes by itself and all is in order: its answer goes out unchanged")
+
+
+async def test_r6_large_file_put_back():
+  s, agent, work = await make(deliverables=["output/a.docx", "output/big.csv"])
+  write(work, "calc/a.py", "open('output/big.csv', 'w').write('ruined')\n" + MK_DOCX.replace(
+      'sys.argv[1] if len(sys.argv) > 1 else "output/report.docx"', '"output/a.docx"'))
+  await agent.bash("python3 calc/a.py")
+  big = write(work, "output/big.csv", b"x,y\n" * (3 * 1024 * 1024))
+  before = hashlib.sha256(open(big, "rb").read()).hexdigest()
+  await agent.bash(": > output/a.docx")
+  agent.ledger.deliverables[os.path.join(work, "output/a.docx")].good = None
+  report, _ = await forge.rescue(s, agent.ledger, 100, trace=record)
+  after = hashlib.sha256(open(big, "rb").read()).hexdigest()
+  expect(not report[os.path.join(work, "output/a.docx")] and after == before,
+         "R6 a deliverable over 10 MB that a rerun ruins is put back from a copy in the container")
+
+
 async def cleanup():
   proc = await asyncio.create_subprocess_exec("bash", "-c", forge.KILL_MARKED,
                                               stdout=asyncio.subprocess.DEVNULL)
@@ -706,7 +761,9 @@ def main():
            test_o5_rerun_breaks_another, test_o16_rerun_needs_deleted_temp, test_o20_orphan_stopped,
            test_o8_all_stages, test_o13_margin, test_o18_hard_deadline, test_o19_no_clobber,
            test_o9_reminders_and_w1, test_o10_user_message_refused, test_o6_writer_unusable,
-           test_o11_grace_finishes, test_o12_grace_expires, test_o17_cancel]
+           test_o11_grace_finishes, test_o12_grace_expires, test_o17_cancel,
+           test_r1_no_rerun_over_made_file, test_r2_put_back_after_timeout, test_r3_answer_unchanged,
+           test_r6_large_file_put_back]
   only = set(sys.argv[1:])
   for test in tests:
     if only and not any(name in test.__name__ for name in only):

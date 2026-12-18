@@ -967,6 +967,7 @@ class Agent:
     self.harness_notes: list[str] = []
     self.reminder_at: int | None = None
     self.user_msgs_ok = True
+    self.first_remind = 0.0  # share of the time when the first reminder went out
     self.writer_task: asyncio.Future | None = None
     self.busy = 0  # the agent's commands in flight; a writer waits for none
     self.idle = asyncio.Event()
@@ -1081,8 +1082,11 @@ class Agent:
       for call, args in zip(reply.calls.values(), arguments):
         forge.stop_if_cancelled(self.session)
         if late and time.monotonic() >= self.tools_until:
+          # every call gets its result, or a later summary call is refused
           trace("cutoff", kind="tool_skipped", name=call["name"])
-          break
+          self.messages.append(
+              {"role": "tool", "tool_call_id": call["id"], "content": "not run: the time is up"})
+          continue
         started = time.monotonic()
         result = (
             await self.run_tool(call["name"], args)
@@ -1144,8 +1148,10 @@ class Agent:
     if used >= DRAFT_BY and "draft" not in self.gates_passed:
       self.gates_passed.add("draft")
       set_phase(self.ledger, "compute")
+      self.first_remind = used
       self.remind("first")
-    elif used >= REMIND2_AT and "draft" in self.gates_passed and "remind2" not in self.gates_passed:
+    elif ("draft" in self.gates_passed and "remind2" not in self.gates_passed
+          and used >= max(REMIND2_AT, self.first_remind + (REMIND2_AT - DRAFT_BY))):
       self.gates_passed.add("remind2")
       self.remind("second")
     if used >= RESCUE_AT and "rescue" not in self.gates_passed:
@@ -1227,11 +1233,13 @@ class Agent:
       return self.session.final_message
     trace("rescue", why=why, dur_s=round(time.monotonic() - started, 2),
           budget_s=round(budget, 1), actions=actions)
-    note = ("Repairs made by the agent harness at the end: " + "; ".join(actions) + ".") if actions else ""
     model_text = self.session.final_message or ""
+    if answered and model_text and not actions and not any(report.values()):
+      return model_text  # the model's own answer, unchanged, when all is in order
+    note = ("Repairs made by the agent harness at the end: " + "; ".join(actions) + ".") if actions else ""
     text = forge.final_message(self.ledger, report, note)
     if model_text:
-      text = model_text[:4000] + "\n\n" + text
+      text = (model_text if answered else model_text[:4000]) + "\n\n" + text
     self.session.final_message = text
     return text
 
@@ -2021,6 +2029,7 @@ class Agent:
           stop.cancel()
         if not task.done():
           task.cancel()
+          await asyncio.wait({task}, timeout=0.2)  # let the stream close
       if task not in done:
         # the kit cancelled the task (stop at once), or the call's time is up
         if flag is not None and flag.is_set():
