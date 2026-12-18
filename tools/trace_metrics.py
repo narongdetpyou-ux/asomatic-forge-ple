@@ -268,6 +268,12 @@ def measure(events, task=None, run_dir=None, deliverables=None, scores=None,
           any(r in command for r in roots) or (home and not re.search(r"\bcd\s+/", command)))
 
     first_deliverable = active(next((e["t"] for e in tools if into_deliverable(e)), None))
+  # the harness's own record of when each deliverable first existed and opened,
+  # and who made it, replaces the guess from command text when present
+  seen = [e for e in events if e["ev"] == "deliverable_seen"]
+  if seen:
+    first_deliverable = active(min(e["t"] for e in seen))
+  first_model = active(min((e["t"] for e in seen if e.get("by") == "model"), default=None))
 
   by_seat = collections.defaultdict(float)
   for e in calls + tools:
@@ -310,6 +316,8 @@ def measure(events, task=None, run_dir=None, deliverables=None, scores=None,
       "C4_first_write_share": round(first_write / budget, 3) if budget and first_write is not None else None,
       "C4_first_deliverable_share": (
           round(first_deliverable / budget, 3) if budget and first_deliverable is not None else None),
+      "C4_first_model_deliverable_share": (
+          round(first_model / budget, 3) if budget and first_model is not None else None),
       "C4_repeated_tool_share": round(repeats / len(tools), 3) if tools else None,
       "C4_reorientation_s": reorient,
       "C5_verdicts": checks,

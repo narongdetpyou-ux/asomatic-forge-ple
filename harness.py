@@ -33,6 +33,8 @@ import json
 import os
 import posixpath
 import re
+import secrets
+import shlex
 import sys
 import time
 import types
@@ -105,7 +107,28 @@ DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
-FINISH_MARGIN_SEC = 150
+# D3: the finish keeps 20 s plus the budgets of the rescue stages that have
+# work now (forge.pending_budget). A call still streaming at the cut line may
+# finish within GRACE_SEC and its tools get LATE_TOOLS_SEC, but only while the
+# kit's own deadline leaves the rescue its time.
+GRACE_SEC = 90
+LATE_TOOLS_SEC = 30
+# D2: a second reminder at 0.315T; backup writers at 0.33T (W1) and 0.50T (W2),
+# each within min(90 s, 0.05T) of wall time, only when 0.05T >= 40 s.
+REMIND2_AT, W1_AT, W2_AT = 0.315, 0.33, 0.50
+WRITER_MIN_SEC, WRITER_MAX_SEC, WRITER_TOKENS = 40, 90, 12000
+WRITER_SYSTEM = """You write first drafts of an engineering task's deliverables from the work done so far. \
+Use only the task text, the notes and the results given; where a value is not known yet, state a clearly labelled \
+assumption. Answer only with blocks in this exact form, one per file:
+=== FILE: /absolute/path ===
+<the complete content>
+=== END FILE ===
+For .md .txt .csv .json and other text formats give the file's exact content. For .docx and .pdf give Markdown, and \
+for .xlsx one table row per line with cells separated by |: the harness converts them. For any other format (.zip \
+.pptx .dwg ...) give instead a Python 3 script, standard library only, that writes the file at that path:
+=== SCRIPT: /absolute/path ===
+<the script>
+=== END SCRIPT ==="""
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
@@ -853,7 +876,14 @@ class OutOfTime(Exception):  # pylint: disable=g-bad-exception-name
 
 
 class CutOff(asyncio.TimeoutError):  # pylint: disable=g-bad-exception-name
-  """Raised when a streamed reply is cut off by its per-call deadline."""
+  """Raised when a streamed reply is cut off by its per-call deadline.
+
+  `reply` holds what had streamed by then; its visible text is kept as notes.
+  """
+
+  def __init__(self, reply: Any = None):
+    super().__init__("cut off at the call's deadline")
+    self.reply = reply
 
 
 class StreamBadRequest(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
@@ -929,7 +959,20 @@ class Agent:
     self.effort = {"reasoning_effort": EFFORT}
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
-    self.finish_margin = FINISH_MARGIN_SEC
+    self.t0 = time.monotonic()
+    # D2: reminders waiting to go out as their own user message, notes for the
+    # next tool result, and where a sent reminder sits (merged into the tool
+    # result if the endpoint refuses a user message there)
+    self.pending_user: list[str] = []
+    self.harness_notes: list[str] = []
+    self.reminder_at: int | None = None
+    self.user_msgs_ok = True
+    self.writer_task: asyncio.Future | None = None
+    self.busy = 0  # the agent's commands in flight; a writer waits for none
+    self.idle = asyncio.Event()
+    self.idle.set()
+    # after a reply that ended in the grace time, its tools may run until this
+    self.tools_until: float | None = None
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -939,13 +982,6 @@ class Agent:
     """
     mcp = await self.connect_mcp()
     left = self.session.time_left()
-    # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
-    # short task's time
-    self.finish_margin = (
-        FINISH_MARGIN_SEC
-        if left is None
-        else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
-    )
     self.messages = [
         {
             "role": "system",
@@ -959,6 +995,7 @@ class Agent:
         {"role": "user", "content": self.session.instruction},
     ]
     self.total_time = left
+    self.t0 = time.monotonic()
     for path in forge.scope_paths(self.session.instruction):
       self.ledger.add_deliverable(path, source="scope")
     if self.ledger.deliverables:
@@ -967,21 +1004,42 @@ class Agent:
           + ", ".join(self.ledger.deliverables)
           + ". Confirm or correct them with ledger_update."
       )
+    await self.start_recorder()
+    if self.writers_on():
+      self.writer_task = asyncio.ensure_future(self.writers())
+    try:
+      return await self.loop()
+    finally:
+      self.stop_writers()
+
+  async def loop(self) -> str:
+    """The tool-calling loop. Returns the final answer."""
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
     while True:
-      left = self.session.time_left()
-      if left is not None and left < self.finish_margin:
+      forge.stop_if_cancelled(self.session)
+      to_cut, to_grace = self.lines()
+      if to_cut is not None and to_cut <= 0:
         return await self.finish("Time is almost up.")
+      asked, left = time.monotonic(), self.session.time_left()
       try:
-        reply = await self.complete(head=head)
+        reply = await self.complete(
+            head=head,
+            reserve=None if to_grace is None else left - to_grace,
+            start_reserve=None if to_cut is None else left - to_cut,
+        )
       except OutOfTime:
         return await self.finish(
             "Time is almost up, and the model is not answering."
         )
       # what it streamed is the answer if the summary call fails too
-      except CutOff:
+      except CutOff as cut:
+        await self.salvage(cut.reply, head)
         return await self.finish("Time is almost up.")
+      self.reminder_at = None
+      late = to_cut is not None and time.monotonic() >= asked + to_cut
+      if late:
+        self.late_tools(time.monotonic() - asked - to_cut, reply)
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
@@ -991,7 +1049,10 @@ class Agent:
       text = visible(head + reply.text)
       if text:
         self.session.final_message = text
+        self.ledger.note_text(text)
       if not reply.calls:
+        if late:
+          return await self.finish("Time is almost up.", answered=bool(visible(reply.text)))
         if visible(reply.text) and reply.finish == "length":
           # cut off at the output limit: ask for the rest, and reset the
           # empty-turn count
@@ -1006,7 +1067,7 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
-          return text or self.session.final_message
+          return await self.finish("The model answered.", answered=True)
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
             "role": "user",
@@ -1018,6 +1079,10 @@ class Agent:
         continue
       nudges, head = 0, ""
       for call, args in zip(reply.calls.values(), arguments):
+        forge.stop_if_cancelled(self.session)
+        if late and time.monotonic() >= self.tools_until:
+          trace("cutoff", kind="tool_skipped", name=call["name"])
+          break
         started = time.monotonic()
         result = (
             await self.run_tool(call["name"], args)
@@ -1035,29 +1100,41 @@ class Agent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+      if late:
+        return await self.finish("Time is almost up.")
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
       gate = await self.gates()
       if gate:
         self.messages[-1]["content"] += "\n" + gate
+      self.send_user_notes()
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
   async def checked(self, at: str) -> dict[str, list[str]]:
     report = await forge.check(self.session, self.ledger)
+    for path, problems in report.items():
+      if path in self.ledger.deliverables and not (problems and problems[0].startswith("unreadable")):
+        self.ledger.deliverables[path].state = (
+            "missing" if problems[:1] == ["missing"] else "broken" if forge.broken(problems) else "ok")
     trace("deliverables", at=at, declared=len(report),
           items=[["present" if not v else ("missing" if v[0] == "missing" else "problem"),
                   p, "; ".join(v) or "ok"] for p, v in report.items()])
     return report
 
   async def gates(self) -> str:
-    """Applies the phase gates on the shared clock; returns a note or ''."""
+    """Applies the phase gates on the shared clock; returns a note or ''.
+
+    Reminders go out as their own user message (send_user_notes). No gate
+    writes or runs anything in the container: repairs wait for the end.
+    """
+    note = list(self.harness_notes)
+    self.harness_notes.clear()
     left, total = self.session.time_left(), self.total_time
     if left is None or not total:
-      return ""
+      return "\n".join(note)
     used = 1 - left / total
-    note = []
     if used >= SCOPE_BY and "scope" not in self.gates_passed:
       self.gates_passed.add("scope")
       set_phase(self.ledger, "gather")
@@ -1067,27 +1144,17 @@ class Agent:
     if used >= DRAFT_BY and "draft" not in self.gates_passed:
       self.gates_passed.add("draft")
       set_phase(self.ledger, "compute")
-      report = await self.checked("draft")
-      bad = {p: v for p, v in report.items() if v}
-      if bad or not report:
-        note.append("[harness] DRAFT GATE: every deliverable must exist as a real"
-                    " first draft now, in its required format (build non-text files with a script and"
-                    " register its build command). Stop analysis and write these first:\n"
-                    + forge.render_check(bad or report))
+      self.remind("first")
+    elif used >= REMIND2_AT and "draft" in self.gates_passed and "remind2" not in self.gates_passed:
+      self.gates_passed.add("remind2")
+      self.remind("second")
     if used >= RESCUE_AT and "rescue" not in self.gates_passed:
       self.gates_passed.add("rescue")
-      try:
-        written = await asyncio.wait_for(
-            forge.guard(self.session, self.ledger, budget_sec=60, build_sec=30), 75)
-      except asyncio.TimeoutError:
-        written = []
-      report = await self.checked("rescue")
-      if written:
-        await self.session.log(f"rescue: wrote {written} from ledger drafts")
+      report = await self.checked("half")
       missing = [p for p, v in report.items() if v and v[0] in ("missing", "empty")]
       if missing or not report:
-        note.append("[harness] RESCUE: half the time is gone and these deliverables"
-                    " still do not exist: " + (", ".join(missing) or "none registered")
+        note.append("[harness] Half the time is gone and these deliverables still do not"
+                    " exist: " + (", ".join(missing) or "none registered")
                     + ". Write each one now, even if incomplete, then improve it.")
     if used >= REVIEW_AT and "review" not in self.gates_passed:
       self.gates_passed.add("review")
@@ -1102,30 +1169,361 @@ class Agent:
                   " with your summary.")
     return "\n".join(note)
 
-  async def finish(self, why: str) -> str:
-    """Finishes without a model when the ledger knows the deliverables."""
+  def remind(self, which: str) -> None:
+    """D2: a reminder naming each deliverable and the tool call that writes it,
+    sent only while the model itself has written none."""
+    if any(d.model_t is not None for d in self.ledger.deliverables.values()):
+      return
+    lines = []
+    for path in self.ledger.deliverables:
+      if path.lower().endswith(forge.TEXT_TYPES):
+        how = f"write_file {path}"
+      else:
+        stem = re.sub(r"\W+", "_", posixpath.basename(path).split(".")[0]) or "deliverable"
+        how = f"write_file calc/build_{stem}.py that writes {path}, then run it with bash"
+      lines.append(f"- {path}: {how}")
+    pct = round((DRAFT_BY if which == "first" else REMIND2_AT) * 100)
+    self.pending_user.append(
+        f"[harness] {pct}% of the time is gone and you have not written any deliverable"
+        " yet. Write a first draft of each one now, even if incomplete, then improve it:\n"
+        + ("\n".join(lines) or "- register every deliverable with ledger_update, then write each one")
+        + "\nIf you do not write them, the harness will draft them from your own notes.")
+    trace("nudge", which=which, paths=list(self.ledger.deliverables))
+
+  def send_user_notes(self) -> None:
+    """Sends reminders as their own user message, or appends them to the tool
+    result once the endpoint has refused a user message there."""
+    if not self.pending_user:
+      return
+    text, self.pending_user = "\n\n".join(self.pending_user), []
+    if self.user_msgs_ok and self.messages[-1].get("role") == "tool":
+      self.messages.append({"role": "user", "content": text})
+      self.reminder_at = len(self.messages) - 1
+    else:
+      self.messages[-1]["content"] += "\n" + text
+
+  async def finish(self, why: str, answered: bool = False) -> str:
+    """Ends the run: the rescue repairs deliverables, then the final message.
+
+    Without registered deliverables the model writes the summary, unless it
+    has answered already. After a kit cancel nothing runs: it propagates.
+    """
+    self.stop_writers()
+    forge.stop_if_cancelled(self.session)
     if not self.ledger.deliverables:
-      return await self.model_finish(why)
-    left = self.session.time_left()
-    limit = 120 if left is None else max(5, min(120, left - 15))
+      return self.session.final_message if answered else await self.model_finish(why)
+    budget = forge.pending_budget(self.ledger) + 10
+    hard = self.hard_left()
+    if hard is not None:
+      budget = min(budget, hard - 8)
+    started = time.monotonic()
     try:
-      written = await asyncio.wait_for(
-          forge.guard(self.session, self.ledger, budget_sec=limit * 0.65,
-                      build_sec=min(60, limit * 0.4)),
-          limit * 0.75)
-      report = await asyncio.wait_for(self.checked("end"), limit * 0.25)
-    except (Exception, asyncio.TimeoutError) as exc:  # pylint: disable=broad-except
-      if type(exc).__name__ == "Cancelled":
-        raise
-      await self.session.log(f"guard failed: {exc}")
+      report, actions = await forge.rescue(
+          self.session, self.ledger, max(3.0, budget), self.session.instruction,
+          self.notes_text(), trace)
+    except Exception as exc:  # pylint: disable=broad-except
+      forge.stop_if_cancelled(self.session, exc)
+      await self.session.log(f"rescue failed: {type(exc).__name__}: {exc}")
       return self.session.final_message
-    note = f"Files written from saved drafts at the deadline: {', '.join(written)}" if written else ""
+    trace("rescue", why=why, dur_s=round(time.monotonic() - started, 2),
+          budget_s=round(budget, 1), actions=actions)
+    note = ("Repairs made by the agent harness at the end: " + "; ".join(actions) + ".") if actions else ""
     model_text = self.session.final_message or ""
     text = forge.final_message(self.ledger, report, note)
     if model_text:
       text = model_text[:4000] + "\n\n" + text
     self.session.final_message = text
     return text
+
+  def elapsed(self) -> float:
+    return time.monotonic() - self.t0
+
+  def margin(self) -> float:
+    """Seconds kept for the finish: 20 s plus the rescue stages with work now."""
+    if not self.ledger.deliverables:
+      return 45.0  # the model writes the summary
+    return 20.0 + forge.pending_budget(self.ledger)
+
+  def hard_left(self) -> float | None:
+    """Seconds to the kit's own deadline (not our cap), or None."""
+    hard = getattr(self.session, "hard_deadline", None)
+    return None if hard is None else hard - time.monotonic()
+
+  def lines(self) -> tuple[float | None, float | None]:
+    """Seconds from now to L, after which no model call starts, and to G, until
+    which a call still streaming at L may finish: G = min(L + GRACE_SEC, hard -
+    margin - 20 s), and no grace when that is not after L."""
+    left = self.session.time_left()
+    if left is None:
+      return None, None
+    margin = self.margin()
+    to_cut = left - margin
+    to_grace = to_cut + GRACE_SEC
+    hard = self.hard_left()
+    if hard is not None:
+      to_grace = min(to_grace, hard - margin - 20)
+    return to_cut, max(to_cut, to_grace)
+
+  def tool_room(self) -> float | None:
+    """Seconds a command may run: to L, or after a late reply to tools_until."""
+    if self.tools_until is not None:
+      return self.tools_until - time.monotonic()
+    return self.lines()[0]
+
+  def late_tools(self, over: float, reply: Reply) -> None:
+    """A reply that ended in the grace time: its tools may run LATE_TOOLS_SEC,
+    and end while the kit's own deadline still leaves the rescue its time."""
+    room = float(LATE_TOOLS_SEC)
+    hard = self.hard_left()
+    if hard is not None:
+      room = min(room, hard - self.margin() - 5)
+    self.tools_until = time.monotonic() + max(0.0, room)
+    trace("cutoff", kind="finished_in_grace", grace_used_s=round(over, 2),
+          tools=[c.get("name") for c in reply.calls.values()], tools_room_s=round(max(0.0, room), 1))
+
+  async def salvage(self, reply: Reply | None, head: str) -> None:
+    """A reply cut at the end of the grace time: its visible text is kept as
+    notes, and a write call that had arrived whole still runs."""
+    if reply is None:
+      return
+    text = visible(head + reply.text)
+    self.ledger.note_text(text)
+    ran = []
+    for call in reply.calls.values():
+      args = parse_arguments(call)
+      if isinstance(args, dict) and call.get("name") in ("write_file", "edit_file"):
+        try:
+          await asyncio.wait_for(self.run_tool(call["name"], args), 10)
+          ran.append(call["name"])
+        except asyncio.TimeoutError:
+          pass
+    trace("cutoff", kind="cut", text_chars=len(text), calls=len(reply.calls), ran=ran)
+
+  def notes_text(self) -> str:
+    """The model's longer texts, its last answer and the ledger facts."""
+    parts = list(self.ledger.notes)
+    final = (self.session.final_message or "").strip()
+    if final and not any(final in n for n in parts):
+      parts.append(final)
+    if self.ledger.facts:
+      parts.append("Key results and assumptions:\n" + "\n".join(f"- {f}" for f in self.ledger.facts))
+    return "\n\n".join(parts).strip()
+
+  async def start_recorder(self) -> None:
+    """Marks the start, checks stat, and notes which deliverables exist already."""
+    self.ledger.t0 = self.t0
+    await forge.mark_start(self.session, self.ledger)
+    paths = list(self.ledger.deliverables)
+    stats = await forge.stat_paths(self.session, paths) if self.ledger.stat_ok and paths else None
+    for path in paths:
+      d = self.ledger.deliverables[path]
+      if stats is not None:
+        d.sig = stats.get(path, "")
+        if not d.sig:
+          d.state = "missing"
+          continue
+      await forge.remember(self.session, self.ledger, path, "start", 0.0)
+    trace("recorder", stat_ok=self.ledger.stat_ok,
+          deliverables={p: d.state for p, d in self.ledger.deliverables.items()})
+
+  def seen_trace(self, path: str, by: str, record: dict[str, Any]) -> None:
+    share = round(self.elapsed() / self.total_time, 3) if self.total_time else None
+    trace("deliverable_seen", path=path, by=by, share=share, quality=record.get("quality"),
+          bytes=record.get("bytes"))
+
+  async def recorded(self, paths: list[str], pre: dict[str, str] | None,
+                     post: dict[str, str], command: str) -> None:
+    """Notes which deliverables a command made or changed; keeps those that open."""
+    by_cmd, background = self.ledger.observe(paths, pre, post, command)
+    now = self.elapsed()
+    for path in dict.fromkeys(by_cmd + background):
+      d = self.ledger.deliverables[path]
+      record: dict[str, Any] = {"state": "missing"}
+      if post.get(path):
+        if d.model_t is None:
+          d.model_t = now
+        record = await forge.remember(self.session, self.ledger, path, "model", now)
+      trace("autobuild" if path in by_cmd else "background_change", path=path,
+            cmds=len(d.cmds), good_upto=d.good_upto, state=d.state, kept=d.good is not None,
+            command=clipped(command, 300) if path in by_cmd else None)
+      if record.get("first"):
+        self.seen_trace(path, "model", record)
+
+  async def after_write(self, path: str) -> None:
+    """After write_file or edit_file on a deliverable: its content is kept,
+    and no command is needed to make it again."""
+    path = self.ledger.norm(path)
+    d = self.ledger.deliverables.get(path)
+    if d is None:
+      return
+    d.cmds, d.good_upto, d.sig = [], 0, None
+    now = self.elapsed()
+    if d.model_t is None:
+      d.model_t = now
+    record = await forge.remember(self.session, self.ledger, path, "model", now)
+    trace("autobuild", path=path, tool="write_file", state=d.state, kept=d.good is not None)
+    if record.get("first"):
+      self.seen_trace(path, "model", record)
+
+  def writers_on(self) -> bool:
+    return (bool(self.total_time) and 0.05 * self.total_time >= WRITER_MIN_SEC
+            and not self.responses)
+
+  def stop_writers(self) -> None:
+    if self.writer_task is not None and not self.writer_task.done():
+      self.writer_task.cancel()
+
+  async def writers(self) -> None:
+    """Background timer: W1 at 0.33T and W2 at 0.50T, on the clock, not the rounds."""
+    for at, which in ((W1_AT, "W1"), (W2_AT, "W2")):
+      wait = self.t0 + at * self.total_time - time.monotonic()
+      if wait > 0:
+        await asyncio.sleep(wait)
+      try:
+        await asyncio.wait_for(self.write_drafts(which),
+                               min(WRITER_MAX_SEC, 0.05 * self.total_time))
+      except asyncio.TimeoutError:
+        trace("writer", which=which, result="stopped at its time budget")
+      except Exception as exc:  # pylint: disable=broad-except
+        if type(exc).__name__ == "Cancelled":
+          return
+        trace("writer", which=which, result=f"error: {type(exc).__name__}: {str(exc)[:300]}")
+
+  async def write_drafts(self, which: str) -> None:
+    """One backup writer pass: drafts the deliverables that are missing or broken.
+
+    W1 runs only while no deliverable exists. One model call without tools,
+    and one more with the problems if any. Text and converted files are made
+    only where no file is (bash noclobber, which opens with O_EXCL), after the
+    agent's command in flight; a script for another format waits for the end.
+    """
+    began = time.monotonic()
+    states = {}
+    for p in list(self.ledger.deliverables):
+      states[p] = (await forge.look(self.session, p, self.ledger.input_hashes))[0]
+      if states[p] != "unknown":
+        self.ledger.deliverables[p].state = states[p]
+    targets = [p for p, s in states.items() if s in ("missing", "broken")]
+    skip = ("no deliverable registered" if not states else
+            "a deliverable exists" if which == "W1" and "ok" in states.values() else
+            "nothing missing" if not targets else "")
+    if skip:
+      trace("writer", which=which, result="skipped: " + skip)
+      return
+    written, kept, scripts, problems, error = [], [], [], {}, ""
+    for _ in range(2):
+      files, codes = forge.parse_drafts(await self.writer_call(targets, error), self.ledger)
+      problems = {}
+      for p in targets:
+        if p not in files and p in codes and forge.draft_bytes(p, "x") is None:
+          self.ledger.writer_scripts[p] = codes[p]
+          scripts.append(p)
+          continue
+        if p not in files:
+          problems[p] = "your answer has no FILE block for this path"
+          continue
+        data = forge.draft_bytes(p, files[p])
+        if data is None:
+          problems[p] = "this format needs a SCRIPT block (Python 3, standard library), not text"
+          continue
+        found = forge.file_problems(p, data, set())
+        if forge.broken(found):
+          problems[p] = "; ".join(found)
+          continue
+        self.ledger.deliverables[p].draft = files[p]
+        if await self.no_clobber(p, data):
+          self.ledger.deliverables[p].sig = None
+          record = await forge.remember(self.session, self.ledger, p, "writer", self.elapsed())
+          written.append(p)
+          if record.get("first"):
+            self.seen_trace(p, "writer", record)
+          self.harness_notes.append(
+              f"[harness] The backup writer drafted {p} from your notes and results. Open it,"
+              " then correct and complete it with your own work.")
+        else:
+          kept.append(p)  # a file got there first: it stays, the draft waits for the end
+      if not problems:
+        break
+      targets = list(problems)
+      error = "\n".join(f"- {p}: {why}" for p, why in problems.items())
+    trace("writer", which=which, dur_s=round(time.monotonic() - began, 2), written=written,
+          kept_for_end=kept, scripts_for_end=scripts, failed=problems)
+
+  async def writer_call(self, targets: list[str], error: str) -> str:
+    """The backup writer's model call, without tools. Returns its text."""
+    began = time.monotonic()
+    response = await client.chat.completions.create(
+        model=MODEL,
+        messages=[{"role": "system", "content": WRITER_SYSTEM},
+                  {"role": "user", "content": await self.writer_prompt(targets, error)}],
+        **self.effort,
+        **{self.token_limit: WRITER_TOKENS},
+    )
+    usage = getattr(response, "usage", None)
+    cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None) or 0
+    report = getattr(self.session, "usage", None)
+    if usage is not None and report is not None:
+      await report(MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached)
+    choice = response.choices[0] if response.choices else None
+    text = (choice.message.content or "") if choice else ""
+    trace("call", writer=True, dur_s=round(time.monotonic() - began, 2),
+          prompt_tokens=getattr(usage, "prompt_tokens", None),
+          completion_tokens=getattr(usage, "completion_tokens", None), cached_tokens=cached,
+          finish=getattr(choice, "finish_reason", None), content=clipped(text, 600))
+    return text
+
+  async def writer_prompt(self, targets: list[str], error: str) -> str:
+    files = await forge.new_files(self.session, self.ledger, forge.work_dirs(self.ledger), 8)
+    results = [m["content"] for m in self.messages
+               if m.get("role") == "tool" and isinstance(m.get("content"), str)][-8:]
+    lines = ["Task:", self.session.instruction[:12000], "", self.ledger.render(4000), "",
+             "Files written so far: " + (", ".join(sorted(files)[:60]) or "none"), "",
+             "Latest tool results:", *[clip(r, 1500) for r in results], "",
+             "The agent's notes:", self.notes_text()[:6000] or "(none)", "",
+             "Write these deliverables now:"]
+    for p in targets:
+      if forge.draft_bytes(p, "x") is None:
+        how = "a SCRIPT block: Python 3, standard library only, that writes this file"
+      elif p.lower().endswith(tuple(forge.GENERATORS)):
+        how = "a FILE block in Markdown (converted to this format)"
+      else:
+        how = "a FILE block with the file's exact content"
+      lines.append(f"- {p}: {how}")
+    if error:
+      lines += ["", "Your previous answer had these problems; fix them:", error]
+    return "\n".join(lines)
+
+  async def no_clobber(self, path: str, data: bytes) -> bool:
+    """Creates `path` only if no file is there, in one command: bash noclobber
+    opens it with O_EXCL, so a file the agent writes first is never replaced."""
+    tmp = f"{forge.FORGE_DIR}/draft_{secrets.token_hex(6)}"
+    try:
+      await self.session.write_file(tmp, data)
+    except Exception as exc:  # pylint: disable=broad-except
+      forge.stop_if_cancelled(self.session, exc)
+      return False
+    try:
+      await asyncio.wait_for(self.idle.wait(), 20)  # after the agent's command in flight
+    except asyncio.TimeoutError:
+      pass
+    q = shlex.quote
+    result = await forge.run(
+        self.session,
+        f"mkdir -p {q(posixpath.dirname(path))} && set -o noclobber && cat {q(tmp)} > {q(path)};"
+        f" rc=$?; rm -f {q(tmp)}; exit $rc", 20)
+    return bool(result) and result.get("exit_code") == 0
+
+  async def pause(self, seconds: float) -> None:
+    """Sleeps, but stops at once when the kit cancels the task."""
+    flag = getattr(self.session, "cancelled", None)
+    if flag is None:
+      await asyncio.sleep(seconds)
+      return
+    try:
+      await asyncio.wait_for(flag.wait(), seconds)
+    except asyncio.TimeoutError:
+      return
+    raise taskbridge.Cancelled()
 
   async def model_finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
@@ -1265,6 +1663,7 @@ class Agent:
       tool_choice: str = "auto",
       reserve: float | None = None,
       head: str | None = None,
+      start_reserve: float | None = None,
   ) -> Reply:
     """Streams one model completion with retries and context-limit recovery.
 
@@ -1275,6 +1674,8 @@ class Agent:
     Args:
       tool_choice: OpenAI `tool_choice` value (`"auto"` or `"none"`).
       reserve: Seconds before the task deadline at which to cut off the call.
+      start_reserve: Seconds before the deadline after which no retry starts
+        (default: `reserve`).
       head: Prefix text from a prior length-truncated reply, if continuing.
 
     Returns:
@@ -1289,7 +1690,8 @@ class Agent:
       StreamCut: If every stream, retries included, ends without a finish
         reason.
     """
-    reserve = self.finish_margin if reserve is None else reserve
+    reserve = self.margin() if reserve is None else reserve
+    start_reserve = reserve if start_reserve is None else start_reserve
     waits = iter(RETRY_WAITS)
     while True:
       try:
@@ -1329,7 +1731,7 @@ class Agent:
         raise failure
       trace("retry", wait_s=wait)
       left = self.session.time_left()
-      if left is not None and left - wait < reserve:
+      if left is not None and left - wait < start_reserve:
         await self.session.log(
             f"model call failed ({str(failure)[:300]}); no time left to wait"
             f" {wait}s"
@@ -1338,7 +1740,7 @@ class Agent:
       await self.session.log(
           f"model call failed ({str(failure)[:300]}); again in {wait}s"
       )
-      await asyncio.sleep(wait)
+      await self.pause(wait)
 
   async def remedy(self, error: str) -> bool:
     """Adjusts request parameters for the next call after a bad request.
@@ -1349,6 +1751,16 @@ class Agent:
     Returns:
       True if the request parameters were adjusted and the call can be retried.
     """
+    if (self.reminder_at is not None and self.reminder_at == len(self.messages) - 1
+        and len(self.messages) > 1 and self.messages[-2].get("role") == "tool"
+        and not CONTEXT_FULL.search(error)):
+      # The endpoint refused a user message right after tool results: put the
+      # reminders inside the tool result from now on.
+      note = self.messages.pop()
+      self.messages[-1]["content"] += "\n" + note["content"]
+      self.reminder_at, self.user_msgs_ok = None, False
+      trace("nudge", fallback="appended to the tool result", error=clipped(error, 200))
+      return True
     if CONTEXT_FULL.search(error):
       # The conversation does not fit. Try in this order:
       # 1. fewer output tokens, when the error shows that alone makes room
@@ -1594,16 +2006,35 @@ class Agent:
         for part in delta.tool_calls or []:
           reply.add_call(part)
 
+    task = asyncio.ensure_future(read())
+    flag = getattr(self.session, "cancelled", None)
+    stop = asyncio.ensure_future(flag.wait()) if flag is not None else None
     try:
-      await asyncio.wait_for(read(), None if left is None else left - reserve)
-    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+      try:
+        done, _ = await asyncio.wait(
+            [t for t in (task, stop) if t is not None],
+            timeout=None if left is None else max(0.0, left - reserve),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+      finally:
+        if stop is not None:
+          stop.cancel()
+        if not task.done():
+          task.cancel()
+      if task not in done:
+        # the kit cancelled the task (stop at once), or the call's time is up
+        if flag is not None and flag.is_set():
+          raise taskbridge.Cancelled()
+        raise asyncio.TimeoutError()
+      task.result()  # the stream's own error, if any
+    except (asyncio.TimeoutError, asyncio.CancelledError, taskbridge.Cancelled) as exc:
       if head is not None:
         self.session.final_message = (
             visible(head + reply.text) or self.session.final_message
         )
-      if isinstance(exc, asyncio.CancelledError):
+      if isinstance(exc, (asyncio.CancelledError, taskbridge.Cancelled)):
         raise
-      raise CutOff() from None
+      raise CutOff(reply) from None
     except openai.APIError as exc:
       # the SDK raises an error sent inside a chat stream as an APIError
       said = {
@@ -1762,6 +2193,7 @@ class Agent:
           else f"error: there is no tool named {name}"
       )
     except taskbridge.TaskError as exc:
+      forge.stop_if_cancelled(self.session, exc)
       return f"error: {exc}"
     except (
         AttributeError,
@@ -1790,26 +2222,59 @@ class Agent:
   async def bash(self, command: str, timeout_sec: int = 120) -> str:
     """Executes `command` with bash in the task container.
 
+    Once stat works there, the command runs wrapped (forge.wrap): the output
+    and exit code are the command's own, and the harness learns which
+    deliverables it made or changed, and keeps those that open.
+
     Args:
       command: Shell command string to run.
       timeout_sec: Timeout in seconds, cut to end before the time kept for the
-        final summary.
+        finish.
 
     Returns:
       Formatted exit code and command output string.
     """
     cap = min(int(self.session.limits.get("exec_timeout_sec") or 600), PAUSE_MAX_SEC)
-    left = self.session.time_left()
-    if left is not None:
-      cap = min(cap, max(1, int(left - self.finish_margin)))
-    result = await self.session.exec(
-        command, taskbridge.positive_int(timeout_sec, 120, cap)
-    )
+    room = self.tool_room()
+    if room is not None:
+      cap = min(cap, max(1, int(room)))
+    timeout = taskbridge.positive_int(timeout_sec, 120, cap)
+    paths = list(self.ledger.deliverables)
+    token = secrets.token_hex(8)
+    wrapped = forge.wrap(command, paths, token) if self.ledger.stat_ok else None
+    pre = post = None
+    if self.ledger.stat_ok and wrapped is None and paths:
+      pre = await forge.stat_paths(self.session, paths)
+    result = await self.exec_tracked(wrapped or command, timeout)
+    output = result.get("output") or ""
+    if wrapped is not None:
+      if f"__FORGE_{token}_NOREAD" in output:  # nothing ran: run it as it is
+        self.ledger.stat_ok = False
+        trace("recorder", stat_ok=False, why="the wrapper could not read the command back")
+        return await self.bash(command, timeout_sec)
+      self.ledger.wrapped = True
+      output, pre, post = forge.unwrap(output, token)
+    if self.ledger.stat_ok and paths:
+      if post is None:
+        post = await forge.stat_paths(self.session, paths)
+      if post is not None:
+        await self.recorded(paths, pre, post, command)
     note = " (timed out)" if result.get("timed_out") else ""
     return (
         "exit code"
-        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+        f" {result['exit_code']}{note}\n{output or '(no output)'}"
     )
+
+  async def exec_tracked(self, command: str, timeout: int) -> dict[str, Any]:
+    """session.exec for the agent's own commands; a writer waits for none in flight."""
+    self.busy += 1
+    self.idle.clear()
+    try:
+      return await self.session.exec(command, timeout)
+    finally:
+      self.busy -= 1
+      if not self.busy:
+        self.idle.set()
 
   async def read_file(self, path: str) -> str:
     """Reads a UTF-8 text file from `path` in the task container.
@@ -1846,6 +2311,7 @@ class Agent:
     size = await self.session.write_file(
         self.path(path), content, append=bool(append)
     )
+    await self.after_write(self.path(path))
     return f"{path} now holds {size} bytes"
 
   async def edit_file(
@@ -1876,6 +2342,7 @@ class Agent:
         self.path(path),
         text.replace(old_text, new_text, -1 if replace_all else 1),
     )
+    await self.after_write(self.path(path))
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
 
   def unread(self) -> list[dict[str, Any]]:
@@ -1945,7 +2412,7 @@ class Agent:
       notes = await self.stream(
           self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
           "none",
-          self.finish_margin,
+          self.margin(),
       )
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(
@@ -2027,12 +2494,16 @@ async def solve(session: taskbridge.Session) -> str:
       f" {len(session.mcp_servers)} MCP server(s)",
       file=sys.stderr,
   )
+  # D3: three separate lines. The kit's own deadline (hard) is kept apart, our
+  # cap (soft) only shortens session.deadline, and a kit cancel stops it all.
+  session.hard_deadline = session.deadline
   if session.deadline is not None:
     session.deadline = min(session.deadline, time.monotonic() + TIME_CAP_SEC)
   else:
     session.deadline = time.monotonic() + TIME_CAP_SEC
   _TRACE.update(start=time.monotonic(), seat="scope")
   trace("start", model=MODEL, budget_s=session.time_left(), time_cap_s=TIME_CAP_SEC,
+        hard_s=None if session.hard_deadline is None else round(session.hard_deadline - time.monotonic()),
         workdir=session.workdir, effort=EFFORT)
   try:
     answer = await Agent(session).run()

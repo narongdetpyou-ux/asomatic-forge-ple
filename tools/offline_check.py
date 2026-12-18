@@ -129,20 +129,22 @@ async def test_gates_and_guard():
   for p in forge.scope_paths(s.instruction):
     agent.ledger.add_deliverable(p, source="scope")
   s.used = 0.31 * s.total
-  note = await agent.gates()
-  expect("DRAFT GATE" in note, "draft gate fires at 0.30T when the file is missing")
+  await agent.gates()
+  expect(agent.pending_user and "write_file /app/output/report.md" in agent.pending_user[0],
+         "reminder at 0.30T names the file and the tool to write it")
   agent.ledger.update({"drafts": [{"path": "/app/output/report.md", "text": "# Report\nBeam OK at 450 mm"}],
                        "facts": ["Beam depth 450 mm"]})
   s.used = 0.51 * s.total
   await agent.gates()
-  expect(s.files.get("/app/output/report.md", b"").startswith(b"# Report"), "rescue writes from ledger draft")
+  expect("/app/output/report.md" not in s.files, "no file is written mid-run (repairs wait for the end)")
   s.used = 0.9 * s.total
   note = await agent.gates()
   expect("ISSUE phase" in note, "issue phase at 0.88T")
-  del s.files["/app/output/report.md"]
+  s.files.pop("/app/output/report.md", None)
   text = await agent.finish("Time is almost up.")
   expect("report.md" in text and "complete" in text, "finish without a model builds final message")
-  expect(s.files.get("/app/output/report.md"), "guard restores missing deliverable at deadline")
+  expect(s.files.get("/app/output/report.md", b"").startswith(b"# Report"),
+         "the rescue writes a missing deliverable from its ledger draft at the end")
 
 
 async def test_finish_reports_incomplete():
@@ -168,10 +170,9 @@ async def test_unreadable_not_overwritten():
   s.read_file = flaky
   led = forge.Ledger()
   led.update({"drafts": [{"path": "/o/r.md", "text": "old draft"}]})
-  report = await forge.check(s, led)
-  written = await forge.guard(s, led)
-  expect(report["/o/r.md"][0].startswith("unreadable") and not written and s.files["/o/r.md"] == b"real work",
-         "an unreadable file is never overwritten by the guard")
+  report, actions = await forge.rescue(s, led, 30)
+  expect(report["/o/r.md"][0].startswith("unreadable") and not actions and s.files["/o/r.md"] == b"real work",
+         "an unreadable file is never overwritten by the rescue")
 
 
 async def test_build_command_any_format():
@@ -179,8 +180,9 @@ async def test_build_command_any_format():
   led = forge.Ledger()
   led.update({"deliverables": [{"path": "/o/deck.pptx", "what": "slides",
                                 "build": "fakebuild /o/deck.pptx"}]})
-  written = await forge.guard(s, led)
-  expect(written and "/o/deck.pptx" in s.files, "guard reruns the model's build command for any format")
+  report, actions = await forge.rescue(s, led, 60)
+  expect(not report["/o/deck.pptx"] and "/o/deck.pptx" in s.files and actions,
+         "the rescue reruns the model's build command for any format")
 
 
 def test_ledger_render():

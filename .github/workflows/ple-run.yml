@@ -88,6 +88,15 @@ jobs:
               raise SystemExit(f"Submission requires Google model aliases {sorted(required)}")
           print(f"Validated model aliases: {', '.join(sorted(required))}")
           PY
+      # No model and no key: the checker, the recorder, the rescue, the
+      # reminders and writers, and the time lines, on real bash (O1-O21).
+      - name: Offline checks of the harness
+        working-directory: entry
+        run: |
+          python="$RUNNER_TEMP/ple-preflight/bin/python"
+          "$python" -m pip install -q -r requirements.txt
+          "$python" tools/offline_check.py
+          "$python" tools/rescue_check.py
 
   # The run-ple-probe label: checks NVIDIA's API catalog (if the NVIDIA_API_KEY
   # secret is set) and the OpenRouter key, without building any task.
@@ -445,11 +454,11 @@ jobs:
           PY
 
   run:
-    name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || 'dev') }} (${{ inputs.model || 'auto' }})
+    name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || github.event.label.name == 'run-ple-check' && 'check' || 'dev') }} (${{ inputs.model || 'auto' }})
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-      contains(fromJSON('["run-ple-dev", "run-ple-preflight", "run-ple-smoke", "run-ple-apiprobe"]'), github.event.label.name) &&
+      contains(fromJSON('["run-ple-dev", "run-ple-preflight", "run-ple-smoke", "run-ple-apiprobe", "run-ple-check"]'), github.event.label.name) &&
       github.event.pull_request.head.repo.full_name == github.repository)
     concurrency:
       group: ple-live-run
@@ -460,7 +469,7 @@ jobs:
       # Labels: run-ple-dev starts the cycle's dev run, run-ple-preflight a
       # capacity preflight, run-ple-smoke a 5-minute pipeline check on
       # roof-deck-design (not a cycle task).
-      MODE: ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || 'dev') }}
+      MODE: ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || github.event.label.name == 'run-ple-check' && 'check' || 'dev') }}
       TASKS: ${{ inputs.tasks || (github.event.label.name == 'run-ple-smoke' && 'roof-deck-design' || 'seismic-diaphragm-shear,footing-settlement-verification') }}
       # A run started by a label picks the model like the input's "auto": the
       # first step writes the choice to MODEL_CHOICE for the later steps.
@@ -1156,7 +1165,9 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           MODEL_API_KEY: ${{ env.MODEL_CHOICE == 'typhoon' && secrets.TYPHOON_API_KEY_1 || '' }}
-        run: uv run python -m kit check ../entry
+        # --cancel-test: the kit cancels a task after 45 s, and the harness must
+        # still send done (fix_strategy_v3 D3-A2b). The run-ple-check label.
+        run: uv run python -m kit check --cancel-test ../entry
 
       # Judges: Claude Opus 5.5 on OpenRouter with gpt-oss, and with aistudio when
       # the judge input is opus (else Gemini 3.8 Flash); gpt-oss-120b itself
