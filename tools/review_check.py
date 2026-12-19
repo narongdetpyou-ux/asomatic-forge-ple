@@ -441,8 +441,10 @@ async def test_v13_quotes():
   expect(q("18 mm \u2264 25 mm", src) and q("area 2.5 m2", src) and q("slope -0.5 %", src)
          and q("settlement s = 18 mm \u2026 area 2.5", src),
          "V13 quotes match across NFKC forms, dashes and an ellipsis in order")
-  expect(not q("the ... of ... and", src) and not q("area 2.5 m2 ... settlement s", src) and not q("18 mm", src),
-         "V13 short ellipsis parts, parts out of order and short quotes prove nothing")
+  far = harness._norm("the foundation is steel. " + "x" * 400 + " later the concrete mix")
+  expect(not q("the ... of ... and", src) and not q("area 2.5 m2 ... settlement s", src) and not q("18 mm", src)
+         and not q("foundation ... the concrete", far),
+         "V13 short ellipsis parts, parts out of order or far apart, and short quotes prove nothing")
   task = "Check the footing for the seismic load case and give demand and capacity."
   corpus = "Footing F1: bearing 180 kPa against 250 kPa."
   f = [{"check": "E3", "severity": "major", "task_quote": "give demand and capacity", "problem": "x"},

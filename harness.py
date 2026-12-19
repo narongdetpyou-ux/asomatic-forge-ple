@@ -62,6 +62,7 @@ REVIEW_ROUNDS = int(os.environ.get("REVIEW_ROUNDS") or 2)
 REVIEW_CAP_MIN, REVIEW_CAP_MAX = 60.0, 120.0  # the reviewer gets 0.08T within these
 REVIEW_FIX_MIN_SEC = 120.0  # the least time a fix round needs after the review
 REVIEW_CALL_MIN_SEC = 10.0  # the least time worth a reviewer call
+PUT_BACK_SEC = 15.0  # kept at the end for putting back a file a fix round broke
 REVIEW_FIX_REQUESTS = 40  # model requests in a fix round before it must answer
 REVIEW_MAJORS = 8  # major findings sent back, at most
 REVIEW_TOKENS = 24000
@@ -292,6 +293,7 @@ SELF_CHECK = (
 REVIEW_ORDER = ("E8", "E3", "E9", "E1", "E7", "E10", "E2", "E6")
 # checks about what a deliverable says: their quote must come from the files
 FILE_QUOTE_CHECKS = ("E1", "E2", "E3", "E6", "E7", "E9")
+QUOTE_GAP = 300  # the most characters an ellipsis may stand for
 
 
 def parse_findings(text: str) -> list[dict[str, Any]] | None:
@@ -338,19 +340,25 @@ def _norm(text: Any) -> str:
 
 
 def quoted(quote: Any, source: str) -> bool:
-  """True when the quote, or each part of it around an ellipsis in order, is in
-  the normalised source. It proves something only with 8 characters in one
-  part and 4 in each."""
+  """True when the quote, or each part of it around an ellipsis, is in the
+  normalised source, in order and at most QUOTE_GAP characters apart. It
+  proves something only with 8 characters in one part and 4 in each."""
   parts = [p.strip() for p in re.split(r"\.\.\.|\u2026", _norm(quote)) if p.strip()]
   if not parts or max(map(len, parts)) < 8 or min(map(len, parts)) < 4:
     return False
-  at = 0
-  for p in parts:
-    at = source.find(p, at)
-    if at < 0:
-      return False
-    at += len(p)
-  return True
+  start = source.find(parts[0])
+  while start >= 0:
+    at, near = start + len(parts[0]), True
+    for p in parts[1:]:
+      found = source.find(p, at)
+      if found < 0 or found - at > QUOTE_GAP:
+        near = False
+        break
+      at = found + len(p)
+    if near:
+      return True
+    start = source.find(parts[0], start + 1)
+  return False
 
 
 def filter_findings(findings: list[dict[str, Any]], task: str, corpus: str
@@ -433,8 +441,9 @@ def media(z):
 def para(p):
     t = "".join(x.text or "" for x in p.iter(W + "t"))
     marks = ""
-    for d in list(p.iter(W + "drawing")) + list(p.iter(W + "pict")):
-        marks += " [chart]" if any(e.tag == C + "chart" for e in d.iter()) else " [figure]"
+    for r in p.iter(W + "r"):
+        if any(e.tag in (W + "drawing", W + "pict") for e in r):
+            marks += " [chart]" if any(e.tag == C + "chart" for e in r.iter()) else " [figure]"
     t = (t + marks) if t.strip() else marks.strip()
     style = p.find(W + "pPr/" + W + "pStyle")
     s = (style.get(W + "val") or "").lower() if style is not None else ""
@@ -455,7 +464,7 @@ def blocks(parent, out, size):
         elif child.tag == W + "tbl":
             t = "\n".join("| " + " | ".join(" ".join(para(p) for p in tc.iter(W + "p")).strip()
                                             for tc in tr.findall(W + "tc")) + " |"
-                          for tr in child.iter(W + "tr"))
+                          for tr in child.findall(W + "tr"))
         else:
             continue
         if t.strip():
@@ -1783,16 +1792,17 @@ class Agent:
     work folder), so that put_back can restore one the round breaks."""
     try:
       await self.checked("review_keep")
-      keep = {p: self.prefix.get(p) or f"{forge.FORGE_DIR}/prefix/{secrets.token_hex(4)}_{posixpath.basename(p)}"
+      keep = {p: f"{forge.FORGE_DIR}/prefix/{secrets.token_hex(4)}_{posixpath.basename(p)}"
               for p, d in self.ledger.deliverables.items() if d.state == "ok"}
       if not keep:
         return
       q = shlex.quote
-      cmd = (f"mkdir -p {q(forge.FORGE_DIR + '/prefix')} && "
-             + " && ".join(f"cp -p -- {q(p)} {q(b)}" for p, b in keep.items()) + " && echo FORGE_KEPT")
-      result = await forge.run(self.session, cmd, 30)
-      if "FORGE_KEPT" in ((result or {}).get("output") or ""):
-        self.prefix.update(keep)
+      cmd = f"mkdir -p {q(forge.FORGE_DIR + '/prefix')}; " + "; ".join(
+          f"[ \"$(stat -c %s -- {q(p)} 2>/dev/null || echo 0)\" -le 52428800 ] && cp -p -- {q(p)} {q(b)}"
+          f" && echo {q('FORGE_KEPT ' + b)}" for p, b in keep.items())
+      output = ((await forge.run(self.session, cmd, 30)) or {}).get("output") or ""
+      # a copy that did not finish is never used
+      self.prefix.update({p: b for p, b in keep.items() if f"FORGE_KEPT {b}" in output})
     except Exception as exc:  # pylint: disable=broad-except
       forge.stop_if_cancelled(self.session, exc)
       await self.session.log(f"review copy failed: {type(exc).__name__}: {exc}")
@@ -1802,7 +1812,7 @@ class Agent:
     the round and is broken or missing now gets that copy back. A file that
     opens is never replaced."""
     hard = self.hard_left()
-    if not self.prefix or (hard is not None and hard < 15):
+    if not self.prefix or (hard is not None and hard < PUT_BACK_SEC + 15):
       return
     try:
       await self.checked("review_end")
@@ -1813,7 +1823,8 @@ class Agent:
       q = shlex.quote
       cmd = " ; ".join(f"mkdir -p {q(posixpath.dirname(p))} && cp -p -- {q(b)} {q(p)} && echo {q('FORGE_BACK ' + p)}"
                        for p, b in back.items())
-      output = ((await forge.run(self.session, cmd, 20)) or {}).get("output") or ""
+      room = 20.0 if hard is None else min(20.0, hard - 20)
+      output = ((await forge.run(self.session, cmd, room)) or {}).get("output") or ""
       trace("review_put_back", paths=[p for p in back if f"FORGE_BACK {p}" in output], tried=list(back))
     except Exception as exc:  # pylint: disable=broad-except
       forge.stop_if_cancelled(self.session, exc)
@@ -1874,6 +1885,7 @@ class Agent:
     if message is None and info.get("result") == "clean":
       trace("review", round=n, mode=mode, dur_s=round(time.monotonic() - started, 2), **info)
       return False
+    from_reviewer = message is not None
     if message is None:
       # self mode, or the reviewer failed: the fixed self-check, once a run
       left = self.session.time_left()
@@ -1887,7 +1899,8 @@ class Agent:
     else:
       self.review_next = True
     await self.keep_prefix()
-    self.ledger.review = message.rsplit("\n", 1)[0][:2500]  # the findings, without the rules
+    # the findings, without the rules; the self-check stays out of the ledger
+    self.ledger.review = message.rsplit("\n", 1)[0][:2500] if from_reviewer else ""
     self.messages.append({"role": "user", "content": message})
     self.fix_requests = 0
     trace("review", round=n, mode=mode, dur_s=round(time.monotonic() - started, 2), **info)
@@ -2038,7 +2051,7 @@ class Agent:
     """Seconds kept for the finish: 20 s plus the rescue stages with work now."""
     if not self.ledger.deliverables:
       return 45.0  # the model writes the summary
-    return 20.0 + forge.pending_budget(self.ledger)
+    return 20.0 + forge.pending_budget(self.ledger) + (PUT_BACK_SEC if self.prefix else 0.0)
 
   def hard_left(self) -> float | None:
     """Seconds to the kit's own deadline (not our cap), or None."""
@@ -2128,7 +2141,7 @@ class Agent:
     if bare:
       # the same name anywhere in the work folder at the start: an input
       q = shlex.quote
-      names = " -o ".join(f"-name {q(posixpath.basename(p))}" for p in bare)
+      names = " -o ".join("-name " + q(re.sub(r"([*?\[\\])", r"\\\1", posixpath.basename(p))) for p in bare)
       result = await forge.run(self.session, f"find {q(self.session.workdir)} -maxdepth 4 \\( {names} \\)"
                                " -print 2>/dev/null | head -100", 15)
       seen = {posixpath.basename(x.strip()) for x in ((result or {}).get("output") or "").splitlines()}
