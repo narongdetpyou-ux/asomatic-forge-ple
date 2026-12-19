@@ -6,17 +6,15 @@ This is the primary competition repository for Physical-Engineering’s Last Exa
 
 ## Harness
 
-`serve.py` is the competition harness. It builds on the official [`plan-verify`](https://github.com/google-research/ple/tree/main/sample_submissions/plan-verify) sample and carries a 14-role engineering team in three seats, each a separate conversation with the declared model:
+Rebuilt in December 2026 on the official [`custom-openai`](https://github.com/google-research/ple/tree/main/sample_submissions/custom-openai) sample (streaming, deadline-aware retries, compaction, `mcp_find`/`mcp_call`). Plan: `designs/build_plan_v2.md` in the project library.
 
-1. **Planner** (project lead, document control, interface coordination, code identification) registers the documents and revisions, the deliverables, HARD and SOFT requirements, interfaces, and data gaps with stated assumptions, and names the governing disciplines.
-2. **Worker** (structural, civil, electrical and mechanical engineers, with notes on cost, specifications, tests and codes) drafts every deliverable early, meets every HARD requirement, then optimizes the objective.
-3. **Verifier** (independent reviewers) starts a fresh conversation with only the task, the plan and the worker's summary, and replies PASS or gaps tagged `[HOLD]`, `[NEED_INFO]` or `[REVIEW]`, which go back to the worker for up to two fix rounds.
-
-The task's MCP tools (documents, spreadsheets, email, CAD) are offered to every seat; the planner and the verifier get only the tools that do not appear to change anything.
-
-- Model: `google-cloud/claude-opus-5-5`, set in `submission.yaml`.
-- Offline check, without Docker or a model: `python3 tools/offline_check.py`, with the packages in `requirements.txt`.
-- Trial runs, submission steps and the role mapping (Thai): [README.th.md](README.th.md).
+- `serve.py` starts the server; `harness.py` is the agent loop; `forge.py` holds the parts that never call a model.
+- **One agent, one clock.** Phases Scope → Gather → Basis → Compute → Check → Issue share the task's time. Gates at 0.06T (deliverables registered), 0.30T (real draft of every deliverable), 0.50T (rescue), 0.65T (check) and 0.88T (issue).
+- **Ledger.** The model records deliverables, requirements, facts, input digests and text drafts with `ledger_update`. The ledger is re-injected after compaction and used to finish.
+- **Checker.** `check_deliverables` reads each deliverable and flags missing, empty, invalid zip/Office/PDF/JSON, placeholder text, or a copy of an input.
+- **Guard.** At the deadline, missing deliverables are written from ledger drafts and the final message is built from the ledger and checker without a model call.
+- **Cost.** Reasoning effort set explicitly (`medium`; `high` for review), compaction at 60k tokens, tool output clipped to 8k characters, `TIME_CAP_SEC` 3600 and `PAUSE_MAX_SEC` 600.
+- Model: `google-cloud/gemini-3.8-flash`. Offline check: `python3 tools/offline_check.py`.
 - License: Apache 2.0, derived from [google-research/ple](https://github.com/google-research/ple); see [LICENSE](LICENSE).
 
 ## Checks

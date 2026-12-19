@@ -1,0 +1,1457 @@
+name: PLE run
+
+# Runs the official kit check or the chosen dev tasks on a GitHub-hosted
+# runner, with one of two models:
+# - typhoon (TEST ONLY): Typhoon from SCB 10X through its OpenAI-compatible
+#   API, with the key in the repository secret TYPHOON_API_KEY_1. The runner
+#   switches submission.yaml to it for this run only, in a local commit that
+#   is never pushed. The competition accepts only google-cloud models, so the
+#   kit never reports such a run ready to submit, and its scores (judged by
+#   Typhoon as well) are not comparable to the leaderboard.
+# - aistudio: the model declared in submission.yaml (Gemini 3.8 Flash), served
+#   from Google AI Studio through tools/aistudio_proxy.yaml, with the key in the
+#   secret GEMINI_API_KEY_GEMMA (a paid project), else GEMINI_API_KEY.
+# - nvidia, gpt-oss: gpt-oss-120b, for local runs only (see the model input).
+# Both need the secret HF_TOKEN. Results are uploaded as a workflow artifact;
+# nothing is committed to the repository.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check: kit check only. dev: run the dev tasks below with one attempt each. preflight: capacity checks, no harness model calls"
+        type: choice
+        options: [check, dev, preflight]
+        default: check
+      tasks:
+        description: "Dev task ids, comma-separated (dev and preflight modes)"
+        default: seismic-diaphragm-shear,footing-settlement-verification
+      model:
+        description: "auto: aistudio when the GEMINI_API_KEY_GEMMA secret is set, else nvidia when NVIDIA_API_KEY is set, else gpt-oss. aistudio: the model in submission.yaml (Gemini 3.8 Flash) through Google AI Studio. nvidia: gpt-oss-120b on NVIDIA's free API catalog (retired there on 2026-09-03: use gpt-oss). gpt-oss: gpt-oss-120b through OpenRouter. typhoon: test only"
+        type: choice
+        options: [auto, aistudio, nvidia, gpt-oss, typhoon]
+        default: auto
+      judge:
+        description: "model: the run's own model judges (gpt-oss runs: Claude Opus 5.5 on OpenRouter). opus: Claude Opus 5.5, the leaderboard's judge, on OpenRouter for aistudio runs too (needs OpenRouter credit)"
+        type: choice
+        options: [model, opus]
+        default: model
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - .github/workflows/ple-run.yml
+      - tools/aistudio_proxy.yaml
+      - submission.yaml
+
+permissions:
+  contents: read
+
+env:
+  PLE_REV: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+
+jobs:
+  preflight:
+    name: PLE configuration (no model)
+    if: github.event_name == 'pull_request' && github.event.action != 'labeled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GIT_LFS_SKIP_SMUDGE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+          persist-credentials: false
+      - name: Validate submission and proxy configuration
+        run: |
+          git init -q ple
+          git -C ple sparse-checkout set kit
+          git -C ple fetch -q --depth=1 https://github.com/google-research/ple.git "$PLE_REV"
+          git -C ple checkout -q --detach FETCH_HEAD
+          test "$(git -C ple rev-parse HEAD)" = "$PLE_REV"
+          python3 -m venv "$RUNNER_TEMP/ple-preflight"
+          python="$RUNNER_TEMP/ple-preflight/bin/python"
+          "$python" -m pip install PyYAML==6.0.2 python-dotenv==1.1.1 websockets==15.0.1
+          (cd ple && "$python" -m kit validate ../entry)
+          "$python" - <<'PY'
+          from pathlib import Path
+
+          import yaml
+
+          root = Path("entry")
+          submission = yaml.safe_load((root / "submission.yaml").read_text())
+          proxy = yaml.safe_load((root / "tools/aistudio_proxy.yaml").read_text())
+          namespace, model = submission["model_api"].split("/", 1)
+          aliases = {item["model_name"] for item in proxy["model_list"]}
+          required = {model, f"{model}-judge"}
+          if namespace != "google-cloud" or not required <= aliases:
+              raise SystemExit(f"Submission requires Google model aliases {sorted(required)}")
+          print(f"Validated model aliases: {', '.join(sorted(required))}")
+          PY
+      # No model and no key: the checker, the recorder, the rescue, the
+      # reminders and writers, and the time lines, on real bash (O1-O21).
+      - name: Offline checks of the harness
+        working-directory: entry
+        run: |
+          python="$RUNNER_TEMP/ple-preflight/bin/python"
+          "$python" -m pip install -q -r requirements.txt
+          "$python" tools/offline_check.py
+          "$python" tools/rescue_check.py
+          "$python" tools/review_check.py
+
+  # The run-ple-probe label: checks NVIDIA's API catalog (if the NVIDIA_API_KEY
+  # secret is set) and the OpenRouter key, without building any task.
+  # The owner approved spending its trial credit (2026-12-15). Reads the key's
+  # usage, lists the gpt-oss and Claude Opus endpoints with prices, then calls
+  # gpt-oss-120b the way serve.py does (a tool, the turn sent back with the
+  # tool's result, tool_choice none) and Claude Opus 5.5 once as a judge would.
+  probe:
+    name: PLE API probe (no task)
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      github.event.label.name == 'run-ple-probe' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check Google AI Studio (the paid key)
+        env:
+          GEMINI_API_KEY_GEMMA: ${{ secrets.GEMINI_API_KEY_GEMMA }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.request
+
+          key = os.environ.get("GEMINI_API_KEY_GEMMA", "")
+          if not key:
+              print("::notice::the GEMINI_API_KEY_GEMMA secret is not set: nothing to check")
+              raise SystemExit(0)
+          base = "https://generativelanguage.googleapis.com/v1beta"
+          # the declared model's AI Studio id; Gemma for its fixed per-minute cap
+          MODEL = re.search(r"(?m)^\s*model:\s*gemini/(\S+)", open("tools/aistudio_proxy.yaml").read()).group(1)
+          GEMMA = "gemma-4-26b-a4b-it"
+
+
+          def call(method, path, body=None):
+              request = urllib.request.Request(
+                  f"{base}/{path}",
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                  method=method,
+              )
+              began = time.monotonic()
+              try:
+                  with urllib.request.urlopen(request, timeout=300) as response:
+                      return response.status, json.load(response), time.monotonic() - began
+              except urllib.error.HTTPError as error:
+                  text = error.read().decode(errors="replace")
+                  try:
+                      return error.code, json.loads(text), time.monotonic() - began
+                  except ValueError:
+                      return error.code, text[:300], time.monotonic() - began
+
+
+          def quota(reply):
+              """The quota ids, values and retry delay that a Google API error names."""
+              if isinstance(reply, list) and reply:
+                  reply = reply[0]
+              error = reply.get("error", {}) if isinstance(reply, dict) else {}
+              found = []
+              for detail in error.get("details", []):
+                  for violation in detail.get("violations", []):
+                      if "quotaId" in violation:
+                          found.append(f'{violation["quotaId"]}={violation.get("quotaValue")}')
+                  if "retryDelay" in detail:
+                      found.append(f'retry after {detail["retryDelay"]}')
+              return "; ".join(found) or str(error.get("message", reply))[:300]
+
+
+          def usage(reply):
+              u = reply.get("usageMetadata") or {}
+              return (f"{u.get('promptTokenCount')} in ({u.get('cachedContentTokenCount', 0)} cached),"
+                      f" {u.get('candidatesTokenCount')} out, {u.get('thoughtsTokenCount', 0)} thinking")
+
+
+          filler = "The quick brown fox jumps over the lazy dog. "  # about 10 tokens
+
+
+          def ask(model, tokens, out=16):
+              return call("POST", f"models/{model}:generateContent", {
+                  "contents": [{"role": "user", "parts": [{"text": filler * (tokens // 10) + "Reply with OK."}]}],
+                  "generationConfig": {"maxOutputTokens": out},
+              })
+
+
+          status, info, _ = call("GET", f"models/{MODEL}")
+          print(f"{MODEL}: HTTP {status}" + (f": input {info.get('inputTokenLimit')}, output"
+                                            f" {info.get('outputTokenLimit')} tokens" if status == 200 else f": {quota(info)}"))
+          # A small request first: billing state (402: no prepay credit, 429:
+          # the project's monthly spend cap) shows here at almost no cost.
+          status, reply, sec = ask(MODEL, 200)
+          print(f"{MODEL}, about 200 tokens: HTTP {status} in {sec:.1f} s: "
+                + (usage(reply) if status == 200 else quota(reply)))
+          if status == 200:
+              # The same 30,000-token prompt twice: the second shows whether
+              # implicit caching takes the repeated prefix (US$0.02 or so each).
+              for n in (1, 2):
+                  status, reply, sec = ask(MODEL, 30_000)
+                  print(f"{MODEL}, about 30000 tokens, pass {n}: HTTP {status} in {sec:.1f} s: "
+                        + (usage(reply) if status == 200 else quota(reply)))
+                  time.sleep(5)
+              # Gemma 4 has no paid tier: its per-minute input cap should stay
+              # 16,000 tokens on this paid project.
+              for tokens in (1_000, 30_000):
+                  status, reply, sec = ask(GEMMA, tokens)
+                  print(f"{GEMMA}, about {tokens} tokens: HTTP {status} in {sec:.1f} s: "
+                        + (usage(reply) if status == 200 else quota(reply)))
+          PY
+
+      - name: Check NVIDIA's API catalog
+        if: always()
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          key = os.environ.get("NVIDIA_API_KEY", "")
+          if not key:
+              print("::notice::the NVIDIA_API_KEY secret is not set: nothing to check")
+              raise SystemExit(0)
+          base = "https://integrate.api.nvidia.com/v1"
+          model = "openai/gpt-oss-120b"
+
+
+          def call(method, path, body=None):
+              request = urllib.request.Request(
+                  base + path,
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                           "Accept": "application/json"},
+                  method=method,
+              )
+              began = time.monotonic()
+              try:
+                  with urllib.request.urlopen(request, timeout=600) as response:
+                      return response.status, json.load(response), dict(response.headers), time.monotonic() - began
+              except urllib.error.HTTPError as error:
+                  text = error.read().decode(errors="replace")
+                  try:
+                      answer = json.loads(text)
+                  except ValueError:
+                      answer = text[:300]
+                  return error.code, answer, dict(error.headers), time.monotonic() - began
+
+
+          def limits(headers):
+              return {k: v for k, v in headers.items() if k.lower().startswith(("x-ratelimit", "ratelimit", "retry-after"))}
+
+
+          status, listing, _, _ = call("GET", "/models")
+          ids = sorted(m.get("id", "") for m in listing.get("data", [])) if status == 200 else []
+          print(f"models: HTTP {status}, {len(ids)} listed; gpt-oss: {[i for i in ids if 'gpt-oss' in i]}")
+
+          tool = {"type": "function", "function": {
+              "name": "add", "description": "Add two numbers.",
+              "parameters": {"type": "object",
+                             "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                             "required": ["a", "b"]}}}
+          question = [{"role": "user", "content": "Use the add tool to add 2 and 3, then give the sum."}]
+          # the request serve.py sends: a tool, reasoning effort high, 32000 tokens out
+          ask = {"model": model, "tools": [tool], "reasoning_effort": "high", "max_completion_tokens": 32000}
+          status, reply, headers, sec = call("POST", "/chat/completions", {**ask, "messages": question, "tool_choice": "auto"})
+          print(f"gpt-oss-120b with a tool, as serve.py asks: HTTP {status} in {sec:.1f} s; limits {limits(headers)}")
+          if status != 200:
+              raise SystemExit(f"::error::answer: {json.dumps(reply)[:500]}")
+          message = reply["choices"][0]["message"]
+          calls = message.get("tool_calls") or []
+          print("  usage:", json.dumps(reply.get("usage")),
+                "| reasoning returned:", bool(message.get("reasoning_content") or message.get("reasoning")))
+          print("  tool call:", f'{calls[0]["function"]["name"]} {calls[0]["function"]["arguments"]}' if calls
+                else f"none; text: {(message.get('content') or '')[:200]}")
+          if calls:
+              turn = {k: v for k, v in message.items() if v is not None}
+              results = [{"role": "tool", "tool_call_id": c.get("id", ""), "content": "5"} for c in calls]
+              status, reply, _, sec = call("POST", "/chat/completions",
+                                           {**ask, "messages": question + [turn] + results, "tool_choice": "auto"})
+              answer = (reply.get("choices") or [{}])[0].get("message", {}).get("content") if status == 200 else json.dumps(reply)[:300]
+              print(f"  turn sent back with the tool's result: HTTP {status} in {sec:.1f} s: {(answer or '')[:150]}")
+          status, reply, _, sec = call("POST", "/chat/completions", {**ask, "messages": question, "tool_choice": "none"})
+          print(f"  tool_choice none: HTTP {status} in {sec:.1f} s")
+
+          # a prompt the size a step reaches (about 50,000 tokens; filler, no task text)
+          filler = "Load notes: dead load 2.4 kPa, live load 3.0 kPa, wind load 1.1 kPa. " * 3000
+          status, reply, headers, sec = call("POST", "/chat/completions", {
+              "model": model, "reasoning_effort": "low", "max_completion_tokens": 300,
+              "messages": [{"role": "user", "content": filler + "\nHow many kinds of load do these notes name? One number."}]})
+          text = (reply.get("choices") or [{}])[0].get("message", {}).get("content") if status == 200 else json.dumps(reply)[:300]
+          print(f"long prompt: HTTP {status} in {sec:.1f} s; usage {json.dumps(reply.get('usage')) if status == 200 else '-'};"
+                f" answer {(text or '')[:60]!r}; limits {limits(headers)}")
+          PY
+
+      - name: Check OpenRouter
+        if: always()
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          test -n "$OPENROUTER_API_KEY" || { echo "::error::Add the repository secret OPENROUTER_API_KEY"; exit 1; }
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          key = os.environ["OPENROUTER_API_KEY"]
+          base = "https://openrouter.ai/api/v1"
+
+
+          def call(method, path, body=None):
+              request = urllib.request.Request(
+                  base + path,
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                  method=method,
+              )
+              began = time.monotonic()
+              try:
+                  with urllib.request.urlopen(request, timeout=300) as response:
+                      return response.status, json.load(response), time.monotonic() - began
+              except urllib.error.HTTPError as error:
+                  text = error.read().decode(errors="replace")
+                  try:
+                      return error.code, json.loads(text), time.monotonic() - began
+                  except ValueError:
+                      return error.code, text[:300], time.monotonic() - began
+
+
+          def usage():
+              status, info, _ = call("GET", "/key")
+              data = info.get("data", {}) if status == 200 and isinstance(info, dict) else {}
+              return data.get("usage"), data
+
+
+          before, data = usage()
+          print("key:", json.dumps({k: data.get(k) for k in ("is_free_tier", "limit", "limit_remaining", "usage")}))
+          print("key budgets:", json.dumps({k: data.get(k) for k in ("budgets", "effective_budget", "free_model_daily_requests")}))
+          status, credits, _ = call("GET", "/credits")
+          print("credits:", json.dumps(credits.get("data") if status == 200 else f"HTTP {status}"))
+
+          listed = {}
+          status, listing, _ = call("GET", "/models")
+          for model in listing.get("data", []) if status == 200 else []:
+              mid = model.get("id", "")
+              if mid.startswith(("openai/gpt-oss-120b", "anthropic/claude-opus")):
+                  price = model.get("pricing") or {}
+                  listed[mid] = model
+                  print(f"{mid}: context {model.get('context_length')}, US$ per million tokens"
+                        f" in {float(price.get('prompt', 0)) * 1e6:g} out {float(price.get('completion', 0)) * 1e6:g}")
+
+          tool = {"type": "function", "function": {
+              "name": "add", "description": "Add two numbers.",
+              "parameters": {"type": "object",
+                             "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                             "required": ["a", "b"]}}}
+          question = [{"role": "user", "content": "Use the add tool to add 2 and 3, then give the sum."}]
+          ask = {"model": "openai/gpt-oss-120b", "tools": [tool], "max_tokens": 2000,
+                 "reasoning": {"effort": "high"}}
+          status, reply, sec = call("POST", "/chat/completions", {**ask, "messages": question, "tool_choice": "auto"})
+          print(f"gpt-oss-120b with a tool: HTTP {status} in {sec:.1f} s")
+          if status != 200:
+              raise SystemExit(f"::error::answer: {json.dumps(reply)[:500]}")
+          message = reply["choices"][0]["message"]
+          calls = message.get("tool_calls") or []
+          print("  provider:", reply.get("provider"), "usage:", json.dumps(reply.get("usage")))
+          print("  tool call:", f'{calls[0]["function"]["name"]} {calls[0]["function"]["arguments"]}' if calls
+                else f"none; text: {(message.get('content') or '')[:200]}")
+          if calls:
+              turn = {k: v for k, v in message.items() if v is not None}
+              results = [{"role": "tool", "tool_call_id": c.get("id", ""), "content": "5"} for c in calls]
+              status, reply, sec = call("POST", "/chat/completions",
+                                        {**ask, "messages": question + [turn] + results, "tool_choice": "auto"})
+              answer = (reply.get("choices") or [{}])[0].get("message", {}).get("content") if status == 200 else json.dumps(reply)[:300]
+              print(f"  turn sent back with the tool's result: HTTP {status} in {sec:.1f} s: {(answer or '')[:150]}")
+          status, reply, sec = call("POST", "/chat/completions", {**ask, "messages": question, "tool_choice": "none"})
+          print(f"  tool_choice none: HTTP {status} in {sec:.1f} s")
+
+          judges = sorted(m for m in listed if m.startswith("anthropic/claude-opus-5.5") or m.startswith("anthropic/claude-opus-5-5"))
+          if not judges:
+              print("::warning::no Claude Opus 5.5 endpoint listed on OpenRouter")
+          else:
+              status, reply, sec = call("POST", "/chat/completions", {
+                  "model": judges[0], "max_tokens": 20,
+                  "messages": [{"role": "user", "content": "Reply with the single word OK."}]})
+              text = (reply.get("choices") or [{}])[0].get("message", {}).get("content") if status == 200 else json.dumps(reply)[:300]
+              print(f"judge {judges[0]}: HTTP {status} in {sec:.1f} s: {(text or '')[:80]}")
+
+          # The in-flight budget: OpenRouter holds each paid request's largest
+          # possible cost (input plus max_tokens at the endpoint's prices) and
+          # refuses a request whose hold does not fit. A one-word reply costs
+          # almost nothing, so raising max_tokens on it measures the largest
+          # hold the budget takes without spending it. A refused request is not
+          # sent to a provider and costs nothing.
+          funded = (credits.get("data") or {}).get("total_credits", 0) if isinstance(credits, dict) else 0
+          if judges and not funded:
+              print("in-flight budget: not measured (the account has bought no credits)")
+          if judges and funded:
+              price = listed[judges[0]].get("pricing") or {}
+              out_price = float(price.get("completion", 0))
+              in_price = float(price.get("prompt", 0))
+
+              def hold(n):
+                  return n * out_price + 20 * in_price
+
+              def try_hold(n):
+                  status, reply, sec = call("POST", "/chat/completions", {
+                      "model": judges[0], "max_tokens": n,
+                      "messages": [{"role": "user", "content": "Reply with the single word OK."}]})
+                  meta = (reply.get("error") or {}).get("metadata") or {} if isinstance(reply, dict) else {}
+                  reason = meta.get("reason") or meta.get("limit_source") or ""
+                  if status != 200 and not reason:
+                      reason = json.dumps(reply)[:200]
+                  print(f"  hold US${hold(n):.4f} (max_tokens {n}): HTTP {status} {reason} in {sec:.1f} s")
+                  time.sleep(3)
+                  return status == 200, reason
+
+              print(f"in-flight budget, measured with {judges[0]}:")
+              fits, refused = 0, None
+              for n in (500, 1000, 2000, 3000, 4000, 6000, 8000, 12000, 16000, 24000, 32000, 48000, 64000):
+                  ok, reason = try_hold(n)
+                  if ok:
+                      fits = n
+                      continue
+                  refused = n
+                  break
+              if refused:
+                  for _ in range(4):
+                      middle = (fits + refused) // 2
+                      if middle in (fits, refused):
+                          break
+                      ok, _ = try_hold(middle)
+                      if ok:
+                          fits = middle
+                      else:
+                          refused = middle
+                  print(f"largest hold taken: US${hold(fits):.4f}; smallest refused: US${hold(refused):.4f}")
+              else:
+                  print(f"every hold up to US${hold(fits):.4f} was taken")
+
+          time.sleep(5)
+          after, _ = usage()
+          if before is not None and after is not None:
+              print(f"key usage: US${before:.6f} before, US${after:.6f} after, this probe US${after - before:.6f}")
+          PY
+
+  run:
+    name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || github.event.label.name == 'run-ple-check' && 'check' || 'dev') }}${{ matrix.batch != '' && format(' all-batch {0}{1}', matrix.batch, github.event.label.name == 'run-ple-all-check' && ' (check)' || '') || '' }} (${{ inputs.model || 'auto' }})
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      contains(fromJSON('["run-ple-dev", "run-ple-preflight", "run-ple-smoke", "run-ple-apiprobe", "run-ple-check", "run-ple-all", "run-ple-all-check"]'), github.event.label.name) &&
+      github.event.pull_request.head.repo.full_name == github.repository)
+    # run-ple-all and run-ple-all-check fan out into 10 batches of at most 3
+    # dev tasks (the 29 dev tasks); every other trigger is one entry with no
+    # batch. The batches get their own concurrency group each, so GitHub does
+    # not cancel pending ones; the other modes keep the group ple-live-run.
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(startsWith(github.event.label.name, 'run-ple-all') && '{"include":[{"batch":"01","tasks":"backfeed-energization-reply,cooling-water-flush-plan,data-center-site-model"},{"batch":"02","tasks":"data-hall-device-takeoff,data-hall-mep-routing,data-hall-mep-routing-offset"},{"batch":"03","tasks":"division-26-specifications,emergency-spillway-check,engineers-estimate-check"},{"batch":"04","tasks":"eor-review-corrections,fill-compaction-acceptance,fire-solve-convergence"},{"batch":"05","tasks":"fire-test-validation-memo,footing-settlement-verification,foundation-strategy"},{"batch":"06","tasks":"frame-extension-method,heat-rejection-life-cycle-cost,landscape-sheet-revision"},{"batch":"07","tasks":"les-mesh-resolution,lv-cable-sizing,mv-conveyance-study"},{"batch":"08","tasks":"permission-to-operate-memo,pre-application-capacity-response,roof-deck-design"},{"batch":"09","tasks":"seismic-diaphragm-shear,shoring-design-verification,solar-supplemental-review"},{"batch":"10","tasks":"solar-witness-test-package,wind-diaphragm-shear"}]}' || '{"include":[{"batch":"","tasks":""}]}') }}
+    concurrency:
+      group: ple-live-run${{ matrix.batch != '' && format('-all-{0}-{1}', github.run_id, matrix.batch) || '' }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      # Labels: run-ple-dev starts the cycle's dev run, run-ple-preflight a
+      # capacity preflight, run-ple-smoke a 5-minute pipeline check on
+      # roof-deck-design (not a cycle task).
+      MODE: ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || github.event.label.name == 'run-ple-check' && 'check' || github.event.label.name == 'run-ple-all-check' && 'preflight' || 'dev') }}
+      # run-ple-all-check: the batch's tasks through the no-model preflight
+      BATCH: ${{ matrix.batch }}
+      TASKS: ${{ matrix.tasks || inputs.tasks || (github.event.label.name == 'run-ple-smoke' && 'roof-deck-design' || 'seismic-diaphragm-shear,footing-settlement-verification') }}
+      # A run started by a label picks the model like the input's "auto": the
+      # first step writes the choice to MODEL_CHOICE for the later steps.
+      MODEL_INPUT: ${{ inputs.model || 'auto' }}
+      TYPHOON_MODEL: typhoon-v2.5-30b-a3b-instruct
+      TYPHOON_BASE_URL: https://api.opentyphoon.ai/v1
+      # A test run gives the harness 20 minutes of the task's 6 hours (5 for the
+      # smoke check). Cycle AF-PLE-C01 sizes it to the owner's US$10 credit: on
+      # Gemini 3.8 Flash each call resends the whole stage so far, so a task
+      # costs about US$2.5 at 20 minutes but about US$15-19 at 1 hour.
+      # run-ple-all batches: the competition's 3600 s per task
+      RUN_TIME_CAP_SEC: ${{ github.event.label.name == 'run-ple-smoke' && '300' || startsWith(github.event.label.name, 'run-ple-all') && '3600' || '1200' }}
+      # Waits for the model API's throttles (OpenRouter's in-flight budget, rate
+      # limits) do not count against that hour, for up to this long in all.
+      RUN_PAUSE_MAX_SEC: ${{ github.event.label.name == 'run-ple-smoke' && '600' || '3600' }}
+    steps:
+      - name: Pick the model and check that the secrets are set
+        env:
+          ALL_LABEL: ${{ startsWith(github.event.label.name, 'run-ple-all') }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY_GEMMA || secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY_GEMMA: ${{ secrets.GEMINI_API_KEY_GEMMA }}
+          TYPHOON_API_KEY: ${{ secrets.TYPHOON_API_KEY_1 }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ "$ALL_LABEL" = true ]; then
+            echo "batch $BATCH: $TASKS (cap $RUN_TIME_CAP_SEC s per task)"
+          fi
+          MODEL_CHOICE="$MODEL_INPUT"
+          if [ "$MODEL_CHOICE" = auto ]; then
+            if [ -n "$GEMINI_API_KEY_GEMMA" ]; then MODEL_CHOICE=aistudio
+            elif [ -n "$NVIDIA_API_KEY" ]; then MODEL_CHOICE=nvidia
+            else MODEL_CHOICE=gpt-oss; fi
+          fi
+          echo "MODEL_CHOICE=$MODEL_CHOICE" >> "$GITHUB_ENV"
+          echo "model: $MODEL_CHOICE"
+          if [ "$MODEL_CHOICE" = nvidia ]; then
+            test -n "$NVIDIA_API_KEY" || { echo "::error::Add the repository secret NVIDIA_API_KEY"; exit 1; }
+          elif [ "$MODEL_CHOICE" = gpt-oss ]; then
+            test -n "$OPENROUTER_API_KEY" || { echo "::error::Add the repository secret OPENROUTER_API_KEY"; exit 1; }
+          elif [ "$MODEL_CHOICE" = typhoon ]; then
+            test -n "$TYPHOON_API_KEY" || { echo "::error::Add the repository secret TYPHOON_API_KEY_1"; exit 1; }
+          elif [ "$MODEL_CHOICE" = aistudio ]; then
+            test -n "$GEMINI_API_KEY" || { echo "::error::Add the repository secret GEMINI_API_KEY_GEMMA"; exit 1; }
+          else
+            echo "::error::Unknown model choice $MODEL_CHOICE"; exit 1
+          fi
+          test -n "$HF_TOKEN" || { echo "::error::Add the repository secret HF_TOKEN"; exit 1; }
+          if [ "$MODE" = preflight ]; then
+            test -n "$GEMINI_API_KEY" || { echo "::error::The preflight needs GEMINI_API_KEY_GEMMA for its AI Studio checks"; exit 1; }
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+          persist-credentials: false
+          # the kit measures the whole git history against the 1 GiB limit
+          fetch-depth: 0
+
+      - name: Fetch the pinned PLE kit
+        run: |
+          git init -q ple
+          git -C ple fetch -q --depth=1 https://github.com/google-research/ple.git "$PLE_REV"
+          git -C ple checkout -q --detach FETCH_HEAD
+          test "$(git -C ple rev-parse HEAD)" = "$PLE_REV"
+
+      - name: Free disk space for task images
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker system prune -af > /dev/null
+          df -h /
+
+      # against out-of-memory kills from large task environments
+      - name: Add swap space
+        run: |
+          sudo fallocate -l 16G /swapfile-ple
+          sudo chmod 600 /swapfile-ple
+          sudo mkswap /swapfile-ple > /dev/null
+          sudo swapon /swapfile-ple
+          free -m
+
+      - name: Install uv and Harbor
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets
+
+      - name: Check the model API and set this run up (model, time cap, trace)
+        if: env.MODEL_CHOICE == 'gpt-oss' || env.MODEL_CHOICE == 'nvidia' || env.MODEL_CHOICE == 'aistudio'
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          JUDGE_INPUT: ${{ inputs.judge || 'model' }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.request
+          from pathlib import Path
+
+          # The OpenRouter key's usage before the run: gpt-oss-120b runs there, and
+          # (cycle AF-PLE-C05) Claude Opus 5.5, the leaderboard's judge, grades
+          # the aistudio runs there too when the judge input is opus, so that
+          # every model's dev scores can come from the same judge
+          opus = os.environ["MODEL_CHOICE"] == "gpt-oss" or (
+              os.environ["MODEL_CHOICE"] == "aistudio" and os.environ.get("JUDGE_INPUT") == "opus")
+          if os.environ.get("OPENROUTER_API_KEY") and opus:
+              request = urllib.request.Request(
+                  "https://openrouter.ai/api/v1/key",
+                  headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+              )
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  data = json.load(response)["data"]
+              print(f"OpenRouter key: usage US${data['usage']:.4f}, limit {data['limit']},"
+                    f" remaining {data['limit_remaining']}")
+              with open(os.environ["GITHUB_ENV"], "a") as env:
+                  env.write(f"OPENROUTER_USAGE_BEFORE={data['usage']}\nJUDGE_OPUS=1\n")
+              # Paid models need purchased credit: cycle AF-PLE-C04's footing task
+              # was refused with 402 when the account held none
+              try:
+                  request = urllib.request.Request(
+                      "https://openrouter.ai/api/v1/credits",
+                      headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+                  )
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      credits = json.load(response)["data"]
+                  available = float(credits["total_credits"]) - float(credits["total_usage"])
+              except Exception as error:  # the run goes on; the usage above still counts
+                  available = None
+                  print(f"::warning::OpenRouter credits could not be read: {error}")
+              if available is not None:
+                  print(f"OpenRouter account: US${available:.2f} of purchased credit left")
+                  if available < 2:
+                      print("::warning::under US$2 of OpenRouter credit: paid models may be refused (402)")
+                      if os.environ["MODEL_CHOICE"] == "aistudio":
+                          raise SystemExit("::error::the opus judge needs OpenRouter credit (US$2 or more);"
+                                           " run with judge: model, or add credit")
+          if os.environ["MODEL_CHOICE"] == "gpt-oss":
+              provider = "OpenRouter"
+          elif os.environ["MODEL_CHOICE"] == "aistudio":
+              provider = None  # the declared model, served by tools/aistudio_proxy.yaml
+          else:
+              provider = "NVIDIA's API catalog"
+              request = urllib.request.Request(
+                  "https://integrate.api.nvidia.com/v1/models",
+                  headers={"Authorization": f"Bearer {os.environ['NVIDIA_API_KEY']}"},
+              )
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  models = {m.get("id") for m in json.load(response).get("data", [])}
+              if "openai/gpt-oss-120b" not in models:
+                  raise SystemExit("::error::NVIDIA's catalog does not list openai/gpt-oss-120b for this key")
+              print(f"NVIDIA key: {len(models)} models listed, openai/gpt-oss-120b among them")
+
+          path = Path("entry/submission.yaml")
+          text, count = path.read_text(), 1
+          if provider:
+              text, count = re.subn(
+                  r"(?m)^model_api:.*$",
+                  "# LOCAL RUN, switched by the PLE run workflow: gpt-oss-120b through a\n"
+                  f"# local proxy backed by {provider}\n"
+                  "model_api: google-cloud/gpt-oss-120b",
+                  text,
+              )
+          if count != 1 or re.search(r"(?m)^env:", text):
+              raise SystemExit("::error::submission.yaml changed shape: update this step of the workflow")
+          path.write_text(
+              text.rstrip("\n")
+              + f'\nenv:\n  TIME_CAP_SEC: "{os.environ["RUN_TIME_CAP_SEC"]}"\n  TRACE: "1"\n'
+              + f'  PAUSE_MAX_SEC: "{os.environ["RUN_PAUSE_MAX_SEC"]}"\n'
+          )
+          PY
+          git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \
+            commit -qam "LOCAL RUN ($MODEL_CHOICE): time-capped and traced"
+          git -C entry show --stat --format='%h %s' HEAD
+          (cd ple && uv run python -m kit validate ../entry)
+
+      - name: Check the Typhoon API and switch this run to it (test only)
+        if: env.MODEL_CHOICE == 'typhoon'
+        env:
+          MODEL_API_KEY: ${{ secrets.TYPHOON_API_KEY_1 }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          base = os.environ["TYPHOON_BASE_URL"]
+          model = os.environ["TYPHOON_MODEL"]
+          key = os.environ["MODEL_API_KEY"]
+
+
+          def stop(message):
+              print(f"::error::{message}")
+              raise SystemExit(1)
+
+
+          def call(path, body=None):
+              request = urllib.request.Request(
+                  base + path,
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=180) as response:
+                      return response.status, json.load(response)
+              except urllib.error.HTTPError as error:
+                  return error.code, error.read().decode(errors="replace")[:1500]
+
+
+          window = None
+          status, listing = call("/models")
+          if status == 200:
+              # OpenAI answers {"data": [...]}; Typhoon answers the list itself
+              entries = listing.get("data") if isinstance(listing, dict) else listing
+              served = {}
+              for entry in entries if isinstance(entries, list) else []:
+                  if isinstance(entry, str):
+                      served[entry] = {}
+                  elif isinstance(entry, dict):
+                      served[str(entry.get("id") or entry.get("name") or entry.get("model"))] = entry
+              print("Typhoon models for this key:", ", ".join(sorted(served)) or json.dumps(listing)[:500])
+              if model in served:
+                  window = served[model].get("max_model_len") or served[model].get("context_length")
+              else:
+                  print(f"::warning::{model} is not in that list; the chat call below shows whether it works")
+          else:
+              print(f"::warning::GET /models answered HTTP {status}: {listing}")
+          print("context window:", window or "not reported")
+
+          # Calls shaped like serve.py's: a tool, tool_choice, reasoning_effort
+          # and the output limit the harness will use; then the assistant turn
+          # sent back as returned (serve.py uses model_dump(exclude_none=True))
+          # with the tool's result, as in every step of the harness's loop.
+          tool = {
+              "type": "function",
+              "function": {
+                  "name": "add",
+                  "description": "Add two numbers.",
+                  "parameters": {
+                      "type": "object",
+                      "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                      "required": ["a", "b"],
+                  },
+              },
+          }
+          question = [{"role": "user", "content": "Use the add tool to add 2 and 3, then give the sum."}]
+          effort = "medium"  # harness.py REASONING_EFFORT; the reviewer uses high, proven in earlier runs
+          limit = 8192 if not isinstance(window, int) else max(2048, min(16384, window // 4))
+
+
+          def ask(messages, choice="auto"):
+              body = {
+                  "model": model,
+                  "messages": messages,
+                  "tools": [tool],
+                  "tool_choice": choice,
+                  "max_completion_tokens": limit,
+              }
+              if effort != "off":
+                  body["reasoning_effort"] = effort
+              return call("/chat/completions", body)
+
+
+          def without_none(value):
+              if isinstance(value, dict):
+                  return {k: without_none(v) for k, v in value.items() if v is not None}
+              if isinstance(value, list):
+                  return [without_none(v) for v in value]
+              return value
+
+
+          while True:
+              status, reply = ask(question)
+              said = str(reply).lower()
+              if status == 400 and effort != "off" and "reasoning" in said:
+                  print("The API does not take reasoning_effort, so the harness leaves it out.")
+                  effort = "off"
+              elif status == 400 and limit > 2048 and "token" in said:
+                  print(f"The API refuses {limit} output tokens: {reply}")
+                  limit //= 2
+              else:
+                  break
+          if status != 200:
+              stop(f"A chat call with a tool answered HTTP {status}: {reply}")
+          try:
+              message = reply["choices"][0]["message"]
+          except (KeyError, IndexError, TypeError):
+              stop(f"Unexpected chat answer: {json.dumps(reply)[:800]}")
+          calls = message.get("tool_calls") or []
+          if not calls:
+              print("::warning::The model answered without calling the tool:", (message.get("content") or "")[:300])
+          else:
+              print("tool call:", calls[0]["function"]["name"], calls[0]["function"]["arguments"])
+              results = [
+                  {"role": "tool", "tool_call_id": c.get("id", ""), "content": "5"} for c in calls
+              ]
+              status, reply = ask(question + [without_none(message)] + results)
+              if status != 200:
+                  plain = {
+                      "role": "assistant",
+                      "content": message.get("content") or "",
+                      "tool_calls": [
+                          {"id": c.get("id", ""), "type": "function", "function": c["function"]}
+                          for c in calls
+                      ],
+                  }
+                  plain_status, plain_reply = ask(question + [plain] + results)
+                  stop(
+                      f"Sending the tool result back answered HTTP {status}: {reply} || "
+                      + ("A plain assistant turn works: serve.py has to send that instead."
+                         if plain_status == 200
+                         else f"A plain assistant turn failed too: HTTP {plain_status}: {plain_reply}")
+                  )
+              answer = (reply.get("choices") or [{}])[0].get("message") or {}
+              print("answer after the tool result:", (answer.get("content") or "")[:200])
+
+          # serve.py's wrap-up call near the time limit uses tool_choice none
+          status, reply = ask(question, "none")
+          if status != 200:
+              print(f"::warning::tool_choice none answered HTTP {status}: {reply}")
+
+          # The largest prompt the API takes next to that output limit, when
+          # /models gives no context window; tool results are cut to fit it.
+          if isinstance(window, int):
+              fits = window - limit
+          else:
+              fits = 0
+              filler = "The quick brown fox jumps over the lazy dog. "  # about 10 tokens
+              for size in (6_000, 12_000, 24_000, 48_000, 96_000):
+                  status, reply = call("/chat/completions", {
+                      "model": model,
+                      "messages": [{"role": "user", "content": filler * (size // 10) + "Reply with OK."}],
+                      "max_completion_tokens": limit,
+                  })
+                  if status != 200:
+                      print(f"a prompt of about {size} tokens answered HTTP {status}: {str(reply)[:300]}")
+                      break
+                  fits = (reply.get("usage") or {}).get("prompt_tokens") or size
+                  print(f"a prompt of {fits} tokens fits")
+              if not fits:
+                  stop(f"Even a prompt of about 6000 tokens fails next to {limit} output tokens")
+          result_chars = max(2000, min(20_000, fits // 2))
+
+          # Some APIs cap the messages in one request (Typhoon's at 50); serve.py
+          # folds its oldest steps into a note to stay within MAX_MESSAGES.
+          many = [
+              {"role": "user" if n % 2 == 0 else "assistant", "content": "ok"} for n in range(60)
+          ] + [{"role": "user", "content": "Reply with OK."}]
+          status, reply = call("/chat/completions", {"model": model, "messages": many, "max_completion_tokens": 20})
+          cap = re.search(r"at most (\d+) items", str(reply)) if status != 200 else None
+          max_messages = max(4, int(cap.group(1)) - 2) if cap else 0
+          if status != 200 and not cap:
+              print(f"::warning::61 messages answered HTTP {status}: {str(reply)[:300]}")
+          print("message limit:", cap.group(1) if cap else "none up to 61")
+          print(
+              f"MAX_OUTPUT_TOKENS={limit} REASONING_EFFORT={effort}"
+              f" RESULT_CHARS={result_chars} MAX_MESSAGES={max_messages}"
+          )
+
+          path = Path("entry/submission.yaml")
+          text, count = re.subn(
+              r"(?m)^model_api:.*$",
+              "# TEST ONLY, switched by the PLE run workflow: never submit this\n"
+              f"model_api: openai-compatible/{model}\nmodel_base_url: {base}",
+              path.read_text(),
+          )
+          if count != 1 or re.search(r"(?m)^env:", text):
+              stop("submission.yaml changed shape: update this step of the workflow")
+          path.write_text(
+              text.rstrip("\n")
+              + f'\nenv:\n  MAX_OUTPUT_TOKENS: "{limit}"\n  REASONING_EFFORT: "{effort}"\n'
+              + f'  RESULT_CHARS: "{result_chars}"\n  MAX_MESSAGES: "{max_messages}"\n'
+              + f'  TIME_CAP_SEC: "{os.environ["RUN_TIME_CAP_SEC"]}"\n  TRACE: "1"\n'
+          )
+          PY
+          git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \
+            commit -qam "TEST ONLY: run with Typhoon, never submit this"
+          git -C entry show --stat --format='%h %s' HEAD
+          (cd ple && uv run python -m kit validate ../entry)
+
+      # Preflight: what Google AI Studio's free tier allows for Gemma 4 26B (the
+      # declared competition model) and whether Gemini 3.8 Flash answers as a
+      # judge. About 10 requests; nothing here calls the harness.
+      - name: Check Google AI Studio capacity (preflight)
+        if: env.MODE == 'preflight'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY_GEMMA || secrets.GEMINI_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          key = os.environ["GEMINI_API_KEY"]
+          base = "https://generativelanguage.googleapis.com/v1beta"
+          import re
+
+          # the declared model's AI Studio id, and the judge (the same model)
+          GEMMA = re.search(r"(?m)^\s*model:\s*gemini/(\S+)", open("entry/tools/aistudio_proxy.yaml").read()).group(1)
+          JUDGE = GEMMA
+
+
+          def call(method, path, body=None, openai=False):
+              headers = {"Content-Type": "application/json"}
+              if openai:
+                  headers["Authorization"] = f"Bearer {key}"
+              else:
+                  headers["x-goog-api-key"] = key
+              request = urllib.request.Request(
+                  f"{base}/openai/{path}" if openai else f"{base}/{path}",
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers=headers,
+                  method=method,
+              )
+              began = time.monotonic()
+              try:
+                  with urllib.request.urlopen(request, timeout=300) as response:
+                      return response.status, json.load(response), time.monotonic() - began
+              except urllib.error.HTTPError as error:
+                  text = error.read().decode(errors="replace")
+                  try:
+                      return error.code, json.loads(text), time.monotonic() - began
+                  except ValueError:
+                      return error.code, text[:300], time.monotonic() - began
+
+
+          def quota(reply):
+              """The quota ids, values and retry delay that a Google API error names."""
+              if isinstance(reply, list) and reply:
+                  reply = reply[0]
+              error = reply.get("error", {}) if isinstance(reply, dict) else {}
+              found = []
+              for detail in error.get("details", []):
+                  for violation in detail.get("violations", []):
+                      if "quotaId" in violation:
+                          found.append(f'{violation["quotaId"]}={violation.get("quotaValue")}')
+                  if "retryDelay" in detail:
+                      found.append(f'retry after {detail["retryDelay"]}')
+              return "; ".join(found) or str(error.get("message", reply))[:300]
+
+
+          for name in (GEMMA, JUDGE):
+              status, info, _ = call("GET", f"models/{name}")
+              limits = f": input {info.get('inputTokenLimit')}, output {info.get('outputTokenLimit')} tokens" if status == 200 else ""
+              print(f"{name}: HTTP {status}{limits}")
+
+          filler = "The quick brown fox jumps over the lazy dog. "  # about 10 tokens
+
+
+          def ask(tokens):
+              return call("POST", f"models/{GEMMA}:generateContent", {
+                  "contents": [{"role": "user", "parts": [{"text": filler * (tokens // 10) + "Reply with OK."}]}],
+                  "generationConfig": {"maxOutputTokens": 16},
+              })
+
+
+          refused = False
+          for tokens in (1_000, 8_000, 30_000):
+              status, reply, sec = ask(tokens)
+              if status == 200:
+                  counted = (reply.get("usageMetadata") or {}).get("promptTokenCount")
+                  print(f"gemma, about {tokens} tokens: HTTP 200 in {sec:.1f} s ({counted} counted)")
+              else:
+                  print(f"gemma, about {tokens} tokens: HTTP {status} in {sec:.1f} s: {quota(reply)}")
+                  refused = True
+                  break
+          if not refused:
+              began = time.monotonic()
+              for n in range(1, 6):
+                  status, reply, sec = ask(20_000)
+                  note = "" if status == 200 else f": {quota(reply)}"
+                  print(f"gemma burst {n} of 5, about 20000 tokens: HTTP {status} in {sec:.1f} s,"
+                        f" {time.monotonic() - began:.0f} s into the burst{note}")
+                  if status != 200:
+                      break
+
+          status, reply, sec = call("POST", "chat/completions", {
+              "model": JUDGE,
+              "messages": [{"role": "user", "content": "Reply with OK."}],
+              "max_tokens": 5,
+          }, openai=True)
+          note = "" if status == 200 else f": {quota(reply)}"
+          print(f"judge {JUDGE} through the OpenAI-compatible endpoint: HTTP {status} in {sec:.1f} s{note}")
+          PY
+
+      - name: Make this run a no-model preflight
+        if: env.MODE == 'preflight'
+        run: |
+          grep -q '^env:' entry/submission.yaml || { echo "::error::The Typhoon switch did not run"; exit 1; }
+          printf '  PREFLIGHT_NOOP: "1"\n' >> entry/submission.yaml
+          git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \
+            commit -qam "PREFLIGHT ONLY: the harness calls no model"
+          tail -n 8 entry/submission.yaml
+
+      - name: Verify the Google API model ID
+        if: env.MODEL_CHOICE == 'aistudio'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY_GEMMA || secrets.GEMINI_API_KEY }}
+        run: |
+          id=$(sed -n 's#^ *model: gemini/##p' entry/tools/aistudio_proxy.yaml | head -n 1)
+          curl -sf -H "x-goog-api-key: $GEMINI_API_KEY" \
+            "https://generativelanguage.googleapis.com/v1beta/models/$id" \
+            | python3 -c 'import json, sys; m = json.load(sys.stdin); assert m["name"] == "models/" + sys.argv[1]; print(m["name"], m.get("inputTokenLimit"))' "$id"
+
+      - name: Start the model proxy (Google AI Studio)
+        if: env.MODEL_CHOICE == 'aistudio'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY_GEMMA || secrets.GEMINI_API_KEY }}
+        run: |
+          key=$(openssl rand -hex 24)
+          echo "::add-mask::$key"
+          {
+            echo "MODEL_PROXY_KEY=$key"
+            echo "MODEL_PROXY_URL=http://localhost:4000"
+            if [ "$JUDGE_OPUS" = 1 ]; then
+              # the leaderboard's judge model, called on OpenRouter directly, as
+              # for gpt-oss (cycle AF-PLE-C05: one judge for every model)
+              echo "JUDGE_BASE_URL=https://openrouter.ai/api/v1"
+              echo "JUDGE_MODEL=anthropic/claude-opus-5.5"
+            else
+              # the judge: the declared model through its -judge alias, as on
+              # the kit's proxy (not the leaderboard's judge, Claude Opus 5.5)
+              echo "JUDGE_MODEL=$(sed -n 's#^model_api: google-cloud/##p' entry/submission.yaml)"
+            fi
+          } >> "$GITHUB_ENV"
+          MODEL_PROXY_KEY="$key" nohup uv run --no-project --python 3.11 \
+            --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config entry/tools/aistudio_proxy.yaml --host 0.0.0.0 --port 4000 \
+            > proxy.log 2>&1 &
+          for _ in $(seq 60); do
+            curl -sf http://localhost:4000/health/liveliness > /dev/null && break
+            sleep 5
+          done
+          curl -sf http://localhost:4000/health/liveliness
+
+      # The run-ple-apiprobe label: three questions the harness design needs
+      # answered before coding (fix strategy v3, 2026-12-18), asked through the
+      # same LiteLLM proxy the dev runs use: Q1 a user message right after tool
+      # results, Q2 a forced function tool_choice with reasoning on, Q3 how a
+      # streamed tool call arrives (whole or in pieces) and when. No tasks run.
+      - name: Probe the model API for the harness design (probe mode)
+        if: env.MODE == 'probe' && env.MODEL_CHOICE == 'aistudio'
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          url = os.environ["MODEL_PROXY_URL"].rstrip("/") + "/v1/chat/completions"
+          key = os.environ["MODEL_PROXY_KEY"]
+          model = next(line.split(":", 1)[1].strip().split("/", 1)[1]
+                       for line in open("entry/submission.yaml") if line.startswith("model_api:"))
+          add = {"type": "function", "function": {
+              "name": "add", "description": "Add two numbers.",
+              "parameters": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                             "required": ["a", "b"]}}}
+          write = {"type": "function", "function": {
+              "name": "write_file", "description": "Write text to a file.",
+              "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                             "required": ["path", "content"]}}}
+          base = {"model": model, "reasoning_effort": "medium", "max_completion_tokens": 4096}
+          lines = [f"model: {model}"]
+
+
+          def post(body, stream=False):
+            req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers={
+                "Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+            t0 = time.monotonic()
+            try:
+              resp = urllib.request.urlopen(req, timeout=240)
+            except urllib.error.HTTPError as exc:
+              return exc.code, exc.read().decode(errors="replace")[:500], time.monotonic() - t0
+            except Exception as exc:  # pylint: disable=broad-except
+              return None, repr(exc)[:500], time.monotonic() - t0
+            if not stream:
+              return resp.status, json.loads(resp.read()), time.monotonic() - t0
+            events = []
+            for raw in resp:
+              line = raw.decode(errors="replace").strip()
+              if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                continue
+              try:
+                events.append((time.monotonic() - t0, json.loads(line[5:].strip())))
+              except ValueError:
+                pass
+            return resp.status, events, time.monotonic() - t0
+
+
+          def clean(value):
+            if isinstance(value, dict):
+              return {k: clean(v) for k, v in value.items() if v is not None}
+            if isinstance(value, list):
+              return [clean(v) for v in value]
+            return value
+
+
+          def r1(value):
+            return "-" if value is None else f"{value:.1f}"
+
+
+          try:
+            ask = [{"role": "user", "content": "Use the add tool to add 2 and 3."}]
+            status, reply, sec = post({**base, "messages": ask, "tools": [add], "tool_choice": "auto"})
+            q1 = f"setup call HTTP {status}: {str(reply)[:300]}"
+            if status == 200 and reply["choices"][0]["message"].get("tool_calls"):
+              turn = clean(reply["choices"][0]["message"])
+              results = [{"role": "tool", "tool_call_id": c["id"], "content": "5"} for c in turn["tool_calls"]]
+              nudge = {"role": "user", "content": "[harness] Reply with the word READY and the sum."}
+              status, reply, sec = post({**base, "messages": ask + [turn] + results + [nudge],
+                                         "tools": [add], "tool_choice": "auto"})
+              said = reply["choices"][0]["message"].get("content") if status == 200 else reply
+              q1 = f"HTTP {status} in {r1(sec)} s: {str(said)[:200]}"
+            lines.append(f"PROBE Q1 user message right after tool results: {q1}")
+
+            capital = [{"role": "user", "content": "What is the capital of France?"}]
+            for label, choice in (("Q2 forced function add", {"type": "function", "function": {"name": "add"}}),
+                                  ("Q2b tool_choice required", "required")):
+              status, reply, sec = post({**base, "messages": capital, "tools": [add], "tool_choice": choice})
+              if status == 200:
+                message = reply["choices"][0]["message"]
+                names = [c["function"]["name"] for c in message.get("tool_calls") or []]
+                q2 = f"HTTP 200 in {r1(sec)} s, tool calls {names or 'none'}, text {str(message.get('content'))[:100]!r}"
+              else:
+                q2 = f"HTTP {status}: {str(reply)[:300]}"
+              lines.append(f"PROBE {label} (reasoning medium): {q2}")
+
+            poem = [{"role": "user", "content": "Use write_file to save a 40-line poem about bridges to poem.txt."}]
+            status, events, sec = post({**base, "messages": poem, "tools": [write], "tool_choice": "auto",
+                                        "stream": True, "stream_options": {"include_usage": True}}, stream=True)
+            if status == 200:
+              def deltas(chunk):
+                return (chunk.get("choices") or [{}])[0].get("delta") or {}
+              tool = [(t, c) for t, c in events if deltas(c).get("tool_calls")]
+              chars = sum(len((tc.get("function") or {}).get("arguments") or "")
+                          for _, c in tool for tc in deltas(c)["tool_calls"])
+              pieces = sum(1 for _, c in tool for tc in deltas(c)["tool_calls"]
+                           if (tc.get("function") or {}).get("arguments"))
+              text = sum(1 for _, c in events if deltas(c).get("content"))
+              q3 = (f"HTTP 200 in {r1(sec)} s; {len(events)} chunks, first at {r1(events[0][0] if events else None)} s;"
+                    f" tool-call chunks {len(tool)} carrying arguments in {pieces} pieces ({chars} chars),"
+                    f" first at {r1(tool[0][0] if tool else None)} s, last at {r1(tool[-1][0] if tool else None)} s;"
+                    f" text chunks {text}")
+            else:
+              q3 = f"HTTP {status}: {str(events)[:300]}"
+            lines.append(f"PROBE Q3 streamed write_file call: {q3}")
+          except Exception as exc:  # pylint: disable=broad-except
+            lines.append(f"PROBE stopped early: {exc!r}"[:500])
+          print("\n".join(lines))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+            summary.write("### Model API probe\n\n" + "\n".join(f"- {line}" for line in lines) + "\n")
+          PY
+
+      - name: Start the model proxy (OpenRouter or NVIDIA)
+        if: env.MODEL_CHOICE == 'gpt-oss' || env.MODEL_CHOICE == 'nvidia'
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+        run: |
+          key=$(openssl rand -hex 24)
+          echo "::add-mask::$key"
+          {
+            echo "MODEL_PROXY_KEY=$key"
+            echo "MODEL_PROXY_URL=http://localhost:4000"
+            if [ "$MODEL_CHOICE" = gpt-oss ]; then
+              # the leaderboard's judge model, called on OpenRouter directly
+              echo "JUDGE_BASE_URL=https://openrouter.ai/api/v1"
+              echo "JUDGE_MODEL=anthropic/claude-opus-5.5"
+            else
+              # NVIDIA's catalog has no Claude: gpt-oss-120b judges, through the
+              # proxy's gpt-oss-120b-judge alias (not the leaderboard's judge)
+              echo "JUDGE_MODEL=gpt-oss-120b"
+            fi
+          } >> "$GITHUB_ENV"
+          config=entry/tools/openrouter_proxy.yaml
+          [ "$MODEL_CHOICE" = nvidia ] && config=entry/tools/nvidia_proxy.yaml
+          MODEL_PROXY_KEY="$key" nohup uv run --no-project --python 3.11 \
+            --with 'litellm[proxy]==1.90.0' litellm \
+            --config "$config" --host 0.0.0.0 --port 4000 \
+            > proxy.log 2>&1 &
+          for _ in $(seq 60); do
+            curl -sf http://localhost:4000/health/liveliness > /dev/null && break
+            sleep 5
+          done
+          curl -sf http://localhost:4000/health/liveliness
+
+      - name: kit check
+        if: env.MODE == 'check'
+        working-directory: ple
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_API_KEY: ${{ env.MODEL_CHOICE == 'typhoon' && secrets.TYPHOON_API_KEY_1 || '' }}
+        # --cancel-test: the kit cancels a task after 45 s, and the harness must
+        # still send done (fix_strategy_v3 D3-A2b). The run-ple-check label.
+        run: uv run python -m kit check --cancel-test ../entry
+
+      # Judges: Claude Opus 5.5 on OpenRouter with gpt-oss, and with aistudio when
+      # the judge input is opus (else Gemini 3.8 Flash); gpt-oss-120b itself
+      # through the proxy with nvidia (no Claude there); with Typhoon, Typhoon
+      # itself (eval/run.py falls back to the entry's own model when no JUDGE_*
+      # or MODEL_PROXY_* is set). The step passes when every task was graded:
+      # eval/run.py also exits 1 when an exported deliverable would score 0,
+      # which is an outcome of the run, not a failure of it.
+      - name: Run the dev tasks
+        if: env.MODE == 'dev'
+        timeout-minutes: 330
+        working-directory: ple
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_API_KEY: ${{ env.MODEL_CHOICE == 'typhoon' && secrets.TYPHOON_API_KEY_1 || '' }}
+          JUDGE_API_KEY: ${{ (env.MODEL_CHOICE == 'gpt-oss' || env.JUDGE_OPUS == '1') && secrets.OPENROUTER_API_KEY || '' }}
+        run: |
+          ( while true; do
+              printf '%s %s %s %s\n' "$(date -u +%s)" "$(free -m | awk '/Mem:/{print $3}')" \
+                "$(free -m | awk '/Swap:/{print $3}')" "$(df -BM --output=used / | tail -n 1 | tr -dc 0-9)"
+              sleep 10
+            done ) > "$RUNNER_TEMP/resources.log" &
+          sampler=$!
+          status=0
+          uv run python eval/run.py ../entry --tasks "$TASKS" --trials 1 --attempts 1 || status=$?
+          kill "$sampler"
+          python3 - "$RUNNER_TEMP/resources.log" <<'PY'
+          import sys
+
+          rows = [list(map(int, line.split())) for line in open(sys.argv[1]) if len(line.split()) == 4]
+          start = rows[0][0]
+          print(f"samples: {len(rows)} over {(rows[-1][0] - start) / 60:.0f} min")
+          for name, column in (("RAM used", 1), ("swap used", 2), ("disk used", 3)):
+              peak = max(rows, key=lambda row: row[column])
+              print(f"peak {name}: {peak[column]} MiB at minute {(peak[0] - start) / 60:.1f}")
+          PY
+          python3 - "$(ls -td runs/*/ | head -n 1)results.json" "$status" <<'PY'
+          import json
+          import sys
+
+          result = json.load(open(sys.argv[1]))
+          print(f"eval/run.py exit status {sys.argv[2]}; every task graded: {result['complete']};"
+                f" judge: {result.get('judge_model')}; dataset commit: {result.get('tasks_revision') or 'not recorded'}")
+          if not result["complete"]:
+              print(f"::error::not graded: {', '.join(result['unmeasured'])}")
+              raise SystemExit(1)
+          PY
+
+      # This run's spend on the harness's model calls, from the trace while it
+      # is still on the runner: token counts only, nothing of the tasks. The
+      # judge's calls are not in the trace.
+      - name: Estimate the model spend from the trace
+        if: always() && env.MODE == 'dev'
+        working-directory: ple
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+
+          # US$ per million tokens: prompt, cached prompt, completion (thinking included)
+          PRICES = {
+              "aistudio": (0.75, 0.075, 3.75),  # Gemini 3.8 Flash on AI Studio, through 2026-12-31
+              "gpt-oss": (0.09, 0.09, 0.36),  # gpt-oss-120b on OpenRouter
+          }
+          price = PRICES.get(os.environ["MODEL_CHOICE"])
+          runs = sorted(glob.glob("runs/*/"), key=os.path.getmtime)
+          totals = [0, 0, 0]
+
+
+          def cost(p, c, o):
+              return ((p - c) * price[0] + c * price[1] + o * price[2]) / 1e6
+
+
+          logs = glob.glob(runs[-1] + "**/agent/serve.log", recursive=True) if runs else []
+          # a task's artifacts can hold a copy of its agent logs: count each run once
+          for log in sorted(q for q in logs if "/artifacts/" not in q[len(runs[-1]):]):
+              task = log.split("/agent/")[0].rsplit("/", 1)[-1].rsplit("__", 1)[0]
+              p = c = o = 0
+              for line in open(log, errors="replace"):
+                  if not line.startswith("TRACE "):
+                      continue
+                  try:
+                      event = json.loads(line[6:])
+                  except ValueError:
+                      continue
+                  if event.get("ev") == "call":
+                      p += event.get("prompt_tokens") or 0
+                      c += event.get("cached_tokens") or 0
+                      o += event.get("completion_tokens") or 0
+              totals = [totals[0] + p, totals[1] + c, totals[2] + o]
+              note = f", about US${cost(p, c, o):.3f}" if price else ""
+              print(f"{task}: {p} prompt tokens ({c} cached), {o} completion tokens{note}")
+          if price:
+              print(f"model spend estimate for the harness's calls: US${cost(*totals):.3f}")
+          PY
+
+      # Builds and starts each task (MCP apps included) with a harness that calls
+      # no model, and records peak RAM, swap and disk use every 10 s.
+      - name: Run the capacity preflight
+        if: env.MODE == 'preflight'
+        timeout-minutes: 120
+        working-directory: ple
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_API_KEY: ${{ secrets.TYPHOON_API_KEY_1 }}
+        run: |
+          echo "cpus $(nproc); $(free -m | awk '/Mem:/{print "RAM " $2 " MiB"}'); $(free -m | awk '/Swap:/{print "swap " $2 " MiB"}'); disk free $(df -BG --output=avail / | tail -n 1 | tr -d ' ')"
+          ( while true; do
+              printf '%s %s %s %s\n' "$(date -u +%s)" "$(free -m | awk '/Mem:/{print $3}')" \
+                "$(free -m | awk '/Swap:/{print $3}')" "$(df -BM --output=used / | tail -n 1 | tr -dc 0-9)"
+              sleep 10
+            done ) > "$RUNNER_TEMP/resources.log" &
+          sampler=$!
+          status=0
+          uv run python eval/run.py ../entry --tasks "$TASKS" --trials 1 --attempts 1 || status=$?
+          kill "$sampler"
+          python3 - "$RUNNER_TEMP/resources.log" <<'PY'
+          import sys
+
+          rows = [list(map(int, line.split())) for line in open(sys.argv[1]) if len(line.split()) == 4]
+          start = rows[0][0]
+          print(f"samples: {len(rows)} over {(rows[-1][0] - start) / 60:.0f} min")
+          for name, column in (("RAM used", 1), ("swap used", 2), ("disk used", 3)):
+              peak = max(rows, key=lambda row: row[column])
+              print(f"peak {name}: {peak[column]} MiB at minute {(peak[0] - start) / 60:.1f}")
+          PY
+          docker system df
+          # eval/run.py also exits 1 when the exported artifacts would score 0,
+          # which a harness that does no work always causes. The preflight
+          # passes when every task was built, started and graded.
+          python3 - "$(ls -td runs/*/ | head -n 1)results.json" "$status" <<'PY'
+          import json
+          import sys
+
+          result = json.load(open(sys.argv[1]))
+          print(f"eval/run.py exit status {sys.argv[2]}; every task graded: {result['complete']};"
+                f" dataset commit: {result.get('tasks_revision') or 'not recorded'}")
+          if not result["complete"]:
+              print(f"::error::not graded: {', '.join(result['unmeasured'])}")
+              raise SystemExit(1)
+          PY
+
+      - name: Remove secrets from the files to upload
+        id: redact
+        if: always() && !cancelled()
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY_GEMMA || secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY_OLD: ${{ secrets.GEMINI_API_KEY }}
+          TYPHOON_API_KEY_1: ${{ secrets.TYPHOON_API_KEY_1 }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          keys = ("GEMINI_API_KEY", "GEMINI_API_KEY_OLD", "TYPHOON_API_KEY_1", "OPENROUTER_API_KEY",
+                  "NVIDIA_API_KEY", "HF_TOKEN", "MODEL_PROXY_KEY")
+          secrets = [os.environ[key].encode() for key in keys if os.environ.get(key)]
+
+          def fail_walk(error):
+              raise error
+
+          def files_to_scrub(root):
+              if root.is_symlink():
+                  raise ValueError("Refusing to upload a symbolic link")
+              if root.is_file():
+                  yield root
+              elif root.is_dir():
+                  for directory, subdirs, files in os.walk(root, onerror=fail_walk):
+                      directory = Path(directory)
+                      if any((directory / name).is_symlink() for name in subdirs + files):
+                          raise ValueError("Refusing to upload a symbolic link")
+                      yield from (directory / name for name in files)
+
+          changed = 0
+          for root in map(Path, ("ple/runs", "entry/artifacts", "proxy.log")):
+              for path in files_to_scrub(root):
+                  if not path.is_file():
+                      raise ValueError("Refusing to upload a non-regular file")
+                  data = path.read_bytes()
+                  clean = data
+                  for secret in secrets:
+                      clean = clean.replace(secret, b"[REDACTED]")
+                  if clean != data:
+                      path.write_bytes(clean)
+                      changed += 1
+          print(f"files with a secret removed: {changed}")
+          PY
+
+      # Only the harness's own error lines, read after the secrets were removed:
+      # the uploaded results cannot be read from every device.
+      - name: Show why the harness stopped
+        if: always() && !cancelled() && env.MODE == 'dev' && steps.redact.outcome == 'success'
+        run: |
+          find ple/runs -path '*/agent/*' -type f \( -name serve.log -o -name '*.txt' \) | sort | while read -r log; do
+            lines=$(grep -E '^harness error: |model call failed' "$log" | tail -n 3 | cut -c1-500)
+            if [ -n "$lines" ]; then
+              echo "== ${log#ple/runs/}"
+              printf '%s\n' "$lines"
+            fi
+          done
+
+      # The trajectory leaves the runner only encrypted: AES-256 with a random
+      # passphrase that is itself encrypted to tools/trace_public_key.txt, whose
+      # private half stays with the reviewer. It is printed to this log for the
+      # reviewer and uploaded as the run's only result.
+      - name: Export the trajectory (encrypted)
+        if: always() && !cancelled() && steps.redact.outcome == 'success' && env.MODE != 'check'
+        run: |
+          run=$(ls -td ple/runs/*/ 2>/dev/null | head -n 1)
+          test -n "$run" || { echo "no run folder to export"; exit 0; }
+          stage="$RUNNER_TEMP/stage" bundle="$RUNNER_TEMP/bundle"
+          rm -rf "$stage" "$bundle" && mkdir -p "$stage/run" "$bundle"
+          # the run's artifacts in full (the kit's own limit is 95 MiB a file), so that they can be
+          # imported into the entry with `kit artifacts --from`; logs and grader files up to 5 MB
+          (cd "$run" && find . -type f \( \( -path './artifacts/*' -size -95M \) -o \( -size -5M \( -name results.json \
+            -o -name export.json -o -name result.json -o -path '*/agent/*' -o -path '*/verifier/*' \) \) \) -print0 \
+            | xargs -0 -r cp --parents -t "$stage/run")
+          echo "artifact files left out (95 MiB or more): $(cd "$run" && find . -path './artifacts/*' -type f -size +95M | wc -l)"
+          for f in proxy.log "$RUNNER_TEMP/resources.log"; do if [ -f "$f" ]; then cp "$f" "$stage/"; fi; done
+          tar -czf "$RUNNER_TEMP/trace.tgz" -C "$stage" .
+          size=$(stat -c%s "$RUNNER_TEMP/trace.tgz")
+          digest=$(sha256sum "$RUNNER_TEMP/trace.tgz" | cut -c1-64)
+          echo "files: $(find "$stage" -type f | wc -l); bundle: $size bytes"
+          TRACE_PASS=$(openssl rand -hex 32)
+          export TRACE_PASS
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:TRACE_PASS \
+            -in "$RUNNER_TEMP/trace.tgz" -out "$bundle/trajectory.tgz.enc"
+          printf '%s' "$TRACE_PASS" | openssl pkeyutl -encrypt -pubin -inkey entry/tools/trace_public_key.txt \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -out "$bundle/trajectory.key.enc"
+          echo "$digest" > "$bundle/trajectory.sha256"
+          echo "TRACE-BUNDLE-BEGIN $digest $size"
+          echo "TRACE-KEY $(base64 -w0 "$bundle/trajectory.key.enc")"
+          base64 -w0 "$bundle/trajectory.tgz.enc" | fold -w 3000 | sed 's/^/TRACE-DATA /'
+          echo
+          echo "TRACE-BUNDLE-END"
+          rm -rf "$stage" "$RUNNER_TEMP/trace.tgz"
+
+      - name: Report the OpenRouter spend
+        if: always() && (env.MODEL_CHOICE == 'gpt-oss' || env.JUDGE_OPUS == '1') && env.OPENROUTER_USAGE_BEFORE != ''
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          sleep 15
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          request = urllib.request.Request(
+              "https://openrouter.ai/api/v1/key",
+              headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+          )
+          with urllib.request.urlopen(request, timeout=60) as response:
+              data = json.load(response)["data"]
+          before = float(os.environ["OPENROUTER_USAGE_BEFORE"])
+          print(f"OpenRouter spend this run: US${data['usage'] - before:.4f}"
+                f" (usage US${before:.4f} -> US${data['usage']:.4f}; remaining {data['limit_remaining']})")
+          PY
+
+      - name: Upload the encrypted results
+        if: always() && !cancelled() && steps.redact.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-${{ env.MODE }}${{ env.BATCH != '' && format('-all-batch{0}', env.BATCH) || '' }}-${{ env.MODEL_CHOICE == 'typhoon' && 'typhoon-test-only' || env.MODEL_CHOICE }}-${{ github.run_number }}-encrypted
+          path: ${{ runner.temp }}/bundle/
+          if-no-files-found: ignore
+          retention-days: 90
