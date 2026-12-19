@@ -154,6 +154,8 @@ async def test_v4_reviewer_fails():
            and reviews[0]["result"].endswith("self-check sent")
            and reviews[-1]["result"].startswith("skipped") and final == "Done, checked again.",
            f"V4 a reviewer that gives {what}: one fixed self-check instead, then the end")
+    expect("extract_s" in reviews[0] and "chars" in reviews[0],
+           f"V4b a reviewer that gives {what}: extract_s and chars stay in the review trace")
 
 
 async def test_v5_filter():

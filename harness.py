@@ -51,9 +51,11 @@ MODEL = os.environ.get("MODEL_NAME", "")
 # overrides it.
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 # Set explicitly: the gateway's default is the model's highest level, which costs
-# the most. The fresh-context reviewer uses REVIEW_EFFORT.
+# the most. The fresh-context reviewer uses REVIEW_EFFORT (quick level: REVIEW_QUICK_EFFORT).
 EFFORT = os.environ.get("REASONING_EFFORT") or "medium"
 REVIEW_EFFORT = os.environ.get("REVIEW_EFFORT") or "high"
+# The quick review's reviewer call: a lower level, since "high" timed out (95 s).
+REVIEW_QUICK_EFFORT = os.environ.get("REVIEW_QUICK_EFFORT") or "medium"
 # The review after an early answer (designs/reviewer_plan_v3.md, quick level).
 # REVIEW_MODE: full (the full level falls back to quick until it exists),
 # quick, self (a fixed self-check message, no model call) or off.
@@ -401,7 +403,7 @@ EXTRACT_PY = r'''
 import html, io, json, os, re, signal, subprocess, sys, tarfile, zipfile
 from xml.etree import ElementTree as ET
 
-PER_FILE, TOTAL, MEMBER_MAX, BIG = 40000, 200000, 20 * 1024 * 1024, 50 * 1024 * 1024
+PER_FILE, TOTAL, MEMBER_MAX, BIG = 40000, 100000, 20 * 1024 * 1024, 50 * 1024 * 1024
 PER_FILE_SEC, LONG = 8, 80000  # seconds per file; text past LONG is not read
 TEXT = (".md", ".txt", ".csv", ".tsv", ".json", ".geojson", ".xml", ".html", ".htm", ".yaml", ".yml",
         ".py", ".tex", ".log", ".ini", ".cfg", ".toml", ".svg")
@@ -1927,7 +1929,13 @@ class Agent:
     if budget < REVIEW_CALL_MIN_SEC:
       info["result"] = "failed: no time left for the reviewer call"
       return None, info
-    text = await self.review_call(REVIEW_SYSTEM, self.review_prompt(texts, names), budget)
+    try:
+      text = await self.review_call(REVIEW_SYSTEM, self.review_prompt(texts, names), budget)
+    except Exception as exc:  # pylint: disable=broad-except
+      forge.stop_if_cancelled(self.session, exc)
+      # keep extract_s and chars in the trace; review() then sends the self-check
+      info["result"] = f"failed: {type(exc).__name__}: {clipped(str(exc), 200)}"
+      return None, info
     findings = parse_findings(text)
     if findings is None:
       info.update(result="failed: the reviewer's answer is not JSON", answer=clipped(text, 300))
@@ -1981,7 +1989,7 @@ class Agent:
   async def review_call(self, system: str, prompt: str, budget: float) -> str:
     """One model call without tools; stops at the budget or a kit cancel."""
     began = time.monotonic()
-    effort = {"reasoning_effort": REVIEW_EFFORT} if self.effort else {}
+    effort = {"reasoning_effort": REVIEW_QUICK_EFFORT} if self.effort else {}
     call = asyncio.ensure_future(client.chat.completions.create(
         model=MODEL,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],

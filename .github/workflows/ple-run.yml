@@ -455,14 +455,22 @@ jobs:
           PY
 
   run:
-    name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || github.event.label.name == 'run-ple-check' && 'check' || 'dev') }} (${{ inputs.model || 'auto' }})
+    name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || github.event.label.name == 'run-ple-check' && 'check' || 'dev') }}${{ matrix.batch != '' && format(' all-batch {0}{1}', matrix.batch, github.event.label.name == 'run-ple-all-check' && ' (check)' || '') || '' }} (${{ inputs.model || 'auto' }})
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-      contains(fromJSON('["run-ple-dev", "run-ple-preflight", "run-ple-smoke", "run-ple-apiprobe", "run-ple-check"]'), github.event.label.name) &&
+      contains(fromJSON('["run-ple-dev", "run-ple-preflight", "run-ple-smoke", "run-ple-apiprobe", "run-ple-check", "run-ple-all", "run-ple-all-check"]'), github.event.label.name) &&
       github.event.pull_request.head.repo.full_name == github.repository)
+    # run-ple-all and run-ple-all-check fan out into 10 batches of at most 3
+    # dev tasks (the 29 dev tasks); every other trigger is one entry with no
+    # batch. The batches get their own concurrency group each, so GitHub does
+    # not cancel pending ones; the other modes keep the group ple-live-run.
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(startsWith(github.event.label.name, 'run-ple-all') && '{"include":[{"batch":"01","tasks":"backfeed-energization-reply,cooling-water-flush-plan,data-center-site-model"},{"batch":"02","tasks":"data-hall-device-takeoff,data-hall-mep-routing,data-hall-mep-routing-offset"},{"batch":"03","tasks":"division-26-specifications,emergency-spillway-check,engineers-estimate-check"},{"batch":"04","tasks":"eor-review-corrections,fill-compaction-acceptance,fire-solve-convergence"},{"batch":"05","tasks":"fire-test-validation-memo,footing-settlement-verification,foundation-strategy"},{"batch":"06","tasks":"frame-extension-method,heat-rejection-life-cycle-cost,landscape-sheet-revision"},{"batch":"07","tasks":"les-mesh-resolution,lv-cable-sizing,mv-conveyance-study"},{"batch":"08","tasks":"permission-to-operate-memo,pre-application-capacity-response,roof-deck-design"},{"batch":"09","tasks":"seismic-diaphragm-shear,shoring-design-verification,solar-supplemental-review"},{"batch":"10","tasks":"solar-witness-test-package,wind-diaphragm-shear"}]}' || '{"include":[{"batch":"","tasks":""}]}') }}
     concurrency:
-      group: ple-live-run
+      group: ple-live-run${{ matrix.batch != '' && format('-all-{0}-{1}', github.run_id, matrix.batch) || '' }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 355
@@ -470,8 +478,10 @@ jobs:
       # Labels: run-ple-dev starts the cycle's dev run, run-ple-preflight a
       # capacity preflight, run-ple-smoke a 5-minute pipeline check on
       # roof-deck-design (not a cycle task).
-      MODE: ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || github.event.label.name == 'run-ple-check' && 'check' || 'dev') }}
-      TASKS: ${{ inputs.tasks || (github.event.label.name == 'run-ple-smoke' && 'roof-deck-design' || 'seismic-diaphragm-shear,footing-settlement-verification') }}
+      MODE: ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || github.event.label.name == 'run-ple-check' && 'check' || github.event.label.name == 'run-ple-all-check' && 'preflight' || 'dev') }}
+      # run-ple-all-check: the batch's tasks through the no-model preflight
+      BATCH: ${{ matrix.batch }}
+      TASKS: ${{ matrix.tasks || inputs.tasks || (github.event.label.name == 'run-ple-smoke' && 'roof-deck-design' || 'seismic-diaphragm-shear,footing-settlement-verification') }}
       # A run started by a label picks the model like the input's "auto": the
       # first step writes the choice to MODEL_CHOICE for the later steps.
       MODEL_INPUT: ${{ inputs.model || 'auto' }}
@@ -481,13 +491,15 @@ jobs:
       # smoke check). Cycle AF-PLE-C01 sizes it to the owner's US$10 credit: on
       # Gemini 3.8 Flash each call resends the whole stage so far, so a task
       # costs about US$2.5 at 20 minutes but about US$15-19 at 1 hour.
-      RUN_TIME_CAP_SEC: ${{ github.event.label.name == 'run-ple-smoke' && '300' || '1200' }}
+      # run-ple-all batches: the competition's 3600 s per task
+      RUN_TIME_CAP_SEC: ${{ github.event.label.name == 'run-ple-smoke' && '300' || startsWith(github.event.label.name, 'run-ple-all') && '3600' || '1200' }}
       # Waits for the model API's throttles (OpenRouter's in-flight budget, rate
       # limits) do not count against that hour, for up to this long in all.
       RUN_PAUSE_MAX_SEC: ${{ github.event.label.name == 'run-ple-smoke' && '600' || '3600' }}
     steps:
       - name: Pick the model and check that the secrets are set
         env:
+          ALL_LABEL: ${{ startsWith(github.event.label.name, 'run-ple-all') }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY_GEMMA || secrets.GEMINI_API_KEY }}
           GEMINI_API_KEY_GEMMA: ${{ secrets.GEMINI_API_KEY_GEMMA }}
           TYPHOON_API_KEY: ${{ secrets.TYPHOON_API_KEY_1 }}
@@ -495,6 +507,9 @@ jobs:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
+          if [ "$ALL_LABEL" = true ]; then
+            echo "batch $BATCH: $TASKS (cap $RUN_TIME_CAP_SEC s per task)"
+          fi
           MODEL_CHOICE="$MODEL_INPUT"
           if [ "$MODEL_CHOICE" = auto ]; then
             if [ -n "$GEMINI_API_KEY_GEMMA" ]; then MODEL_CHOICE=aistudio
@@ -1436,7 +1451,7 @@ jobs:
         if: always() && !cancelled() && steps.redact.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: ple-${{ env.MODE }}-${{ env.MODEL_CHOICE == 'typhoon' && 'typhoon-test-only' || env.MODEL_CHOICE }}-${{ github.run_number }}-encrypted
+          name: ple-${{ env.MODE }}${{ env.BATCH != '' && format('-all-batch{0}', env.BATCH) || '' }}-${{ env.MODEL_CHOICE == 'typhoon' && 'typhoon-test-only' || env.MODEL_CHOICE }}-${{ github.run_number }}-encrypted
           path: ${{ runner.temp }}/bundle/
           if-no-files-found: ignore
           retention-days: 90
