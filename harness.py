@@ -38,6 +38,7 @@ import shlex
 import sys
 import time
 import types
+import unicodedata
 from typing import Any
 
 import openai
@@ -245,7 +246,9 @@ combination, demand, capacity, ratio, result.
 
 REVIEW_SYSTEM = """You are an independent senior engineer reviewing another engineer's deliverables before \
 they are issued. You see the task, the text extracted from each deliverable, the engineer's summary and the names \
-of the project files. You do not see the project documents, so never judge a value against them.
+of the project files. You do not see the project documents, so never judge a value against them. Images \
+and charts are not extracted: a [figure] or [chart] mark shows where each one is, so never report one as \
+missing where a mark shows it, and do not judge their content.
 
 Check, in this order of importance:
 E8 Requirements: every item the task asks for is present.
@@ -271,21 +274,24 @@ change>"}], "summary": "<one line>"}
 Use an empty findings list when nothing needs fixing."""
 
 REVIEW_RULES = (
-    "Rules: change the deliverable files themselves, rebuilding them with your scripts. Before you change a number"
-    " the reviewer questions, recompute it with code from the project documents; if the reviewer is wrong, keep"
-    " your value and say why in one line of your summary. Do not add anything the task did not ask for, and do not"
-    " remove correct content or sections. About {minutes} minutes are left. When you are done, answer again with"
-    " your summary.")
+    "Rules: fix each gap in the deliverable files themselves (edit the script that builds a file and run it again,"
+    " or edit the file in place) and keep all other content as it is. Before you change a number the reviewer"
+    " questions, recompute it with code from the project documents; if the reviewer is wrong, keep your value and"
+    " say why in one line of your summary. Do not add anything the task did not ask for, and do not remove correct"
+    " content or sections. About {minutes} minutes are left. When you are done, answer again with your summary.")
 
 SELF_CHECK = (
     "[harness] About {minutes} minutes are left. Before you finish: re-read the task and list every item it asks"
     " for; open each deliverable and check it against that list, and check units, each demand against its"
-    " capacity, the revisions you used and your assumptions. Fix any gap in the files themselves, rebuilding them"
-    " with your scripts. Do not add anything the task did not ask for. Then answer again with your summary.")
+    " capacity, the revisions you used and your assumptions. Fix any gap in the files themselves (edit the script"
+    " that builds a file and run it again, or edit the file in place) and keep all other content as it is. Do not"
+    " add anything the task did not ask for. Then answer again with your summary.")
 
 # the reviewer's checks, most important first (E4 revisions and E5 document
 # conflicts need the documents, which the quick level does not see)
 REVIEW_ORDER = ("E8", "E3", "E9", "E1", "E7", "E10", "E2", "E6")
+# checks about what a deliverable says: their quote must come from the files
+FILE_QUOTE_CHECKS = ("E1", "E2", "E3", "E6", "E7", "E9")
 
 
 def parse_findings(text: str) -> list[dict[str, Any]] | None:
@@ -306,19 +312,45 @@ def parse_findings(text: str) -> list[dict[str, Any]] | None:
     items = data.get("findings") if isinstance(data, dict) else data if isinstance(data, list) else None
     if isinstance(items, list):
       return [f for f in items if isinstance(f, dict)]
-  return None
+  # an answer cut at the token limit: the findings that are complete
+  start = re.search(r'"findings"\s*:\s*\[', body)
+  items, at, decoder = [], start.end() if start else 0, json.JSONDecoder()
+  while start:
+    while at < len(body) and body[at] in " \t\r\n,":
+      at += 1
+    try:
+      item, at = decoder.raw_decode(body, at)
+    except ValueError:
+      break
+    if isinstance(item, dict):
+      items.append(item)
+  return items or None
+
+
+_SAME = {ord(c): "'" for c in "\u2018\u2019\u201a\u201b\u2032"}
+_SAME.update({ord(c): '"' for c in "\u201c\u201d\u201e\u201f"})
+_SAME.update({ord(c): "-" for c in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"})
 
 
 def _norm(text: Any) -> str:
-  text = str(text or "").replace("\u2018", "'").replace("\u2019", "'")
-  return " ".join(text.replace("\u201c", '"').replace("\u201d", '"').split()).lower()
+  text = unicodedata.normalize("NFKC", str(text or "")).translate(_SAME)
+  return " ".join(text.split()).lower()
 
 
 def quoted(quote: Any, source: str) -> bool:
-  """True when the quote, or each part of it around an ellipsis, is in the
-  normalised source; quotes shorter than 8 characters prove nothing."""
+  """True when the quote, or each part of it around an ellipsis in order, is in
+  the normalised source. It proves something only with 8 characters in one
+  part and 4 in each."""
   parts = [p.strip() for p in re.split(r"\.\.\.|\u2026", _norm(quote)) if p.strip()]
-  return bool(parts) and sum(len(p) for p in parts) >= 8 and all(p in source for p in parts)
+  if not parts or max(map(len, parts)) < 8 or min(map(len, parts)) < 4:
+    return False
+  at = 0
+  for p in parts:
+    at = source.find(p, at)
+    if at < 0:
+      return False
+    at += len(p)
+  return True
 
 
 def filter_findings(findings: list[dict[str, Any]], task: str, corpus: str
@@ -326,7 +358,8 @@ def filter_findings(findings: list[dict[str, Any]], task: str, corpus: str
   """Keeps findings whose quotes are really in the task or the deliverables.
 
   Returns (majors to send, minors, dropped). A missing item (E8) must quote the
-  task; the others must quote the task or the files. Majors are ranked by
+  task, a finding about what a file says (FILE_QUOTE_CHECKS) the files, and E10
+  either. Majors are ranked by
   REVIEW_ORDER; basis and assumption findings (E2, E6) take at most two places.
   """
   task_n, corpus_n = _norm(task), _norm(corpus)
@@ -337,7 +370,7 @@ def filter_findings(findings: list[dict[str, Any]], task: str, corpus: str
       dropped.append(f)
       continue
     in_task, in_files = quoted(f.get("task_quote"), task_n), quoted(f.get("file_quote"), corpus_n)
-    if not (in_task if code == "E8" else in_task or in_files):
+    if not (in_task if code == "E8" else in_files if code in FILE_QUOTE_CHECKS else in_task or in_files):
       dropped.append(f)
       continue
     f["check"] = code
@@ -357,16 +390,18 @@ def filter_findings(findings: list[dict[str, Any]], task: str, corpus: str
 # Text of the deliverables for the reviewer, by a standard-library script run in
 # the task container; it writes only its JSON under /tmp/.forge.
 EXTRACT_PY = r'''
-import html, io, json, os, re, subprocess, sys, tarfile, zipfile
+import html, io, json, os, re, signal, subprocess, sys, tarfile, zipfile
 from xml.etree import ElementTree as ET
 
 PER_FILE, TOTAL, MEMBER_MAX, BIG = 40000, 200000, 20 * 1024 * 1024, 50 * 1024 * 1024
+PER_FILE_SEC, LONG = 8, 80000  # seconds per file; text past LONG is not read
 TEXT = (".md", ".txt", ".csv", ".tsv", ".json", ".geojson", ".xml", ".html", ".htm", ".yaml", ".yml",
         ".py", ".tex", ".log", ".ini", ".cfg", ".toml", ".svg")
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+C = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
 
 
 def clip(text, cap):
@@ -380,14 +415,55 @@ def clip(text, cap):
             % (head, tail, len(text)) + text[-tail:])
 
 
+def part(z, name):
+    if z.getinfo(name).file_size > MEMBER_MAX:
+        raise ValueError("%s is larger than %d MB" % (name, MEMBER_MAX // 1048576))
+    return z.read(name)
+
+
+def media(z):
+    names = z.namelist()
+    images = sum(1 for n in names if re.search(r"/media/[^/]+$", n))
+    charts = sum(1 for n in names if re.search(r"/charts/chart[^/]*\.xml$", n))
+    if not images and not charts:
+        return ""
+    return "[the file holds %d images and %d charts; their content is not extracted]" % (images, charts)
+
+
 def para(p):
     t = "".join(x.text or "" for x in p.iter(W + "t"))
+    marks = ""
+    for d in list(p.iter(W + "drawing")) + list(p.iter(W + "pict")):
+        marks += " [chart]" if any(e.tag == C + "chart" for e in d.iter()) else " [figure]"
+    t = (t + marks) if t.strip() else marks.strip()
     style = p.find(W + "pPr/" + W + "pStyle")
     s = (style.get(W + "val") or "").lower() if style is not None else ""
     return "# " + t if t and (s.startswith("heading") or s == "title") else t
 
 
-def loose(xml, part, err):
+def blocks(parent, out, size):
+    for child in parent:
+        if size[0] > LONG:
+            if not out or not out[-1].startswith("[further text"):
+                out.append("[further text not read: the document is long]")
+            return
+        if child.tag in (W + "sdt", W + "sdtContent", W + "customXml", W + "smartTag"):
+            blocks(child, out, size)
+            continue
+        if child.tag == W + "p":
+            t = para(child)
+        elif child.tag == W + "tbl":
+            t = "\n".join("| " + " | ".join(" ".join(para(p) for p in tc.iter(W + "p")).strip()
+                                            for tc in tr.findall(W + "tc")) + " |"
+                          for tr in child.iter(W + "tr"))
+        else:
+            continue
+        if t.strip():
+            out.append(t)
+            size[0] += len(t)
+
+
+def loose(xml, name, err):
     """Text by pattern from XML that does not parse, with a visible warning."""
     lines = []
     for chunk in re.split(r"</(?:w|a):p>", xml.decode("utf-8", "replace")):
@@ -395,28 +471,34 @@ def loose(xml, part, err):
         if t.strip():
             lines.append(html.unescape(t))
     return ("[warning: %s is not well-formed XML (%s); Word may not open it; text read by pattern]\n"
-            % (part, err) + "\n".join(lines))
+            % (name, err) + "\n".join(lines))
 
 
 def docx_text(data):
     z = zipfile.ZipFile(io.BytesIO(data))
-    xml = z.read("word/document.xml")
+    xml = part(z, "word/document.xml")
     try:
         root = ET.fromstring(xml)
     except ET.ParseError as e:
         return loose(xml, "word/document.xml", e)
     body = root.find(W + "body")
-    out = []
-    for child in (list(body) if body is not None else []):
-        if child.tag == W + "p":
-            t = para(child)
-            if t.strip():
-                out.append(t)
-        elif child.tag == W + "tbl":
-            for tr in child.iter(W + "tr"):
-                cells = [" ".join(para(p) for p in tc.iter(W + "p")).strip() for tc in tr.findall(W + "tc")]
-                out.append("| " + " | ".join(cells) + " |")
-    return "\n".join(out)
+    out, size = [], [0]
+    blocks(body if body is not None else root, out, size)
+    extra = []
+    for n in sorted(z.namelist()):
+        m = re.match(r"word/(header|footer|footnotes|endnotes)\d*\.xml$", n)
+        if not m:
+            continue
+        try:
+            t = " / ".join(x for x in (para(p) for p in ET.fromstring(part(z, n)).iter(W + "p")) if x.strip())
+        except (ET.ParseError, ValueError):
+            continue
+        if t:
+            extra.append("%s: %s" % (m.group(1), t[:2000]))
+    if extra:
+        out += ["## Headers, footers and notes"] + extra
+    note = media(z)
+    return "\n".join(([note] if note else []) + out)
 
 
 def xlsx_text(data):
@@ -424,22 +506,25 @@ def xlsx_text(data):
     names = set(z.namelist())
     shared = []
     if "xl/sharedStrings.xml" in names:
-        for si in ET.fromstring(z.read("xl/sharedStrings.xml")).findall(S + "si"):
+        for si in ET.fromstring(part(z, "xl/sharedStrings.xml")).findall(S + "si"):
             shared.append("".join(t.text or "" for t in si.iter(S + "t")))
     rels = {}
     if "xl/_rels/workbook.xml.rels" in names:
-        for rel in ET.fromstring(z.read("xl/_rels/workbook.xml.rels")):
+        for rel in ET.fromstring(part(z, "xl/_rels/workbook.xml.rels")):
             rels[rel.get("Id")] = rel.get("Target") or ""
-    sheets = ET.fromstring(z.read("xl/workbook.xml")).find(S + "sheets")
-    out, unsaved = [], 0
+    sheets = ET.fromstring(part(z, "xl/workbook.xml")).find(S + "sheets")
+    out, unsaved, size = [], 0, 0
     for sh in (list(sheets) if sheets is not None else []):
         target = rels.get(sh.get(R + "id"), "")
         path = target.lstrip("/") if target.startswith("/") else "xl/" + target
         if path not in names:
             continue
+        if size > LONG:
+            out.append("[sheet %s not read: the workbook is long]" % (sh.get("name") or "?"))
+            continue
         out.append("## Sheet: " + (sh.get("name") or "?"))
-        rows = {}
-        for c in ET.fromstring(z.read(path)).iter(S + "c"):
+        rows, cut = {}, False
+        for c in ET.fromstring(part(z, path)).iter(S + "c"):
             kind, f, v = c.get("t", "n"), c.find(S + "f"), c.find(S + "v")
             value = v.text if v is not None else None
             if kind == "s" and value is not None:
@@ -460,23 +545,35 @@ def xlsx_text(data):
             if formula:
                 cell += " [=%s%s]" % (formula, "" if value is not None else ", no saved value")
             rows.setdefault(row, []).append(cell)
+            size += len(cell) + 2
+            if size > LONG:
+                cut = True
+                break
         for row in sorted(rows):
             out.append("R%d: %s" % (row, "; ".join(rows[row])))
+        if cut:
+            out.append("[further cells not read: the sheet is long]")
     if unsaved:
         out.insert(0, "[warning: %d formula cells have no saved value; a reader that does not recalculate"
                       " sees them empty]" % unsaved)
-    return "\n".join(out)
+    note = media(z)
+    return "\n".join(([note] if note else []) + out)
 
 
 def pptx_text(data):
     z = zipfile.ZipFile(io.BytesIO(data))
     slides = sorted((n for n in z.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)),
                     key=lambda n: int(re.findall(r"\d+", n)[-1]))
-    out = []
+    out, size = [], 0
     for n in slides:
-        out.append("## " + n.split("/")[-1])
-        out += [t.text for t in ET.fromstring(z.read(n)).iter(A + "t") if t.text]
-    return "\n".join(out)
+        if size > LONG:
+            out.append("[further slides not read]")
+            break
+        texts = [t.text for t in ET.fromstring(part(z, n)).iter(A + "t") if t.text]
+        out += ["## " + n.split("/")[-1]] + texts
+        size += sum(len(t) for t in texts)
+    note = media(z)
+    return "\n".join(([note] if note else []) + out)
 
 
 def pdf_text(path):
@@ -572,12 +669,35 @@ def extract(name, data, depth=0):
         return "[binary file, %d bytes, not extracted]" % len(data)
 
 
+class TooSlow(BaseException):
+    pass
+
+
+def too_slow(signum, frame):
+    raise TooSlow()
+
+
+def save(out_path, result):
+    with open(out_path + ".part", "w") as f:
+        json.dump(result, f)
+    os.replace(out_path + ".part", out_path)
+
+
 def main():
     out_path, workdir, paths = sys.argv[1], sys.argv[2], sys.argv[3:]
     result = {"files": {}, "list": []}
+    for root, dirs, files in os.walk(workdir):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(files):
+            if len(result["list"]) < 200:
+                result["list"].append(os.path.relpath(os.path.join(root, name), workdir))
+        if len(result["list"]) >= 200:
+            break
+    save(out_path, result)
+    signal.signal(signal.SIGALRM, too_slow)
     remaining = TOTAL
-    cap = max(PER_FILE, TOTAL // max(1, len(paths)))
     for p in paths:
+        signal.setitimer(signal.ITIMER_REAL, PER_FILE_SEC)
         try:
             if not os.path.exists(p):
                 text = "[missing: the file does not exist]"
@@ -588,20 +708,16 @@ def main():
             else:
                 with open(p, "rb") as f:
                     text = extract(p, f.read())
+        except TooSlow:
+            text = "[not extracted: reading it took longer than %g s]" % PER_FILE_SEC
         except Exception as exc:
             text = "[could not read: %s: %s]" % (exc.__class__.__name__, str(exc)[:200])
-        text = clip(text, max(0, min(cap, remaining)))
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        text = clip(text, max(0, min(PER_FILE, remaining)))
         remaining -= len(text)
         result["files"][p] = text
-    for root, dirs, files in os.walk(workdir):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-        for name in sorted(files):
-            if len(result["list"]) < 200:
-                result["list"].append(os.path.relpath(os.path.join(root, name), workdir))
-        if len(result["list"]) >= 200:
-            break
-    with open(out_path, "w") as f:
-        json.dump(result, f)
+        save(out_path, result)
 
 
 main()
@@ -1362,6 +1478,7 @@ class Agent:
     self.review_sigs: dict[str, str | None] = {}
     self.fix_requests: int | None = None  # model requests since the review message
     self.self_checked = False
+    self.prefix: dict[str, str] = {}  # deliverable -> its copy from before a fix round
     self.writer_task: asyncio.Future | None = None
     self.busy = 0  # the agent's commands in flight; a writer waits for none
     self.idle = asyncio.Event()
@@ -1631,6 +1748,7 @@ class Agent:
       if not answered and self.review_answer:
         # cut off during a fix round: the model's own last summary goes out
         self.session.final_message, answered = self.review_answer, True
+      await self.put_back()
     if not self.ledger.deliverables:
       return self.session.final_message if answered else await self.model_finish(why)
     budget = forge.pending_budget(self.ledger) + 10
@@ -1660,6 +1778,47 @@ class Agent:
 
   # --- the review after an early answer (designs/reviewer_plan_v3.md) ----------
 
+  async def keep_prefix(self) -> None:
+    """Before a fix round: copies each deliverable that opens now (outside the
+    work folder), so that put_back can restore one the round breaks."""
+    try:
+      await self.checked("review_keep")
+      keep = {p: self.prefix.get(p) or f"{forge.FORGE_DIR}/prefix/{secrets.token_hex(4)}_{posixpath.basename(p)}"
+              for p, d in self.ledger.deliverables.items() if d.state == "ok"}
+      if not keep:
+        return
+      q = shlex.quote
+      cmd = (f"mkdir -p {q(forge.FORGE_DIR + '/prefix')} && "
+             + " && ".join(f"cp -p -- {q(p)} {q(b)}" for p, b in keep.items()) + " && echo FORGE_KEPT")
+      result = await forge.run(self.session, cmd, 30)
+      if "FORGE_KEPT" in ((result or {}).get("output") or ""):
+        self.prefix.update(keep)
+    except Exception as exc:  # pylint: disable=broad-except
+      forge.stop_if_cancelled(self.session, exc)
+      await self.session.log(f"review copy failed: {type(exc).__name__}: {exc}")
+
+  async def put_back(self) -> None:
+    """At the end of a run with a fix round: a deliverable that opened before
+    the round and is broken or missing now gets that copy back. A file that
+    opens is never replaced."""
+    hard = self.hard_left()
+    if not self.prefix or (hard is not None and hard < 15):
+      return
+    try:
+      await self.checked("review_end")
+      back = {p: b for p, b in self.prefix.items()
+              if p in self.ledger.deliverables and self.ledger.deliverables[p].state in ("missing", "broken")}
+      if not back:
+        return
+      q = shlex.quote
+      cmd = " ; ".join(f"mkdir -p {q(posixpath.dirname(p))} && cp -p -- {q(b)} {q(p)} && echo {q('FORGE_BACK ' + p)}"
+                       for p, b in back.items())
+      output = ((await forge.run(self.session, cmd, 20)) or {}).get("output") or ""
+      trace("review_put_back", paths=[p for p in back if f"FORGE_BACK {p}" in output], tried=list(back))
+    except Exception as exc:  # pylint: disable=broad-except
+      forge.stop_if_cancelled(self.session, exc)
+      await self.session.log(f"review put-back failed: {type(exc).__name__}: {exc}")
+
   def review_effect(self) -> list[str]:
     """Traces which deliverables changed since the review began; returns them."""
     changed = [p for p, d in self.ledger.deliverables.items()
@@ -1677,6 +1836,7 @@ class Agent:
     to the model for a fix round. Without a usable review the model gets a fixed
     self-check once. Returns True when a message went out and the loop goes on.
     """
+    self.ledger.review = ""  # an answer ends the fix round
     mode = REVIEW_MODE if REVIEW_MODE in ("full", "quick", "self") else "off"
     if mode == "off" or self.responses or not self.total_time:
       return False
@@ -1726,7 +1886,8 @@ class Agent:
       info["result"] = (info["result"] + "; self-check sent") if info.get("result") else "self-check sent"
     else:
       self.review_next = True
-    self.ledger.review = message[:2500]
+    await self.keep_prefix()
+    self.ledger.review = message.rsplit("\n", 1)[0][:2500]  # the findings, without the rules
     self.messages.append({"role": "user", "content": message})
     self.fix_requests = 0
     trace("review", round=n, mode=mode, dur_s=round(time.monotonic() - started, 2), **info)
@@ -1736,13 +1897,19 @@ class Agent:
     """The quick level: one model call without tools, by the monotonic time
     `until`. Returns the message for the model (None when there is nothing
     major to fix, or the review failed) and what to trace."""
+    if not self.ledger.deliverables:
+      # the reviewer would see no file and call every item missing
+      return None, {"result": "no reviewer: no deliverable is registered"}
     began = time.monotonic()
     texts, names = await self.review_texts(max(5.0, min(40.0, until - began - 20)))
     info: dict[str, Any] = {"extract_s": round(time.monotonic() - began, 2),
                             "chars": sum(len(t) for t in texts.values())}
     report = await self.checked("review")
     checker = [f"{p}: {'; '.join(v)}" for p, v in report.items()
-               if v and not v[0].startswith("unreadable")]
+               if v and not v[0].startswith("unreadable")
+               # a guessed bare name may be saved elsewhere, rightly
+               and not (v[0] == "missing" and getattr(self.ledger.deliverables.get(p), "source", "") == "bare")
+               ][:8]
     budget = until - time.monotonic()
     if budget < REVIEW_CALL_MIN_SEC:
       info["result"] = "failed: no time left for the reviewer call"
@@ -1780,14 +1947,18 @@ class Agent:
       forge.stop_if_cancelled(self.session, exc)
       raise RuntimeError("text extraction failed: "
                          + clipped((result or {}).get("output") or "", 300)) from exc
-    return dict(data.get("files") or {}), list(data.get("list") or [])
+    files = dict(data.get("files") or {})
+    for p in self.ledger.deliverables:
+      files.setdefault(p, "[not extracted: the text extraction ran out of time]")
+    return files, list(data.get("list") or [])
 
   def review_prompt(self, texts: dict[str, str], names: list[str]) -> str:
     parts = ["Task:", self.session.instruction[:20000], "",
              "The engineer's summary:", (self.session.final_message or "(none)")[:6000], "",
              "Project files (names only):", "\n".join(names[:200]) or "(none)", "",
-             "Deliverables (text extracted by a script: tables are flattened, and '[truncated ...]' marks"
-             " text that is not shown, so never report that text as missing):"]
+             "Deliverables (text extracted by a script: tables are flattened; '[truncated ...]', '[further"
+             " ... not read ...]' and '[not extracted ...]' mark text that is not shown, so never report that"
+             " text as missing):"]
     if not texts:
       parts.append("(no deliverable file is registered: review the summary against the task)")
     for path, text in texts.items():
@@ -1953,6 +2124,18 @@ class Agent:
           d.state = "missing"
           continue
       await forge.remember(self.session, self.ledger, path, "start", 0.0)
+    bare = [p for p, d in self.ledger.deliverables.items() if d.source == "bare"]
+    if bare:
+      # the same name anywhere in the work folder at the start: an input
+      q = shlex.quote
+      names = " -o ".join(f"-name {q(posixpath.basename(p))}" for p in bare)
+      result = await forge.run(self.session, f"find {q(self.session.workdir)} -maxdepth 4 \\( {names} \\)"
+                               " -print 2>/dev/null | head -100", 15)
+      seen = {posixpath.basename(x.strip()) for x in ((result or {}).get("output") or "").splitlines()}
+      for path in bare:
+        if posixpath.basename(path) in seen:
+          del self.ledger.deliverables[path]
+          trace("bare_dropped", path=path, exists=True, elsewhere=True)
     trace("recorder", stat_ok=self.ledger.stat_ok,
           deliverables={p: d.state for p, d in self.ledger.deliverables.items()})
 

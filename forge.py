@@ -87,20 +87,35 @@ def scope_paths(instruction: str) -> list[str]:
 
 
 # "Save it as X.docx": a file name with no folder after a verb of producing
+_EXT = r"(?:docx|xlsx|xlsm|pdf|md|txt|csv|json|zip|dxf|pptx|xml|html|yaml|yml|ipynb|png|svg)"
+_NAME = (r"(?:[`'\"\u201c\u2018]([^`'\"\u201d\u2019\n/\\]{1,120}?\." + _EXT + r")[`'\"\u201d\u2019]"
+         r"|([A-Za-z0-9_][\w.\-]{0,120}?\." + _EXT + r")\b)")
 BARE_RE = re.compile(
-    r"\b(?:save|name|call|title|deliver|submit|export|write|produce|issue)\w*\b[^.\n]{0,40}?"
-    r"\b(?:as|named|called)\s+[`'\"]?([A-Za-z0-9_][\w.\-]{0,120}?\.(?:docx|xlsx|xlsm|pdf|md|txt|csv|"
-    r"json|zip|dxf|pptx|xml|html|yaml|yml|ipynb|png|svg))\b",
+    r"\b(?:save|name|call|title|deliver|submit|export|write|produce|issue|output)\w*\b[^.\n]{0,40}?"
+    r"\b(?:as|named|called|to|into)\s+" + _NAME + r"|\b(?:call|name|title)\s+it\s+" + _NAME,
     re.I,
 )
+# a folder right after the name: "as X.docx in /srv/out" or "in the output folder"
+FOLDER_RE = re.compile(
+    r"\s*,?\s*(?:in|into|under|inside|to)\s+(?:(/[\w.\-/]+)|(?:the\s+|your\s+)?([A-Za-z0-9_\-]+)\s+"
+    r"(?:folder|directory)\b)", re.I)
+SAME_FOLDER = ("same", "current", "working", "project", "root", "main", "task", "this", "work")
 
 
 def bare_paths(instruction: str, workdir: str) -> list[str]:
-  """File names the task asks to save under with no folder: in the working
-  folder. The caller drops any that exist at the start (inputs)."""
+  """File names the task asks to save under with no folder: in the folder
+  named right after the name, else the working folder. The caller drops any
+  that exist at the start (inputs)."""
   found: list[str] = []
-  for match in BARE_RE.finditer(instruction or ""):
-    path = workdir.rstrip("/") + "/" + match.group(1)
+  text, base0 = instruction or "", workdir.rstrip("/")
+  for match in BARE_RE.finditer(text):
+    name = next(g for g in match.groups() if g).strip()
+    folder, base = FOLDER_RE.match(text, match.end()), base0
+    if folder and folder.group(1):
+      base = folder.group(1).rstrip(".,;:").rstrip("/") or "/"
+    elif folder and folder.group(2).lower() not in SAME_FOLDER:
+      base = base0 + "/" + folder.group(2)
+    path = base + "/" + name
     if workdir and path not in found:
       found.append(path)
   return found

@@ -79,9 +79,13 @@ def stream_requests(fake):
 async def test_v1_round_trip():
   harness.REVIEW_MODE = "quick"
   s, agent, work = await make(instruction=TASK, deliverables=["output/report.docx"])
-  fake = FakeModel(steps(("", [MAKE]), ("Done: output/report.docx.", []), ("", [FIX]),
-                         ("Done again: the checks table is added.", [])),
-                   reviewer(MAJORS, {"findings": []}))
+  script, seen = steps(("", [MAKE]), ("Done: output/report.docx.", []), ("", [FIX]),
+                       ("Done again: the checks table is added.", [])), []
+
+  def watch(kw, t):
+    seen.append(agent.ledger.render())
+    return script(kw, t)
+  fake = FakeModel(watch, reviewer(MAJORS, {"findings": []}))
   agent.t0 = fake.t0 = time.monotonic()
   rc.EVENTS.clear()
   final = await agent.run()
@@ -101,8 +105,9 @@ async def test_v1_round_trip():
          "V1 the fix round's change to the deliverable is seen before round 2")
   expect(final == "Done again: the checks table is added.",
          "V1 the final message is the model's answer after the fix round")
-  expect("give demand and capacity" in agent.ledger.render(),
-         "V1 the findings stay in the ledger, which survives compaction")
+  expect(any("give demand and capacity" in r and "Rules:" not in r for r in seen)
+         and "Reviewer findings" not in agent.ledger.render(),
+         "V1 the findings are in the ledger during the fix round (it survives compaction), cleared after")
 
 
 async def test_v2_clean_first():
@@ -313,6 +318,12 @@ async def test_v9_bare_names():
       "Use the attached memorandum form Memo_Form.docx and keep its sections.": [],
       "Write it to output/report.docx when done.": [],
       "Read Register.xlsx, then save your findings as Findings.xlsx.": ["/fs/Findings.xlsx"],
+      "Save the report as report.docx in the output folder.": ["/fs/output/report.docx"],
+      "Call it design_memo.pdf.": ["/fs/design_memo.pdf"],
+      'Submit your calc as "Calc Sheet.xlsx".': ["/fs/Calc Sheet.xlsx"],
+      "Write the results to results.csv.": ["/fs/results.csv"],
+      "Save it as memo.docx in /srv/deliver/.": ["/srv/deliver/memo.docx"],
+      "Save it as memo.docx in the same folder.": ["/fs/memo.docx"],
   }
   got = {k: forge.bare_paths(k, "/fs") for k in cases}
   expect(got == cases, f"V9 bare file names after a verb of producing: {got}")
@@ -320,9 +331,11 @@ async def test_v9_bare_names():
   write(work, "Input.docx", "an input")
   agent.ledger.add_deliverable(os.path.join(work, "Input.docx"), source="bare")
   agent.ledger.add_deliverable(os.path.join(work, "Out.docx"), source="bare")
+  write(work, "data/Loads.xlsx", "an input in a subfolder")
+  agent.ledger.add_deliverable(os.path.join(work, "Loads.xlsx"), source="bare")
   await agent.start_recorder()
   kept = list(agent.ledger.deliverables)
-  expect(kept == [os.path.join(work, "Out.docx")], "V9 a bare name that exists at the start is an input: dropped")
+  expect(kept == [os.path.join(work, "Out.docx")], "V9 a bare name that exists at the start, there or in a subfolder, is an input: dropped")
 
 
 async def test_v10_modes():
@@ -350,13 +363,168 @@ async def test_v10_modes():
          "V10 REVIEW_MODE=self: one fixed self-check, no reviewer call; ENGINEERING_PROMPT=0 leaves it out")
 
 
+def docx_rich():
+  ns = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"')
+  buf = __import__("io").BytesIO()
+  with zipfile.ZipFile(buf, "w") as z:
+    z.writestr("[Content_Types].xml", "<Types/>")
+    z.writestr("word/document.xml", f"<w:document {ns}><w:body>"
+               "<w:sdt><w:sdtContent><w:p><w:r><w:t>Inside a content control</w:t></w:r></w:p></w:sdtContent>"
+               "</w:sdt><w:p><w:r><w:drawing><c:chart/></w:drawing></w:r></w:p>"
+               "<w:p><w:r><w:t>Figure 1 below</w:t></w:r><w:r><w:drawing/></w:r></w:p></w:body></w:document>")
+    z.writestr("word/header1.xml", f"<w:hdr {ns}><w:p><w:r><w:t>Project 2417 Rev C</w:t></w:r></w:p></w:hdr>")
+    z.writestr("word/media/image1.png", b"png")
+    z.writestr("word/charts/chart1.xml", "<c/>")
+  return buf.getvalue()
+
+
+def xlsx_long(rows):
+  ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+  rel = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+  cells = "".join(f'<row r="{i}"><c r="A{i}"><v>{i}.123456789</v></c><c r="B{i}"><v>{i * 2}.5</v></c></row>'
+                  for i in range(1, rows + 1))
+  buf = __import__("io").BytesIO()
+  with zipfile.ZipFile(buf, "w") as z:
+    z.writestr("[Content_Types].xml", "<Types/>")
+    z.writestr("xl/workbook.xml", f'<workbook {ns} {rel}><sheets><sheet name="Long" sheetId="1" r:id="rId1"/>'
+               "</sheets></workbook>")
+    z.writestr("xl/_rels/workbook.xml.rels",
+               '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+               '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+    z.writestr("xl/worksheets/sheet1.xml", f"<worksheet {ns}><sheetData>{cells}</sheetData></worksheet>")
+  return buf.getvalue()
+
+
+async def test_v11_no_deliverable():
+  harness.REVIEW_MODE = "quick"
+  s, agent, work = await make(instruction="Explain in your answer how the footing settlement is checked.")
+  fake = FakeModel(steps(("Answer: 18 mm against 25 mm.", []), ("Answer, checked: 18 mm against 25 mm.", [])),
+                   reviewer(MAJORS))
+  agent.t0 = fake.t0 = time.monotonic()
+  rc.EVENTS.clear()
+  final = await agent.run()
+  calls = [kw for _, kw in fake.requests if not kw.get("stream")]
+  r = review_events()
+  expect(not calls and r and "no deliverable" in r[0]["result"] and r[0]["result"].endswith("self-check sent")
+         and final == "Answer, checked: 18 mm against 25 mm.",
+         "V11 with no deliverable registered, no reviewer call: the fixed self-check instead")
+
+
+async def test_v12_file_check():
+  harness.REVIEW_MODE = "quick"
+  s, agent, work = await make(instruction=TASK, deliverables=["output/report.docx", "output/calc.xlsx"])
+  fake = FakeModel(steps(("", [MAKE]), ("Done: output/report.docx.", []), ("Done.", [])),
+                   reviewer({"findings": []}))
+  agent.t0 = fake.t0 = time.monotonic()
+  rc.EVENTS.clear()
+  await agent.run()
+  r = review_events()
+  sent = [str(kw["messages"][-1]["content"]) for kw in stream_requests(fake)
+          if kw["messages"][-1]["role"] == "user" and "[file check]" in str(kw["messages"][-1]["content"])]
+  expect(r and r[0]["result"] == "sent" and r[0]["checker"] == 1 and sent and "calc.xlsx: missing" in sent[0],
+         "V12 a registered deliverable that is missing starts a fix round by itself")
+  s, agent, work = await make(instruction=TASK, deliverables=["output/report.docx"])
+  agent.ledger.add_deliverable(os.path.join(work, "Memo.docx"), source="bare")
+  fake = FakeModel(steps(("", [MAKE]), ("Done: output/report.docx.", [])), reviewer({"findings": []}))
+  agent.t0 = fake.t0 = time.monotonic()
+  rc.EVENTS.clear()
+  final = await agent.run()
+  r = review_events()
+  expect(r and r[0]["result"] == "clean" and final.startswith("Done: output/report.docx."),
+         "V12 a guessed bare name that is missing does not start a fix round")
+
+
+async def test_v13_quotes():
+  src = harness._norm("Settlement s = 18 mm \u2264 25 mm; area 2.5 m\u00b2; slope \u22120.5 %; the sum of loads and more")
+  q = harness.quoted
+  expect(q("18 mm \u2264 25 mm", src) and q("area 2.5 m2", src) and q("slope -0.5 %", src)
+         and q("settlement s = 18 mm \u2026 area 2.5", src),
+         "V13 quotes match across NFKC forms, dashes and an ellipsis in order")
+  expect(not q("the ... of ... and", src) and not q("area 2.5 m2 ... settlement s", src) and not q("18 mm", src),
+         "V13 short ellipsis parts, parts out of order and short quotes prove nothing")
+  task = "Check the footing for the seismic load case and give demand and capacity."
+  corpus = "Footing F1: bearing 180 kPa against 250 kPa."
+  f = [{"check": "E3", "severity": "major", "task_quote": "give demand and capacity", "problem": "x"},
+       {"check": "E10", "severity": "major", "task_quote": "for the seismic load case", "problem": "y"},
+       {"check": "E1", "severity": "major", "file_quote": "bearing 180 kPa against 250 kPa", "problem": "z"}]
+  majors, _, dropped = harness.filter_findings(f, task, corpus)
+  expect([m["check"] for m in majors] == ["E1", "E10"] and [d["check"] for d in dropped] == ["E3"],
+         "V13 a finding about what a file says needs a quote from the files; E10 may quote the task")
+  cut = '```json\n{"findings": [{"check": "E1", "problem": "a"}, {"check": "E3", "prob'
+  expect(harness.parse_findings(cut) == [{"check": "E1", "problem": "a"}],
+         "V13 an answer cut at the token limit keeps its complete findings")
+
+
+async def test_v14_extract_limits():
+  s, agent, work = await make()
+  write(work, "output/rich.docx", docx_rich())
+  write(work, "output/long.xlsx", xlsx_long(6000))
+  write(work, "output/plan.dxf", "0\nSECTION\n2\nENTITIES\n0\nTEXT\n8\nNOTE\n1\nSHEAR WALL W1\n0\nENDSEC\n0\nEOF\n")
+  for n in ("rich.docx", "long.xlsx", "plan.dxf"):
+    agent.ledger.add_deliverable(os.path.join(work, "output", n))
+  texts, _ = await agent.review_texts(30)
+  t = {os.path.basename(p): v for p, v in texts.items()}
+  rich = t["rich.docx"]
+  expect("Inside a content control" in rich and "[chart]" in rich and "Figure 1 below [figure]" in rich
+         and "header: Project 2417 Rev C" in rich and "1 images and 1 charts" in rich,
+         "V14 docx: content controls, headers, and marks for figures and charts")
+  expect("[further cells not read" in t["long.xlsx"] and len(t["long.xlsx"]) <= harness_per_file() + 200,
+         "V14 a long sheet stops being read, and one file keeps to the per-file cap")
+  orig = harness.EXTRACT_PY
+  try:
+    harness.EXTRACT_PY = orig.replace("def dxf_text(data):\n", "def dxf_text(data):\n    import time; time.sleep(5)\n"
+                                      ).replace("PER_FILE_SEC, LONG = 8,", "PER_FILE_SEC, LONG = 1,")
+    texts, _ = await agent.review_texts(30)
+    t = {os.path.basename(p): v for p, v in texts.items()}
+    expect("took longer than 1 s" in t["plan.dxf"] and "Inside a content control" in t["rich.docx"],
+           "V14 a file that takes too long is skipped with a note; the others are read")
+    harness.EXTRACT_PY = orig.replace("def dxf_text(data):\n", "def dxf_text(data):\n    import time; time.sleep(30)\n")
+    agent.ledger.deliverables.clear()
+    for n in ("rich.docx", "plan.dxf", "long.xlsx"):
+      agent.ledger.add_deliverable(os.path.join(work, "output", n))
+    began = time.monotonic()
+    texts, names = await agent.review_texts(2)
+    t = {os.path.basename(p): v for p, v in texts.items()}
+    expect(time.monotonic() - began < 10 and "Inside a content control" in t["rich.docx"]
+           and "ran out of time" in t["plan.dxf"] and "ran out of time" in t["long.xlsx"] and names,
+           "V14 an extraction stopped by its timeout keeps the files read before it")
+  finally:
+    harness.EXTRACT_PY = orig
+
+
+def harness_per_file():
+  return int(harness.EXTRACT_PY.split("PER_FILE, TOTAL, MEMBER_MAX, BIG = ")[1].split(",")[0])
+
+
+async def test_v16_put_back():
+  harness.REVIEW_MODE = "quick"
+  harness.REVIEW_CAP_MIN, harness.REVIEW_CAP_MAX, harness.REVIEW_FIX_MIN_SEC = 0.5, 1.0, 2.0
+  harness.GRACE_SEC, harness.REVIEW_CALL_MIN_SEC = 1, 0.2
+  s, agent, work = await make(total=12.0, instruction=TASK, deliverables=["output/report.docx"])
+  agent.margin = lambda: 3.0
+  breaks = ("bash", {"command": "printf 'half written' > output/report.docx"})
+  fake = FakeModel(steps(("", [MAKE]), ("First summary.", []), ("Fixing.", [breaks], 0.3), ("Fixing it.", READ, 0.5)),
+                   reviewer(MAJORS))
+  agent.t0 = fake.t0 = time.monotonic()
+  rc.EVENTS.clear()
+  final = await agent.run()
+  with open(os.path.join(work, "output/report.docx"), "rb") as f:
+    data = f.read()
+  back = events("review_put_back")
+  expect(back and back[0]["paths"] == [os.path.join(work, "output/report.docx")] and data.startswith(b"PK")
+         and final.startswith("First summary."),
+         "V16 a fix round cut after it broke a file that opened: the copy from before the round is put back")
+
+
 def main():
   saved = (harness.REVIEW_MODE, harness.ENGINEERING_PROMPT, harness.REVIEW_CAP_MIN, harness.REVIEW_CAP_MAX,
            harness.REVIEW_FIX_MIN_SEC, harness.REVIEW_FIX_REQUESTS, harness.GRACE_SEC,
-           harness.REVIEW_CALL_MIN_SEC)
+           harness.REVIEW_CALL_MIN_SEC, harness.EXTRACT_PY)
   tests = [test_v1_round_trip, test_v2_clean_first, test_v3_too_little_time, test_v4_reviewer_fails,
            test_v5_filter, test_v6_cancel, test_v7_fix_round_cut, test_v8_extract, test_v9_bare_names,
-           test_v10_modes]
+           test_v10_modes, test_v11_no_deliverable, test_v12_file_check, test_v13_quotes,
+           test_v14_extract_limits, test_v16_put_back]
   only = set(sys.argv[1:])
   for test in tests:
     if only and not any(name in test.__name__ for name in only):
@@ -368,7 +536,7 @@ def main():
     finally:
       (harness.REVIEW_MODE, harness.ENGINEERING_PROMPT, harness.REVIEW_CAP_MIN, harness.REVIEW_CAP_MAX,
        harness.REVIEW_FIX_MIN_SEC, harness.REVIEW_FIX_REQUESTS, harness.GRACE_SEC,
-       harness.REVIEW_CALL_MIN_SEC) = saved
+       harness.REVIEW_CALL_MIN_SEC, harness.EXTRACT_PY) = saved
       asyncio.run(rc.cleanup())
   for d in rc.DIRS:
     __import__("shutil").rmtree(d, ignore_errors=True)
