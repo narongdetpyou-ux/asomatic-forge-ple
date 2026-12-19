@@ -86,6 +86,26 @@ def scope_paths(instruction: str) -> list[str]:
   return found
 
 
+# "Save it as X.docx": a file name with no folder after a verb of producing
+BARE_RE = re.compile(
+    r"\b(?:save|name|call|title|deliver|submit|export|write|produce|issue)\w*\b[^.\n]{0,40}?"
+    r"\b(?:as|named|called)\s+[`'\"]?([A-Za-z0-9_][\w.\-]{0,120}?\.(?:docx|xlsx|xlsm|pdf|md|txt|csv|"
+    r"json|zip|dxf|pptx|xml|html|yaml|yml|ipynb|png|svg))\b",
+    re.I,
+)
+
+
+def bare_paths(instruction: str, workdir: str) -> list[str]:
+  """File names the task asks to save under with no folder: in the working
+  folder. The caller drops any that exist at the start (inputs)."""
+  found: list[str] = []
+  for match in BARE_RE.finditer(instruction or ""):
+    path = workdir.rstrip("/") + "/" + match.group(1)
+    if workdir and path not in found:
+      found.append(path)
+  return found
+
+
 @dataclass
 class Deliverable:
   path: str
@@ -110,6 +130,7 @@ class Ledger:
 
   deliverables: dict[str, Deliverable] = field(default_factory=dict)
   requirements: list[str] = field(default_factory=list)
+  review: str = ""  # the reviewer's findings being fixed; kept through compaction
   facts: list[str] = field(default_factory=list)
   read: dict[str, str] = field(default_factory=dict)  # path -> digest note
   input_hashes: set[str] = field(default_factory=set)
@@ -215,6 +236,8 @@ class Ledger:
     lines = [f"LEDGER (phase: {self.phase})", "Deliverables:"]
     for d in self.deliverables.values():
       lines.append(f"- {d.path}: {d.what}" + (" [draft saved]" if d.draft else ""))
+    if self.review:
+      lines += ["Reviewer findings being fixed:", self.review]
     if self.requirements:
       lines.append("Requirements:")
       lines += [f"- {r}" for r in self.requirements]

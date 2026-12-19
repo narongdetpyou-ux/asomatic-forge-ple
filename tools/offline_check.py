@@ -214,6 +214,7 @@ def test_trace():
 
 
 def main():
+  harness.REVIEW_MODE = "off"  # the review has its own suite
   test_trace()
   test_config()
   test_scope()

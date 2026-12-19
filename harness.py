@@ -53,6 +53,18 @@ MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 # the most. The fresh-context reviewer uses REVIEW_EFFORT.
 EFFORT = os.environ.get("REASONING_EFFORT") or "medium"
 REVIEW_EFFORT = os.environ.get("REVIEW_EFFORT") or "high"
+# The review after an early answer (designs/reviewer_plan_v3.md, quick level).
+# REVIEW_MODE: full (the full level falls back to quick until it exists),
+# quick, self (a fixed self-check message, no model call) or off.
+REVIEW_MODE = (os.environ.get("REVIEW_MODE") or "full").strip().lower()
+REVIEW_ROUNDS = int(os.environ.get("REVIEW_ROUNDS") or 2)
+REVIEW_CAP_MIN, REVIEW_CAP_MAX = 60.0, 120.0  # the reviewer gets 0.08T within these
+REVIEW_FIX_MIN_SEC = 120.0  # the least time a fix round needs after the review
+REVIEW_CALL_MIN_SEC = 10.0  # the least time worth a reviewer call
+REVIEW_FIX_REQUESTS = 40  # model requests in a fix round before it must answer
+REVIEW_MAJORS = 8  # major findings sent back, at most
+REVIEW_TOKENS = 24000
+ENGINEERING_PROMPT = (os.environ.get("ENGINEERING_PROMPT") or "1") != "0"
 # Our own cap on a task's time, within the evaluator's agent_timeout_sec, and
 # the longest one command may block.
 TIME_CAP_SEC = int(os.environ.get("TIME_CAP_SEC", "3600"))
@@ -220,6 +232,381 @@ missing, empty, invalid or still contain placeholder text.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
+
+ENGINEERING = """
+
+Engineering discipline:
+- Give every quantity with its units, and convert units explicitly in code.
+- Where the task involves design or verification checks, include a checks table: item, code and clause, load \
+combination, demand, capacity, ratio, result.
+- Use the latest revision of each input; when documents disagree, record the conflict, the reading you took and why.
+- State the assumptions that govern a result.
+- Check each key result against a rough independent estimate (order of magnitude and sign)."""
+
+REVIEW_SYSTEM = """You are an independent senior engineer reviewing another engineer's deliverables before \
+they are issued. You see the task, the text extracted from each deliverable, the engineer's summary and the names \
+of the project files. You do not see the project documents, so never judge a value against them.
+
+Check, in this order of importance:
+E8 Requirements: every item the task asks for is present.
+E3 Demand and capacity: each check shows demand, capacity, their ratio and the result, and the ratio agrees with \
+the numbers.
+E9 Consistency: the same quantity has the same value in every file, table and the summary.
+E1 Units: every quantity has units, and conversions are right.
+E7 Magnitude and sign: key numbers are plausible in size and sign, under the conventions the deliverable states.
+E10 Criteria and load cases: every load case and limit state the task or the deliverable's own criteria require \
+is checked (strength and serviceability), and safety factors are applied once.
+E2 Basis: each check names the code, its edition and the clause or equation, and the load combination.
+E6 Assumptions: the assumptions that govern a result are stated.
+
+Report only gaps you can show. Each finding quotes, word for word, text you can see: for a missing item, the \
+task's words that ask for it (task_quote); otherwise the deliverable's words (file_quote), with the numbers if you \
+redid the arithmetic. Text marked as truncated is not missing. Mark a finding major only if you would refuse to \
+issue the deliverable because of it.
+
+Answer with JSON only, in this form:
+{"findings": [{"check": "E8", "severity": "major", "file": "<path>", "where": "<section, table or cell>", \
+"task_quote": "<exact words>", "file_quote": "<exact words>", "problem": "<what is wrong>", "fix": "<what to \
+change>"}], "summary": "<one line>"}
+Use an empty findings list when nothing needs fixing."""
+
+REVIEW_RULES = (
+    "Rules: change the deliverable files themselves, rebuilding them with your scripts. Before you change a number"
+    " the reviewer questions, recompute it with code from the project documents; if the reviewer is wrong, keep"
+    " your value and say why in one line of your summary. Do not add anything the task did not ask for, and do not"
+    " remove correct content or sections. About {minutes} minutes are left. When you are done, answer again with"
+    " your summary.")
+
+SELF_CHECK = (
+    "[harness] About {minutes} minutes are left. Before you finish: re-read the task and list every item it asks"
+    " for; open each deliverable and check it against that list, and check units, each demand against its"
+    " capacity, the revisions you used and your assumptions. Fix any gap in the files themselves, rebuilding them"
+    " with your scripts. Do not add anything the task did not ask for. Then answer again with your summary.")
+
+# the reviewer's checks, most important first (E4 revisions and E5 document
+# conflicts need the documents, which the quick level does not see)
+REVIEW_ORDER = ("E8", "E3", "E9", "E1", "E7", "E10", "E2", "E6")
+
+
+def parse_findings(text: str) -> list[dict[str, Any]] | None:
+  """The reviewer's findings from its JSON answer, or None when it is not JSON."""
+  body = (text or "").strip()
+  fence = re.search(r"```(?:json)?\s*(.*?)```", body, re.S)
+  if fence:
+    body = fence.group(1).strip()
+  candidates = [body]
+  start, end = body.find("{"), body.rfind("}")
+  if 0 <= start < end:
+    candidates.append(body[start : end + 1])
+  for candidate in candidates:
+    try:
+      data = json.loads(candidate)
+    except ValueError:
+      continue
+    items = data.get("findings") if isinstance(data, dict) else data if isinstance(data, list) else None
+    if isinstance(items, list):
+      return [f for f in items if isinstance(f, dict)]
+  return None
+
+
+def _norm(text: Any) -> str:
+  text = str(text or "").replace("\u2018", "'").replace("\u2019", "'")
+  return " ".join(text.replace("\u201c", '"').replace("\u201d", '"').split()).lower()
+
+
+def quoted(quote: Any, source: str) -> bool:
+  """True when the quote, or each part of it around an ellipsis, is in the
+  normalised source; quotes shorter than 8 characters prove nothing."""
+  parts = [p.strip() for p in re.split(r"\.\.\.|\u2026", _norm(quote)) if p.strip()]
+  return bool(parts) and sum(len(p) for p in parts) >= 8 and all(p in source for p in parts)
+
+
+def filter_findings(findings: list[dict[str, Any]], task: str, corpus: str
+                    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+  """Keeps findings whose quotes are really in the task or the deliverables.
+
+  Returns (majors to send, minors, dropped). A missing item (E8) must quote the
+  task; the others must quote the task or the files. Majors are ranked by
+  REVIEW_ORDER; basis and assumption findings (E2, E6) take at most two places.
+  """
+  task_n, corpus_n = _norm(task), _norm(corpus)
+  majors, minors, dropped = [], [], []
+  for f in findings:
+    code = str(f.get("check", "")).upper().strip()
+    if code not in REVIEW_ORDER or not str(f.get("problem", "")).strip():
+      dropped.append(f)
+      continue
+    in_task, in_files = quoted(f.get("task_quote"), task_n), quoted(f.get("file_quote"), corpus_n)
+    if not (in_task if code == "E8" else in_task or in_files):
+      dropped.append(f)
+      continue
+    f["check"] = code
+    (majors if str(f.get("severity", "")).lower() == "major" else minors).append(f)
+  majors.sort(key=lambda f: REVIEW_ORDER.index(f["check"]))
+  kept, basis = [], 0
+  for f in majors:
+    if f["check"] in ("E2", "E6"):
+      basis += 1
+    if (f["check"] in ("E2", "E6") and basis > 2) or len(kept) >= REVIEW_MAJORS:
+      minors.append(f)
+    else:
+      kept.append(f)
+  return kept, minors[:6], dropped
+
+
+# Text of the deliverables for the reviewer, by a standard-library script run in
+# the task container; it writes only its JSON under /tmp/.forge.
+EXTRACT_PY = r'''
+import html, io, json, os, re, subprocess, sys, tarfile, zipfile
+from xml.etree import ElementTree as ET
+
+PER_FILE, TOTAL, MEMBER_MAX, BIG = 40000, 200000, 20 * 1024 * 1024, 50 * 1024 * 1024
+TEXT = (".md", ".txt", ".csv", ".tsv", ".json", ".geojson", ".xml", ".html", ".htm", ".yaml", ".yml",
+        ".py", ".tex", ".log", ".ini", ".cfg", ".toml", ".svg")
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+
+
+def clip(text, cap):
+    if len(text) <= cap:
+        return text
+    if cap < 1000:
+        return "[not shown: the review text limit is reached]"
+    head = int(cap * 0.75)
+    tail = cap - head
+    return (text[:head] + "\n[truncated: kept the first %d and the last %d of %d characters]\n"
+            % (head, tail, len(text)) + text[-tail:])
+
+
+def para(p):
+    t = "".join(x.text or "" for x in p.iter(W + "t"))
+    style = p.find(W + "pPr/" + W + "pStyle")
+    s = (style.get(W + "val") or "").lower() if style is not None else ""
+    return "# " + t if t and (s.startswith("heading") or s == "title") else t
+
+
+def loose(xml, part, err):
+    """Text by pattern from XML that does not parse, with a visible warning."""
+    lines = []
+    for chunk in re.split(r"</(?:w|a):p>", xml.decode("utf-8", "replace")):
+        t = "".join(re.findall(r"<(?:w|a):t(?:\s[^>]*)?>([^<]*)</(?:w|a):t>", chunk))
+        if t.strip():
+            lines.append(html.unescape(t))
+    return ("[warning: %s is not well-formed XML (%s); Word may not open it; text read by pattern]\n"
+            % (part, err) + "\n".join(lines))
+
+
+def docx_text(data):
+    z = zipfile.ZipFile(io.BytesIO(data))
+    xml = z.read("word/document.xml")
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError as e:
+        return loose(xml, "word/document.xml", e)
+    body = root.find(W + "body")
+    out = []
+    for child in (list(body) if body is not None else []):
+        if child.tag == W + "p":
+            t = para(child)
+            if t.strip():
+                out.append(t)
+        elif child.tag == W + "tbl":
+            for tr in child.iter(W + "tr"):
+                cells = [" ".join(para(p) for p in tc.iter(W + "p")).strip() for tc in tr.findall(W + "tc")]
+                out.append("| " + " | ".join(cells) + " |")
+    return "\n".join(out)
+
+
+def xlsx_text(data):
+    z = zipfile.ZipFile(io.BytesIO(data))
+    names = set(z.namelist())
+    shared = []
+    if "xl/sharedStrings.xml" in names:
+        for si in ET.fromstring(z.read("xl/sharedStrings.xml")).findall(S + "si"):
+            shared.append("".join(t.text or "" for t in si.iter(S + "t")))
+    rels = {}
+    if "xl/_rels/workbook.xml.rels" in names:
+        for rel in ET.fromstring(z.read("xl/_rels/workbook.xml.rels")):
+            rels[rel.get("Id")] = rel.get("Target") or ""
+    sheets = ET.fromstring(z.read("xl/workbook.xml")).find(S + "sheets")
+    out, unsaved = [], 0
+    for sh in (list(sheets) if sheets is not None else []):
+        target = rels.get(sh.get(R + "id"), "")
+        path = target.lstrip("/") if target.startswith("/") else "xl/" + target
+        if path not in names:
+            continue
+        out.append("## Sheet: " + (sh.get("name") or "?"))
+        rows = {}
+        for c in ET.fromstring(z.read(path)).iter(S + "c"):
+            kind, f, v = c.get("t", "n"), c.find(S + "f"), c.find(S + "v")
+            value = v.text if v is not None else None
+            if kind == "s" and value is not None:
+                try:
+                    value = shared[int(value)]
+                except (ValueError, IndexError):
+                    pass
+            elif kind == "inlineStr":
+                value = "".join(x.text or "" for x in c.iter(S + "t"))
+            formula = f.text if f is not None and f.text else None
+            if formula and value is None:
+                unsaved += 1
+            if value is None and not formula:
+                continue
+            m = re.match(r"([A-Z]+)(\d+)", c.get("r") or "")
+            col, row = (m.group(1), int(m.group(2))) if m else ("?", 0)
+            cell = "%s=%s" % (col, "" if value is None else value)
+            if formula:
+                cell += " [=%s%s]" % (formula, "" if value is not None else ", no saved value")
+            rows.setdefault(row, []).append(cell)
+        for row in sorted(rows):
+            out.append("R%d: %s" % (row, "; ".join(rows[row])))
+    if unsaved:
+        out.insert(0, "[warning: %d formula cells have no saved value; a reader that does not recalculate"
+                      " sees them empty]" % unsaved)
+    return "\n".join(out)
+
+
+def pptx_text(data):
+    z = zipfile.ZipFile(io.BytesIO(data))
+    slides = sorted((n for n in z.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)),
+                    key=lambda n: int(re.findall(r"\d+", n)[-1]))
+    out = []
+    for n in slides:
+        out.append("## " + n.split("/")[-1])
+        out += [t.text for t in ET.fromstring(z.read(n)).iter(A + "t") if t.text]
+    return "\n".join(out)
+
+
+def pdf_text(path):
+    try:
+        r = subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True, timeout=20)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.decode("utf-8", "replace")
+    except Exception:
+        pass
+    try:
+        import fitz
+        with fitz.open(path) as doc:
+            return "\n".join("--- page %d ---\n%s" % (i + 1, p.get_text()) for i, p in enumerate(doc))
+    except Exception:
+        pass
+    try:
+        import pypdf
+        pages = pypdf.PdfReader(path).pages
+        return "\n".join("--- page %d ---\n%s" % (i + 1, p.extract_text() or "") for i, p in enumerate(pages))
+    except Exception:
+        pass
+    return "[no PDF text reader in this container, or the PDF has no text layer]"
+
+
+def dxf_text(data):
+    if data[:18] == b"AutoCAD Binary DXF":
+        return "[binary DXF, not extracted]"
+    lines = data.decode("utf-8", "replace").splitlines()
+    layers, counts, texts, entity = set(), {}, [], None
+    for i in range(0, len(lines) - 1, 2):
+        code, value = lines[i].strip(), lines[i + 1].rstrip("\r")
+        if code == "0":
+            entity = value.strip()
+        elif code == "2" and entity == "LAYER":
+            layers.add(value.strip())
+        elif code == "8" and entity not in (None, "LAYER"):
+            key = (entity, value.strip())
+            counts[key] = counts.get(key, 0) + 1
+        elif code in ("1", "3") and entity in ("TEXT", "MTEXT", "ATTRIB", "ATTDEF", "DIMENSION"):
+            texts.append(value)
+    out = ["Layers: " + ", ".join(sorted(layers)),
+           "Entities by type and layer: " + ", ".join("%s/%s: %d" % (e, l, n) for (e, l), n in sorted(counts.items())),
+           "Texts:"]
+    return "\n".join(out + texts)
+
+
+def archive_text(members, depth):
+    out, budget = [], 100 * 1024 * 1024
+    for name, size, read in members:
+        head = "### member: %s (%d bytes)" % (name, size)
+        if size > MEMBER_MAX or size > budget:
+            out.append(head + "\n[not extracted: too large]")
+            continue
+        budget -= size
+        try:
+            body = extract(name, read(), depth + 1)
+        except Exception as exc:
+            body = "[could not read: %s]" % exc.__class__.__name__
+        out.append(head + "\n" + body)
+    return "\n".join(out)
+
+
+def extract(name, data, depth=0):
+    low = name.lower()
+    if low.endswith((".zip", ".tar.gz", ".tgz")) and depth >= 2:
+        return "[nested archive not extracted]"
+    if low.endswith(".zip"):
+        z = zipfile.ZipFile(io.BytesIO(data))
+        return archive_text([(i.filename, i.file_size, (lambda i=i: z.read(i)))
+                             for i in z.infolist() if not i.is_dir()], depth)
+    if low.endswith((".tar.gz", ".tgz")):
+        t = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+        return archive_text([(m.name, m.size, (lambda m=m: t.extractfile(m).read()))
+                             for m in t.getmembers() if m.isfile()], depth)
+    if low.endswith(".docx"):
+        return docx_text(data)
+    if low.endswith((".xlsx", ".xlsm")):
+        return xlsx_text(data)
+    if low.endswith(".pptx"):
+        return pptx_text(data)
+    if low.endswith(".pdf"):
+        tmp = "/tmp/.forge/extract_tmp.pdf"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        return pdf_text(tmp)
+    if low.endswith(".dxf"):
+        return dxf_text(data)
+    if low.endswith(TEXT):
+        return data.decode("utf-8", "replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "[binary file, %d bytes, not extracted]" % len(data)
+
+
+def main():
+    out_path, workdir, paths = sys.argv[1], sys.argv[2], sys.argv[3:]
+    result = {"files": {}, "list": []}
+    remaining = TOTAL
+    cap = max(PER_FILE, TOTAL // max(1, len(paths)))
+    for p in paths:
+        try:
+            if not os.path.exists(p):
+                text = "[missing: the file does not exist]"
+            elif os.path.getsize(p) > BIG:
+                text = "[not extracted: larger than 50 MB]"
+            elif p.lower().endswith(".pdf"):
+                text = pdf_text(p)
+            else:
+                with open(p, "rb") as f:
+                    text = extract(p, f.read())
+        except Exception as exc:
+            text = "[could not read: %s: %s]" % (exc.__class__.__name__, str(exc)[:200])
+        text = clip(text, max(0, min(cap, remaining)))
+        remaining -= len(text)
+        result["files"][p] = text
+    for root, dirs, files in os.walk(workdir):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(files):
+            if len(result["list"]) < 200:
+                result["list"].append(os.path.relpath(os.path.join(root, name), workdir))
+        if len(result["list"]) >= 200:
+            break
+    with open(out_path, "w") as f:
+        json.dump(result, f)
+
+
+main()
+'''
+
 
 MCP_DIRECT = """
 
@@ -968,6 +1355,13 @@ class Agent:
     self.reminder_at: int | None = None
     self.user_msgs_ok = True
     self.first_remind = 0.0  # share of the time when the first reminder went out
+    # the review after an early answer
+    self.review_rounds = 0
+    self.review_next = False  # the last round sent major findings back
+    self.review_answer: str | None = None  # the model's summary before the round
+    self.review_sigs: dict[str, str | None] = {}
+    self.fix_requests: int | None = None  # model requests since the review message
+    self.self_checked = False
     self.writer_task: asyncio.Future | None = None
     self.busy = 0  # the agent's commands in flight; a writer waits for none
     self.idle = asyncio.Event()
@@ -983,29 +1377,33 @@ class Agent:
     """
     mcp = await self.connect_mcp()
     left = self.session.time_left()
+    system = SYSTEM.format(
+        workdir=self.session.workdir,
+        mcp=mcp,
+        minutes=int(left / 60) if left else "unlimited",
+        draft_min=int(left * DRAFT_BY / 60) if left else 20,
+    )
+    if ENGINEERING_PROMPT:
+      system = system.replace("\n\nWhen the work is done", ENGINEERING + "\n\nWhen the work is done", 1)
     self.messages = [
-        {
-            "role": "system",
-            "content": SYSTEM.format(
-                workdir=self.session.workdir,
-                mcp=mcp,
-                minutes=int(left / 60) if left else "unlimited",
-                draft_min=int(left * DRAFT_BY / 60) if left else 20,
-            ),
-        },
+        {"role": "system", "content": system},
         {"role": "user", "content": self.session.instruction},
     ]
     self.total_time = left
     self.t0 = time.monotonic()
     for path in forge.scope_paths(self.session.instruction):
       self.ledger.add_deliverable(path, source="scope")
+    if not self.ledger.deliverables:
+      # "Save it as X.docx" with no folder: the working folder
+      for path in forge.bare_paths(self.session.instruction, self.session.workdir):
+        self.ledger.add_deliverable(path, source="bare")
+    await self.start_recorder()
     if self.ledger.deliverables:
       self.messages[-1]["content"] += (
           "\n\n[harness] Paths this task appears to ask you to produce: "
           + ", ".join(self.ledger.deliverables)
           + ". Confirm or correct them with ledger_update."
       )
-    await self.start_recorder()
     if self.writers_on():
       self.writer_task = asyncio.ensure_future(self.writers())
     try:
@@ -1038,6 +1436,14 @@ class Agent:
         await self.salvage(cut.reply, head)
         return await self.finish("Time is almost up.")
       self.reminder_at = None
+      if self.fix_requests is not None:
+        self.fix_requests += 1
+        if self.fix_requests == REVIEW_FIX_REQUESTS:
+          self.harness_notes.append(
+              "[harness] The time for review fixes is over: save your files now and answer with"
+              " your summary.")
+        elif self.fix_requests >= REVIEW_FIX_REQUESTS + 5:
+          return await self.finish("The review fix round ran out of requests.")
       late = to_cut is not None and time.monotonic() >= asked + to_cut
       if late:
         self.late_tools(time.monotonic() - asked - to_cut, reply)
@@ -1068,6 +1474,9 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
+          if text and await self.review():
+            nudges, head = 0, ""
+            continue
           return await self.finish("The model answered.", answered=True)
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
@@ -1165,8 +1574,9 @@ class Agent:
     if used >= REVIEW_AT and "review" not in self.gates_passed:
       self.gates_passed.add("review")
       set_phase(self.ledger, "check")
-      note.append("[harness] CHECK phase: run check_deliverables, recompute the key"
-                  " numbers from calc/ and compare them with each deliverable.")
+      if not self.review_rounds:  # a review round brings its own instructions
+        note.append("[harness] CHECK phase: run check_deliverables, recompute the key"
+                    " numbers from calc/ and compare them with each deliverable.")
     if used >= FIX_UNTIL and "issue" not in self.gates_passed:
       self.gates_passed.add("issue")
       set_phase(self.ledger, "issue")
@@ -1216,6 +1626,11 @@ class Agent:
     """
     self.stop_writers()
     forge.stop_if_cancelled(self.session)
+    if self.review_rounds:
+      self.review_effect()
+      if not answered and self.review_answer:
+        # cut off during a fix round: the model's own last summary goes out
+        self.session.final_message, answered = self.review_answer, True
     if not self.ledger.deliverables:
       return self.session.final_message if answered else await self.model_finish(why)
     budget = forge.pending_budget(self.ledger) + 10
@@ -1242,6 +1657,208 @@ class Agent:
       text = (model_text if answered else model_text[:4000]) + "\n\n" + text
     self.session.final_message = text
     return text
+
+  # --- the review after an early answer (designs/reviewer_plan_v3.md) ----------
+
+  def review_effect(self) -> list[str]:
+    """Traces which deliverables changed since the review began; returns them."""
+    changed = [p for p, d in self.ledger.deliverables.items()
+               if d.sig is None or d.sig != self.review_sigs.get(p)]
+    trace("review_effect", round=self.review_rounds, changed=changed,
+          states={p: d.state for p, d in self.ledger.deliverables.items()})
+    return changed
+
+  async def review(self) -> bool:
+    """When the model answers with time left, checks its work before the end.
+
+    A reviewer in a fresh model call sees the task, the text of the
+    deliverables and the summary, never the work history, and lists gaps with
+    quotes. The quotes that are really there, the major findings first, go back
+    to the model for a fix round. Without a usable review the model gets a fixed
+    self-check once. Returns True when a message went out and the loop goes on.
+    """
+    mode = REVIEW_MODE if REVIEW_MODE in ("full", "quick", "self") else "off"
+    if mode == "off" or self.responses or not self.total_time:
+      return False
+    n = self.review_rounds + 1
+    if n > REVIEW_ROUNDS:
+      return False
+    if self.review_rounds:
+      changed = self.review_effect()
+      if not self.review_next or not changed:
+        trace("review", round=n, mode=mode, result="skipped: " + (
+            "the last round had no major finding" if not self.review_next else "no deliverable changed"))
+        return False
+    left = self.session.time_left()
+    cap = 0.0 if mode == "self" else min(REVIEW_CAP_MAX, max(REVIEW_CAP_MIN, 0.08 * self.total_time))
+    need = cap + REVIEW_FIX_MIN_SEC + self.margin()
+    if left is None or left < need:
+      trace("review", round=n, mode=mode, result="skipped: too little time",
+            left_s=None if left is None else round(left), need_s=round(need))
+      return False
+    self.stop_writers()
+    self.review_rounds, self.review_next = n, False
+    self.review_answer = self.session.final_message or None
+    self.review_sigs = {p: d.sig for p, d in self.ledger.deliverables.items()}
+    self.gates_passed.add("review")
+    set_phase(self.ledger, "check")
+    started = time.monotonic()
+    message, info = None, {"level": "self" if mode == "self" else "quick"}
+    if mode != "self":
+      try:
+        message, more = await self.quick_review(started + cap)
+        info.update(more)
+      except Exception as exc:  # pylint: disable=broad-except
+        forge.stop_if_cancelled(self.session, exc)
+        info["result"] = f"failed: {type(exc).__name__}: {clipped(str(exc), 200)}"
+    if message is None and info.get("result") == "clean":
+      trace("review", round=n, mode=mode, dur_s=round(time.monotonic() - started, 2), **info)
+      return False
+    if message is None:
+      # self mode, or the reviewer failed: the fixed self-check, once a run
+      left = self.session.time_left()
+      if self.self_checked or left is None or left < REVIEW_FIX_MIN_SEC + self.margin():
+        info["result"] = (info.get("result") or "self") + "; no self-check (sent already, or too late)"
+        trace("review", round=n, mode=mode, dur_s=round(time.monotonic() - started, 2), **info)
+        return False
+      self.self_checked = True
+      message = SELF_CHECK.format(minutes=max(1, int(left // 60)))
+      info["result"] = (info["result"] + "; self-check sent") if info.get("result") else "self-check sent"
+    else:
+      self.review_next = True
+    self.ledger.review = message[:2500]
+    self.messages.append({"role": "user", "content": message})
+    self.fix_requests = 0
+    trace("review", round=n, mode=mode, dur_s=round(time.monotonic() - started, 2), **info)
+    return True
+
+  async def quick_review(self, until: float) -> tuple[str | None, dict[str, Any]]:
+    """The quick level: one model call without tools, by the monotonic time
+    `until`. Returns the message for the model (None when there is nothing
+    major to fix, or the review failed) and what to trace."""
+    began = time.monotonic()
+    texts, names = await self.review_texts(max(5.0, min(40.0, until - began - 20)))
+    info: dict[str, Any] = {"extract_s": round(time.monotonic() - began, 2),
+                            "chars": sum(len(t) for t in texts.values())}
+    report = await self.checked("review")
+    checker = [f"{p}: {'; '.join(v)}" for p, v in report.items()
+               if v and not v[0].startswith("unreadable")]
+    budget = until - time.monotonic()
+    if budget < REVIEW_CALL_MIN_SEC:
+      info["result"] = "failed: no time left for the reviewer call"
+      return None, info
+    text = await self.review_call(REVIEW_SYSTEM, self.review_prompt(texts, names), budget)
+    findings = parse_findings(text)
+    if findings is None:
+      info.update(result="failed: the reviewer's answer is not JSON", answer=clipped(text, 300))
+      return None, info
+    corpus = "\n".join(texts.values()) + "\n" + (self.session.final_message or "")
+    majors, minors, dropped = filter_findings(findings, self.session.instruction, corpus)
+    info.update(findings=len(findings), kept_major=len(majors), kept_minor=len(minors),
+                dropped=len(dropped), checker=len(checker),
+                items=[clipped(f"{f.get('check')} {f.get('severity')}: {f.get('problem')}", 200)
+                       for f in majors + minors][:12],
+                dropped_items=[clipped(f"{f.get('check')}: {f.get('problem')}", 120) for f in dropped][:6])
+    if not majors and not checker:
+      info["result"] = "clean"
+      return None, info
+    info["result"] = "sent"
+    return self.review_message(majors, minors, checker), info
+
+  async def review_texts(self, timeout: float) -> tuple[dict[str, str], list[str]]:
+    """The text of each deliverable and the project's file names, from a
+    standard-library script in the container (it writes only under /tmp)."""
+    q, tag = shlex.quote, secrets.token_hex(4)
+    script, out = f"{forge.FORGE_DIR}/extract.py", f"{forge.FORGE_DIR}/extract_{tag}.json"
+    cmd = (f"mkdir -p {q(forge.FORGE_DIR)} && cat > {q(script)} <<'FORGE_EXTRACT_{tag}'\n{EXTRACT_PY}\n"
+           f"FORGE_EXTRACT_{tag}\ntimeout -k 2 {max(1, int(timeout))} python3 {q(script)} {q(out)}"
+           f" {q(self.session.workdir)} " + " ".join(q(p) for p in self.ledger.deliverables))
+    result = await forge.run(self.session, cmd, timeout + 5)
+    try:
+      data = json.loads((await self.session.read_file(out)).decode("utf-8", "replace"))
+    except Exception as exc:  # pylint: disable=broad-except
+      forge.stop_if_cancelled(self.session, exc)
+      raise RuntimeError("text extraction failed: "
+                         + clipped((result or {}).get("output") or "", 300)) from exc
+    return dict(data.get("files") or {}), list(data.get("list") or [])
+
+  def review_prompt(self, texts: dict[str, str], names: list[str]) -> str:
+    parts = ["Task:", self.session.instruction[:20000], "",
+             "The engineer's summary:", (self.session.final_message or "(none)")[:6000], "",
+             "Project files (names only):", "\n".join(names[:200]) or "(none)", "",
+             "Deliverables (text extracted by a script: tables are flattened, and '[truncated ...]' marks"
+             " text that is not shown, so never report that text as missing):"]
+    if not texts:
+      parts.append("(no deliverable file is registered: review the summary against the task)")
+    for path, text in texts.items():
+      parts += ["", f"### {path}", text]
+    return "\n".join(parts)
+
+  async def review_call(self, system: str, prompt: str, budget: float) -> str:
+    """One model call without tools; stops at the budget or a kit cancel."""
+    began = time.monotonic()
+    effort = {"reasoning_effort": REVIEW_EFFORT} if self.effort else {}
+    call = asyncio.ensure_future(client.chat.completions.create(
+        model=MODEL,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        **effort,
+        **{self.token_limit: REVIEW_TOKENS},
+    ))
+    flag = getattr(self.session, "cancelled", None)
+    waiter = asyncio.ensure_future(flag.wait()) if flag is not None else None
+    try:
+      await asyncio.wait([t for t in (call, waiter) if t is not None], timeout=max(0.0, budget),
+                         return_when=asyncio.FIRST_COMPLETED)
+    finally:
+      if waiter is not None:
+        waiter.cancel()
+    if not call.done():
+      call.cancel()
+      try:
+        await asyncio.wait_for(call, 0.2)
+      except (asyncio.CancelledError, Exception):  # pylint: disable=broad-except
+        pass
+      forge.stop_if_cancelled(self.session)
+      raise TimeoutError(f"the reviewer did not answer within {budget:.0f} s")
+    response = call.result()
+    usage = getattr(response, "usage", None)
+    cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None) or 0
+    report = getattr(self.session, "usage", None)
+    if usage is not None and report is not None:
+      await report(MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached)
+    choice = response.choices[0] if response.choices else None
+    text = (choice.message.content or "") if choice else ""
+    trace("call", reviewer=True, dur_s=round(time.monotonic() - began, 2),
+          prompt_tokens=getattr(usage, "prompt_tokens", None),
+          completion_tokens=getattr(usage, "completion_tokens", None), cached_tokens=cached,
+          finish=getattr(choice, "finish_reason", None), content=clipped(text, 600))
+    return text
+
+  def review_message(self, majors: list[dict[str, Any]], minors: list[dict[str, Any]],
+                     checker: list[str]) -> str:
+    left = self.session.time_left() or 0.0
+    lines = ["[harness] An independent reviewer read the task and your deliverables (it saw neither the"
+             " project documents nor your work). Fix these gaps, most important first:"]
+    k = 0
+    for item in checker:
+      k += 1
+      lines.append(f"{k}. [file check] {item}")
+    for f in majors:
+      k += 1
+      where = ", ".join(str(x) for x in (f.get("file"), f.get("where")) if x)
+      line = f"{k}. [{f['check']}] " + (f"{where}: " if where else "") + str(f.get("problem", "")).strip()
+      if f.get("task_quote"):
+        line += f' The task says: "{str(f["task_quote"])[:300]}".'
+      if f.get("file_quote"):
+        line += f' Your file says: "{str(f["file_quote"])[:300]}".'
+      if f.get("fix"):
+        line += " Suggested fix: " + str(f["fix"])[:400]
+      lines.append(line)
+    if minors:
+      lines.append("Minor, only if time allows: "
+                   + " | ".join(str(f.get("problem", ""))[:200] for f in minors))
+    lines.append(REVIEW_RULES.format(minutes=max(1, int(left // 60))))
+    return "\n".join(lines)
 
   def elapsed(self) -> float:
     return time.monotonic() - self.t0
@@ -1325,6 +1942,11 @@ class Agent:
     stats = await forge.stat_paths(self.session, paths) if self.ledger.stat_ok and paths else None
     for path in paths:
       d = self.ledger.deliverables[path]
+      if d.source == "bare" and (stats is None or stats.get(path)):
+        # a file there at the start is an input, never a deliverable
+        del self.ledger.deliverables[path]
+        trace("bare_dropped", path=path, exists=stats is not None)
+        continue
       if stats is not None:
         d.sig = stats.get(path, "")
         if not d.sig:

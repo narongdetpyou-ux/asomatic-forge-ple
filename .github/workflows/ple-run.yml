@@ -97,6 +97,7 @@ jobs:
           "$python" -m pip install -q -r requirements.txt
           "$python" tools/offline_check.py
           "$python" tools/rescue_check.py
+          "$python" tools/review_check.py
 
   # The run-ple-probe label: checks NVIDIA's API catalog (if the NVIDIA_API_KEY
   # secret is set) and the OpenRouter key, without building any task.
