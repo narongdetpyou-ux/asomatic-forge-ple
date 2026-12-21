@@ -1,0 +1,62 @@
+name: Kaggle proxy access check
+on:
+  push:
+    branches: [check/kaggle-proxy-20261221]
+    paths: ['.github/workflows/kaggle-proxy-access.yml']
+permissions: {}
+jobs:
+  access:
+    if: github.repository == 'narongdetpyou-ux/asomatic-forge-ple'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Check quota and short-lived token only
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          python3 -I -B - <<'PY'
+          import datetime as dt
+          import http.client, json, os, sys
+          from urllib.parse import urlsplit
+
+          key = os.environ.pop("KAGGLE_API_TOKEN", "").strip()
+          if not key or any(ord(c) < 33 or ord(c) > 126 for c in key):
+              sys.exit("KAGGLE_API_TOKEN missing or invalid format")
+
+          def check(method):
+              # Kaggle SDK RPCs only. No redirects, response logging or saved tokens.
+              conn = http.client.HTTPSConnection("api.kaggle.com", timeout=20)
+              try:
+                  conn.request("POST", "/v1/models.ModelProxyApiService/" + method,
+                               body=b"{}", headers={"Authorization": "Bearer " + key,
+                               "Content-Type": "application/json", "Accept": "application/json",
+                               "User-Agent": "kaggle-proxy-access-check/1.0"})
+                  resp = conn.getresponse()
+                  if resp.status != 200:
+                      return "HTTP " + str(resp.status)
+                  obj = json.loads(resp.read(131072))
+                  if method == "GetModelProxyQuotas":
+                      rows = obj.get("quotaBalances")
+                      if not isinstance(rows, list) or not rows:
+                          return "NO BALANCES"
+                      if not all(isinstance(r, dict) and r.get("refillPeriod") for r in rows):
+                          return "UNEXPECTED BALANCES"
+                      return "OK"
+                  token = obj.get("token")
+                  url = urlsplit(obj.get("baseUri", ""))
+                  if not isinstance(token, str) or not token.strip() or url.scheme != "https" or not url.hostname:
+                      return "INVALID TOKEN RESPONSE"
+                  expiry = dt.datetime.fromisoformat(obj["expiryTime"].replace("Z", "+00:00"))
+                  return "OK" if expiry > dt.datetime.now(dt.timezone.utc) else "EXPIRED"
+              except Exception:
+                  return "CONNECTION OR FORMAT ERROR"
+              finally:
+                  conn.close()
+
+          quota = check("GetModelProxyQuotas")
+          print("QUOTA", quota)
+          auth = "SKIPPED" if quota == "HTTP 401" else check("CreateDefaultModelProxyToken")
+          print("PROXY_AUTH", auth)
+          sys.exit(0 if quota == auth == "OK" else 1)
+          PY
