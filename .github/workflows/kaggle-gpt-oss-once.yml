@@ -1,0 +1,97 @@
+name: Measure one GPT-OSS call
+on:
+  push:
+    branches: [check/kaggle-proxy-20261221]
+    paths: ['.github/workflows/kaggle-gpt-oss-once.yml']
+permissions: {}
+jobs:
+  measure:
+    if: github.repository == 'narongdetpyou-ux/asomatic-forge-ple' && github.event.before == '8be77b6cdb2113c7fd7cfc0beb228a402068e3c5' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Measure one completion without retries
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          python3 -I -B -u - <<'PY'
+          import os, json, sys, time, http.client
+          from decimal import Decimal as D
+          from urllib.parse import urlsplit
+          key = os.environ.pop("KAGGLE_API_TOKEN", "").strip()
+          model = "openai/gpt-oss-120b"
+          def post(host, path, auth, data, timeout=12):
+              c = http.client.HTTPSConnection(host, timeout=timeout)
+              try:
+                  c.request("POST", path, json.dumps(data).encode(), {"Authorization":"Bearer "+auth, "Content-Type":"application/json", "User-Agent":"kaggle-quota-check/1"})
+                  r = c.getresponse()
+                  if r.status != 200:
+                      print("CHECK HTTP", r.status)
+                      return {}
+                  return json.loads(r.read(262144), parse_float=D)
+              finally:
+                  c.close()
+          def api(method):
+              return post("api.kaggle.com", "/v1/models.ModelProxyApiService/"+method, key, {})
+          def quota():
+              q = {}
+              for r in api("GetModelProxyQuotas")["quotaBalances"]:
+                  p = str(r["refillPeriod"]).upper().split("_")[-1]
+                  p = {"1":"DAILY", "2":"MONTHLY"}.get(p,p)
+                  if p in ("DAILY","MONTHLY"):
+                      q[p] = (D(str(r.get("quotaUsed",0))), D(str(r["totalQuotaAllowed"])), r.get("refillTime"))
+              if len(q) != 2:
+                  raise ValueError()
+              return q
+          def run():
+              if not key:
+                  sys.exit("CHECK MISSING SECRET")
+              proxy = api("CreateDefaultModelProxyToken")
+              u = urlsplit(proxy["baseUri"])
+              host = u.hostname or ""
+              if u.scheme != "https" or not host.endswith((".kaggle.net",".kaggle.com")) or u.port not in (None,443) or not proxy["token"]:
+                  sys.exit("CHECK INVALID PROXY")
+              base = u.path.rstrip("/").removesuffix("/v1").removesuffix("/openapi")
+              before = quota()
+              time.sleep(4)
+              if before != quota() or any(a >= b for a,b,_ in before.values()):
+                  sys.exit("CHECK UNSTABLE OR EXHAUSTED")
+              print("CHECK BASELINE STABLE")
+              body = {"model":model,"messages":[{"role":"user","content":"Reply only with OK."}],"max_tokens":128}
+              good = False
+              try:
+                  obj = post(host,base+"/openapi/v1/chat/completions",proxy["token"],body,60)
+                  choice = obj["choices"][0]
+                  text = choice["message"]["content"] or ""
+                  good = text.strip() == "OK"
+                  print("CHECK EXACT_OK",good,"MODEL_MATCH",obj.get("model") in (model,"gpt-oss-120b"))
+                  usage = obj.get("usage") or {}
+                  for k in ("prompt_tokens","completion_tokens","total_tokens","cost"):
+                      if type(usage.get(k)) in (int,D):
+                          print("CHECK",k,usage[k])
+              except Exception:
+                  print("CHECK COMPLETION UNCONFIRMED")
+              start = time.monotonic()
+              last = None
+              for wait in (0,5,15,30,60,120,180):
+                  time.sleep(max(0, start+wait-time.monotonic()))
+                  try:
+                      after = quota()
+                  except Exception:
+                      print("CHECK QUOTA UNAVAILABLE")
+                      continue
+                  if any(before[p][1:] != after[p][1:] or after[p][0] < before[p][0] for p in before):
+                      sys.exit("CHECK QUOTA PERIOD CHANGED")
+                  d,m = (after[p][0]-before[p][0] for p in ("DAILY","MONTHLY"))
+                  print("CHECK DELTA_USD",round(time.monotonic()-start),"s DAILY",format(d,"f"),"MONTHLY",format(m,"f"))
+                  if wait >= 15 and d == m and d > 0 and last == (d,m):
+                      break
+                  last = (d,m)
+              if not good:
+                  sys.exit("CHECK REPLY NOT CONFIRMED")
+          try:
+              run()
+          except Exception:
+              sys.exit("CHECK VALIDATION OR NETWORK ERROR")
+          PY
