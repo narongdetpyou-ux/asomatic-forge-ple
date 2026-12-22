@@ -168,6 +168,39 @@ class DataTest(unittest.TestCase):
     self.assertEqual(len(evidence.statements(unit)), evidence.NUMBERS)
 
 
+class DrawingTest(unittest.TestCase):
+  """A drawing written by hand, as on 22 December: one line too many, and no program opens it."""
+
+  PLAN = "/app/output/plan.dxf"
+  GOOD = ("0\nSECTION\n2\nTABLES\n0\nLAYER\n2\nGRID\n70\n0\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nGRID\n10\n0.0\n20\n-1.5\n1\n\n"
+          "0\nENDSEC\n0\nEOF\n")
+
+  def faults(self, data):
+    return forge.file_problems(self.PLAN, data if isinstance(data, bytes) else data.encode(), set())
+
+  def test_what_opens_is_left_alone(self):
+    for data in (self.GOOD, self.GOOD.replace("\n", "\r\n"), "\ufeff" + self.GOOD, re.sub(r"(?m)^(\d)$", r"  \1", self.GOOD), self.GOOD + "\n\n",
+                 self.GOOD + "\x1a", self.GOOD + "made by hand\n", self.GOOD.replace("\n", "\r"), b"AutoCAD Binary DXF\r\n\x1a\0\0\0SECTION\0"):
+      with self.subTest(data[:30]):
+        self.assertEqual(self.faults(data), [])
+
+  def test_a_missing_end_is_told_but_replaces_nothing(self):
+    faults = self.faults(self.GOOD.replace("0\nEOF\n", ""))
+    self.assertEqual((len(faults), forge.broken(faults)), (1, False), "some programs open it")
+    self.assertIn("0, EOF", faults[0])
+
+  def test_a_fault_is_told_with_its_place(self):
+    for data, place in ((self.GOOD.replace("LINE\n8", "LINE\n0\n8"), "line 21 holds 'GRID'"),
+                        ("A plan of the roof.\n", "line 1 holds 'A plan of the roof.'")):
+      with self.subTest(place):
+        faults = self.faults(data)
+        self.assertEqual((faults[0], forge.broken(faults)), ("not a valid DXF", True))
+        self.assertIn(place, faults[1])
+    checks = Evidence(f"Draw the plan and save it as {self.PLAN}.", "/app")
+    checks.check({self.PLAN: "Layers: GRID"}, {self.PLAN: faults}, "", {self.PLAN: "1"})
+    self.assertIn("1. /app/output/plan.dxf has this problem: not a valid DXF; line 1 holds", checks.message(10))
+
+
 class RewriteTest(unittest.TestCase):
   """E05: a file saved again is checked again; what held for the old one is gone."""
 

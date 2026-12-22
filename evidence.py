@@ -13,6 +13,8 @@ findings. A finding belongs to one version of a file and goes when it changes.
 
 from __future__ import annotations
 
+import bisect
+import collections
 import csv
 import functools
 import io
@@ -56,6 +58,11 @@ class SourceRef:
   parts: list[str] = field(default_factory=list)  # what was read, when it was not all
   how: str = ""  # the command that proves the state
   cited_in: list[str] = field(default_factory=list)
+  score: float = 0.0  # how much of the task's vocabulary its text has, for its length
+
+  def unread(self) -> bool:
+    """Whether nothing speaks for its having been read."""
+    return self.state == "listed" or self.state == "unknown" and not self.how
 
 
 @dataclass
@@ -596,7 +603,17 @@ _CUT = re.compile(r"^\[(?:truncated: kept|further (?:text|cells|slides|members) 
 _NO_TEXT = re.compile(r"\A\s*\[(?:binary file|binary DXF|no PDF text reader|not extracted|not shown|could not read|missing)")
 _LISTS = re.compile(r"^\s*(?:sudo\s+|time\s+)?(?:ls|find|tree|stat|du|file|echo|printf|mkdir|touch|basename|dirname|realpath|test|\[+"
                     r"|unzip\s+-\w*[lZ]\w*|zipinfo|tar\s+-?\w*t\w*|rm|chmod|cd|pwd|which|if|do|done|fi|then|exit)\b")
+SHELLS = (".sh", ".bash")
+SCRIPTS = SHELLS + (".py", ".js", ".ts", ".r", ".m", ".jl", ".pl", ".rb", ".awk", ".sql", ".ipynb")
+_HERE = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)([\w-]+)\1")
+_SAVED_TO = re.compile(r">>?[ \t]*['\"]?([^\s'\"<>|&;]+)|\btee[ \t]+(?:-a[ \t]+)?['\"]?([^\s'\"<>|&;]+)")  # the file an output goes to
 _READS_ON = re.compile(r"\s-exec\b|\bxargs\b|`|\$\(")
+_INLINE = re.compile(r"(\b(?:python3?|node|perl|Rscript)\s+(?:-\w+\s+)*-[ce]\s+)(?:\"((?:[^\"\\]|\\.)*)\"|'([^']*)')", re.S)
+# a call in a script that may read the file named beside it
+_READS = re.compile(r"(?<![a-z_])(?:open|read(?:[_.]?\w{1,20})?|load(?:s|txt|_workbook|_json|_yaml|_file|_text|_data|_csv|_pdf)?|i?glob|parse|run|call"
+                    r"|check_output|check_call|popen|system|getoutput|document|presentation|\w{0,12}(?:reader|file)|extract_\w{1,12}|convert_from_path)\(", re.I)
+_WRITES = re.compile(r"['\"][wax][bt]?\+?['\"]")  # the mode of an open() that does not read
+_PREFIX = re.compile(r"(?m)^(?:==> )?(?:[^\n:]*/)?([^\n:/]+\.\w{1,5})(?=:\S| <==$)")  # the file that grep, or head for several, puts before its text
 # "rev B" is a revision; "R1", "v2" and "issue 1" may be one, or a tag
 _EDITION = re.compile(r"[\s_\-.(]+(?:(?:rev(?:ision)?|ver(?:sion)?|amend(?:ment)?)[\s_\-.]*(?P<sure>\d{1,3}(?:\.\d+)*|[A-Z])"
                       r"|(?:r|v|issue[\s_\-]?)(?P<maybe>\d{1,2}(?:\.\d+)?))(?=$|[\s_\-.)])", re.I)
@@ -667,14 +684,50 @@ def _newer(a: str, b: str) -> bool:
   return a.isalpha() and b.isalpha() and a > b
 
 
-def uses(command: str) -> list[str]:
-  """The parts of a command that may read a file, without those that only list
-  names: a file named in the text of a memo was not read."""
+def _typed(command: str) -> tuple[str, str]:
+  """The shell's part of a command and its scripts. The text of a heredoc that
+  only goes to a document is in neither."""
+  scripts: list[str] = []
+  command = _INLINE.sub(lambda m: scripts.append(m[3] or re.sub(r"\\(.)", r"\1", m[2] or "")) or m[1], command)
+  lines, out, i = command.split("\n"), [], 0
+  ends: dict[str, list[int]] = {}
+  for n, line in enumerate(lines):
+    ends.setdefault(line.strip(), []).append(n)
+  while i < len(lines):
+    line, i = lines[i], i + 1
+    out.append(line)
+    here = _HERE.search(line)
+    at = ends.get(here[2], []) if here else []
+    stop = bisect.bisect_left(at, i)
+    if stop == len(at):
+      continue  # no heredoc, or one without an end
+    takes = re.split(r"[|;&]", line[:here.start()])[-1]  # the command that gets the text
+    to = _SAVED_TO.search(line) if re.search(r"\b(?:cat|tee)\b", takes) else None
+    name = (to[1] or to[2]).lower() if to else ""
+    if name.endswith(SHELLS) or not to and re.search(r"\b(?:ba|z)?sh\b", line):
+      out += lines[i:at[stop]]
+    elif not to or name.endswith(SCRIPTS):
+      scripts += lines[i:at[stop]]
+    i = at[stop] + 1
+  return "\n".join(out), "\n".join(scripts)
+
+
+def uses(command: str, script: bool = False) -> list[str]:
+  """The parts of a command, or of a script, that may read a file. Without those
+  that only list names, and without what a script says of a file: one named in a
+  list of sources or in the text of a memo was not read."""
+  shell, code = ("", command) if script else _typed(command)
   out = []
-  for part in re.split(r"[;\n]|&&|\|\|?", command):
+  for part in re.split(r"[;\n]|&&|\|\|?", shell):
     if part.strip() and (not _LISTS.match(part) or _READS_ON.search(part)):
       out.append(part.strip()[:2000])
+  for line in code.split("\n"):
+    if _READS.search(re.sub(r"\bopen\s*\(", "", line) if _WRITES.search(line) else line):
+      out.append(line.strip()[:2000])
   return out
+
+
+TASK_TEXT = "the task itself"  # its file holds the same words as the instruction
 
 
 class Sources:
@@ -684,13 +737,17 @@ class Sources:
   A name in a command proves less (`unknown`), a name in a listing nothing.
   """
 
-  def __init__(self):
+  def __init__(self, task: str = ""):
     self.refs: dict[str, SourceRef] = {}
     self.commands: list[str] = []
     self.used: list[tuple[str, int]] = []  # parts of commands that may read a file
     self.seen: dict[int, int] = {}  # a run of words -> the number of the command that showed it
     self.words: dict[str, int] = {}  # a word or number -> the same
+    self.heads: set[str] = set()  # the files whose names an output puts before their text
     self.readable: set[str] = set()  # the sources whose text could be compared
+    self.printed: set[str] = set()  # those whose text the harness itself gave the model
+    self.task = set(_grams(task))
+    self.task_words = {word for word in _words(task) if len(word) >= 5 and word.isalpha()}
     self.turn = 0  # see Evidence.stop
 
   def go_on(self, turn: int) -> None:
@@ -707,12 +764,17 @@ class Sources:
         self.refs[path] = SourceRef(f"S{len(self.refs) + 1}", path, sig)
       elif ref.sig != sig:
         ref.sig, ref.state, ref.parts, ref.how = sig, "listed", [], ""
+        self.printed.discard(path)
 
   def saw(self, command: str, output: str, tool: str = "bash") -> None:
     """One tool call: what was asked for and the output the model got."""
     n = len(self.commands)
     self.commands.append(" ".join(command.split())[:200])
-    self.used += [(part, n) for part in (uses(command) if tool == "bash" else [f'"{command}"'])]
+    parts = uses(command, tool == "script") if tool in ("bash", "script") else [f'"{command}"']
+    self.used += [(part, n) for part in parts]
+    if not parts:
+      return  # a listing: its names are in the text of an index or a transmittal too
+    self.heads.update(_PREFIX.findall(output))
     for gram in _grams(output):
       self.seen.setdefault(gram, n)
     for word in _words(output):
@@ -737,7 +799,7 @@ class Sources:
   def read(self, texts: dict[str, str]) -> None:
     """Sets each source's state from its own text (as a script extracted it) and
     what the tools showed. A source without a text is judged by the commands."""
-    marks, first, bags, turn = {}, {}, {}, self.turn
+    marks, first, bags, given, turn = {}, {}, {}, set(), self.turn
     for path, text in texts.items():
       self.go_on(turn)
       if path not in self.refs or _NO_TEXT.match(text):
@@ -745,18 +807,22 @@ class Sources:
       twin = first.setdefault(hash(text), path)  # a second copy of a file is the same source
       if twin in marks:
         marks[path], bags[path] = marks[twin], bags[twin]
+        given |= {path} if twin in given else set()
         continue
-      parts, total, bags[path] = {}, 0, set()
+      parts, total, bags[path], same = {}, 0, set(), 0
       for name, body in _sections(text):
         body = re.sub(r"(?m)^R\d+: .*$", lambda m: " ".join(v or f for _, v, f, _ in _xl_cells(m[0].split(": ", 1)[1])), body)
         grams = set(_grams(body))
         bags[path].update(_words(body))
         hits = {g for g in grams if g in self.seen}
-        total += len(grams)
+        total, same = total + len(grams), same + len(grams & self.task)
         old = parts.get(name, (set(), 0))
         parts[name] = (old[0] | hits, old[1] + len(grams))
       if total:
         marks[path] = (parts, total)
+      if total and same >= 0.8 * total:
+        given.add(path)
+    common = collections.Counter(word for bag in bags.values() for word in self.task_words & bag)
     shown = {}
     for path, (parts, _) in marks.items():
       for g in set().union(*(hits for hits, _ in parts.values())):
@@ -766,12 +832,18 @@ class Sources:
       self.go_on(turn)
       n = self._named(path)
       ref.state, ref.parts, ref.how = "listed" if n is None else "unknown", [], "" if n is None else self.commands[n]
+      if path in bags:
+        ref.score = sum(math.log(1 + len(bags) / common[word]) for word in self.task_words & bags[path]) / math.sqrt(50 + len(bags[path]))
+      if path in given or path in self.printed:
+        ref.state, ref.how = ("extracted", TASK_TEXT) if path in given else ("opened", "the harness gave its text")
+        continue
       if path not in marks:
         continue
       parts, total = marks[path]
       seen = set().union(*(hits for hits, _ in parts.values()))
       own = [g for g in seen if len(shown[g]) == 1]
-      if len(own) >= min(3, total):
+      # where nothing names the file, a phrase or two of a trade is no proof
+      if len(own) >= min(3, total) and (n is not None or posixpath.basename(path) in self.heads or len(own) >= min(40, 0.05 * total)):
         ref.how = self.commands[min(self.seen[g] for g in own)]
         ref.state = "extracted" if len(seen) >= 0.8 * total else "opened"
         if ref.state == "opened" and len(parts) > 1:
@@ -780,6 +852,10 @@ class Sources:
         ref.state = "unknown"  # a few words, or the same words from another edition
       elif len(bags[path]) >= 5 and sum(word in self.words for word in bags[path]) >= 0.7 * len(bags[path]):
         ref.state = "unknown"  # its words in another order: a table printed row by row
+
+  def documents(self) -> list[SourceRef]:
+    """The files that tell something new: neither the task's own text nor a form to fill in."""
+    return [ref for ref in self.refs.values() if ref.path in self.readable and ref.how != TASK_TEXT and not _FORM.search(ref.path)]
 
   def editions(self) -> list[tuple[SourceRef, SourceRef, bool]]:
     """(older edition that was read, newest edition that was not, whether the names surely say so)."""
@@ -796,7 +872,7 @@ class Sources:
           mark, last = other, ref
       older = [ref for other, ref in group if ref is not last and _newer(mark, other) and ref.state in ("opened", "extracted")]
       # the words that two editions share prove nothing about the later one
-      if older and last.path in self.readable and (last.state == "listed" or last.state == "unknown" and not last.how):
+      if older and last.path in self.readable and last.unread():
         out.append((older[-1], last, sure))
     return out
 
@@ -843,6 +919,9 @@ _GARBLED = re.compile(r"\t(?:ext\{|(?:imes|heta|au|frac)\b)|\x0crac\{|\x08(?:ar|
 # a source named only to say that it does not count
 _SET_ASIDE = re.compile(r"\b(?:supersed\w+|cancel\w+|withdrawn|obsolete|outdated|inapplicable|not (?:applicable|used|adopted|relevant|reviewed|opened|read)"
                         r"|excluded|out of scope|no longer)\b", re.I)
+_OLD = re.compile(r"archiv|supersed|cancel|obsolete|withdrawn|outdated|(?:^|/)old(?=[/_])", re.I)  # a file set aside by its path
+# a file to be filled in, which holds no facts
+_FORM = re.compile(r"(?:^|[/_\-. ])(?:templates?|blank|skeleton|schemas?)(?=[/_\-. ]|$)", re.I)
 _ASSUMED = re.compile(r"\bassum\w+|\btaken as\b|\bconservatively\b", re.I)
 _SAYS_OK = re.compile(r"\b(?:ok|okay|pass(?:es|ed)?|satisf\w+|compl(?:y|ies|iant)|adequate|acceptable|within (?:the )?(?:limit|allowable|tolerance)s?)\b|[\u2713\u2714\u2705]", re.I)
 
@@ -1103,7 +1182,7 @@ class Evidence:
     # a task about one building: "Building B" beside a value then says nothing more
     places = about(task)[1].get("point", frozenset())
     self.subject = frozenset(p for p in places if _WHOLE.match(p) and sum(q.split()[0] == p.split()[0] for q in places) == 1)
-    self.sources = Sources()
+    self.sources = Sources(task)
     self.findings: dict[tuple[str, ...], Finding] = {}
     self.sent: list[Finding] = []
     self.cache: dict[str, tuple[str, list[Finding], list[Claim]]] = {}  # unit -> version, findings, numbers
@@ -1354,13 +1433,14 @@ class Evidence:
   def _read(self, found: list[Unit], final: str) -> Iterator[Finding]:
     """Files the deliverables or the task name that no command has shown."""
     refs = self.sources.refs
+    own = {unit.name for unit in found}  # named in the answer or a list, such a name means the saved file
     # a file's text says only the name: any file of that name may be the one that was read
     shown, turn = {posixpath.basename(ref.path) for ref in refs.values() if ref.state in ("opened", "extracted")}, self.sources.turn
     for ref in refs.values():
       self.sources.go_on(turn)
       ref.cited_in, first, name = [], "", posixpath.basename(ref.path)
       for unit in found + [Unit(FINAL, final)]:
-        line = "" if unit.ext == "py" or unit.name == name else cites(unit.text, ref.path)
+        line = "" if unit.ext == "py" or name in own else cites(unit.text, ref.path)
         if line and not _SET_ASIDE.search(line):
           ref.cited_in.append(unit.key)
           first = first or line
@@ -1368,10 +1448,8 @@ class Evidence:
         yield Finding("", 3, "unread", "confirmed" if ref.state == "listed" else "uncertain",
                       f"names {name}, but no command has shown any of its text", ref.cited_in[0],
                       file_quote=first[:240], version=self._version(ref.cited_in[0]), topic=name)
-    for n in named(self.task):
-      path = posixpath.normpath(posixpath.join(base_folder(self.task, self.workdir), n.name))
-      ref = refs.get(path) or next((x for x in refs.values() if n.name and x.path.endswith("/" + n.name.lstrip("./"))), None)
-      if n.role == "input" and not n.folder and ref is not None and ref.state == "listed" and ref.path in self.sources.readable:
+    for n, ref in self._pointed():
+      if ref.state == "listed" and ref.path in self.sources.readable:
         yield Finding("", 3, "unread", "confirmed", f"the task points to {ref.path}, but no command has shown any of its text",
                       task_quote=self.task[n.at:n.end])
     left = [(self._bears(ref.path, found), ref.path) for ref in refs.values()
@@ -1383,6 +1461,34 @@ class Evidence:
     for older, newest, sure in self.sources.editions():
       yield Finding("", 3, "old edition", "confirmed" if sure else "uncertain", f"{posixpath.basename(older.path)} was read, but not the later"
                     f" {newest.path}", method="revision marks in the file names")
+
+  def _pointed(self) -> Iterator[tuple[Named, SourceRef]]:
+    """The project files that the task itself names as input."""
+    refs = self.sources.refs
+    for n in named(self.task):
+      path = posixpath.normpath(posixpath.join(base_folder(self.task, self.workdir), n.name))
+      ref = refs.get(path) or next((x for x in refs.values() if n.name and x.path.endswith("/" + n.name.lstrip("./"))), None)
+      if n.role == "input" and not n.folder and ref is not None:
+        yield n, ref
+
+  def first_reads(self) -> list[SourceRef]:
+    """What to read when the work was done without the project's files, the most
+    telling first. [] when the commands opened enough of them.
+
+    Enough is little, as a run may need two files of forty: more than a tenth, or
+    four. Fewer are enough too while neither the task nor the files name an
+    unopened one, but none at all never is.
+    """
+    docs = self.sources.documents()
+    left = [ref for ref in docs if ref.unread()]
+    pointed = {ref.path for _, ref in self._pointed()}
+    opened = len(docs) - len(left)
+    if not left or opened > min(3, len(docs) // 10) or opened and not any(ref.cited_in or ref.path in pointed for ref in left):
+      return []
+    order = sorted(left, key=lambda ref: (ref.path not in pointed, bool(_OLD.search(ref.path)), not ref.cited_in, -ref.score, ref.path))
+    n = sum(ref.path in pointed for ref in left)
+    forms = [ref for ref in self.sources.refs.values() if ref.path in self.sources.readable and _FORM.search(ref.path) and ref.unread()]
+    return order[:n] + forms + order[n:]
 
   def _bears(self, path: str, found: list[Unit]) -> int:
     """How many words of a file's name the task or the deliverables use."""
@@ -1497,4 +1603,4 @@ class Evidence:
     return {"requirements": count([r.kind for r in self.requirements]), "sources": count([r.state for r in self.sources.refs.values()]),
             "files": self.checked, "numbers": self.standing, "unread_files": self.unread[:6], "findings": count([f"{f.kind}: {f.status}" for f in self.findings.values()]),
             "items": [f"{f.id} r{f.rank} {f.status} {self._short(f.file) if f.file else ''}: {f.problem}"[:220] for f in self.findings.values()][:20],
-            "sent": {f.id: f.status for f in self.sent}}
+            "to_read": len(self.first_reads()), "sent": {f.id: f.status for f in self.sent}}

@@ -14,27 +14,37 @@ written in that markup is read here as well:
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import shlex
+import textwrap
 from typing import Any
 
 SHELL = ("bash", "sh", "shell")
 PYTHON = ("python", "python3", "py")
 MAX_BLOCKS = 5  # blocks run from one answer; the model has not seen a result in between
 _OPEN = re.compile(r"^( {0,3})(`{3,}|~{3,})[ \t]*([\w+-]*)([^`\n]*)$")
+_RUN = SHELL + PYTHON + ("tool", "json")  # the languages of blocks that are calls
+_OPEN_BEHIND = re.compile(r"^(.*[^`\s])(`{3,}(?:" + "|".join(_RUN) + r")(?:[ \t][^`\n]*)?)$")  # with no space between: glued, not quoted
 _HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(?:(['\"])([^'\"\n]+)\1|\\?([A-Za-z_][\w.-]*))")
 _THINK = re.compile(r"^\s*<think>.*?(?:</think>|$)", re.S)
 # gpt-oss's markup (harmony): <|start|>role<|channel|>name to=recipient <|constrain|>type<|message|>text<|end|>
 _MARK = re.compile(r"<\|(start|channel|constrain|message|end|call|return)\|>")
 # the same where a server dropped the marks: commentary to=functions.bash json{"command": ...}
 _BARE_CALL = re.compile(r"(?:assistant)?(?:commentary|analysis)\s*to=([\w.\-]+)\s*(?:(?:json|code)\s*)?(?=\{)")
+# how a command starts that was sent off without the name of a tool
+_COMMAND = re.compile(
+    r"(?:\s*#[^\n]*\n)*\s*(?:\w+=\S*\s+)*(?:ls|cat|cd|pwd|find|grep|rg|head|tail|sed|awk|mkdir|cp|mv|rm|touch|echo|printf|python3?|pip3?|unzip|zip|tar"
+    r"|file|wc|sort|diff|tree|stat|du|pdf\w+|libreoffice|soffice|jq|strings|export|set|bash|sh|for|if)(?=[\s;]|$)")
 # what follows these marks where they are the markup's, and not text about it
 _ROLE = re.compile(r"\s*(?:assistant|user|system|developer|tool|python|browser|functions?\.)")
 _CHANNEL = re.compile(r"\s*(?:analysis|commentary|final)\b")
 _FIRST = re.compile(r"\s*(?:assistant)?((?:analysis|commentary|final)\b[^{\n]*)")
 _LATEX_N = re.compile(r"\\n(?:abla|u|eq?|ot|i|onumber|ewline|ewcommand|oindent|ormalsize|olimits)\b")
 _PREFIX = re.compile(r"^(?:functions?|tools?|default_api)\.(?=.)", re.I)
+_NOBODY = ("", "tool", "tools", "function", "functions", "code", "commentary")  # recipients that say nothing
+_JSON = re.compile(r"[{\[]\s*[\"{\[\]}]")
 _SHELL_NAMES = SHELL + ("terminal", "exec", "execute", "cmd", "command", "container.exec", "container.run", "local_shell", "zsh")
 _PYTHON_NAMES = PYTHON + ("ipython", "jupyter", "code_interpreter")
 
@@ -58,8 +68,8 @@ put four backticks around the block. These tools take a block with JSON:
 
 {tools}
 
-Write one block per answer, in the answer itself and not in your reasoning, and wait for its output. An answer without \
-a block ends the task."""
+Write one block per answer, in the answer itself and not in your reasoning, then stop and wait for its output: what you \
+write behind a block is dropped. An answer without a block ends the task."""
 
 
 def offer(tools: list[dict[str, Any]]) -> str:
@@ -122,26 +132,47 @@ def as_text(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list
 
 def _blocks(text: str) -> list[tuple[int, int, str, str, str, bool, str]]:
   """The fenced blocks: (start, end, language, rest of the first line, body, closed,
-  the end line that a heredoc in it lacks)."""
+  the end line that a heredoc in it lacks).
+
+  Kaggle passes several messages of gpt-oss on as one text with no line end in
+  between, so what follows a block's end can stand on the same line."""
   lines = text.split("\n")
   starts, at = [], 0
   for line in lines:
     starts.append(at)
     at += len(line) + 1
   starts.append(len(text))
+
+  def split(k, at):  # one line as two
+    lines[k:k + 1] = [lines[k][:at], lines[k][at:]]
+    starts.insert(k + 1, starts[k] + at)
+
   out, i = [], 0
   while i < len(lines):
+    if behind := _OPEN_BEHIND.match(lines[i]):
+      split(i, len(behind[1]))
+      i += 1
     m = _OPEN.match(lines[i])
     if not m:
       i += 1
       continue
     indent, mark, language = len(m[1]), m[2], m[3].lower()
     close = re.compile(r"^ {0,3}" + re.escape(mark[0]) + "{%d,}[ \t]*$" % len(mark))
-    end, until, lacks = None, "", ""
-    for k in range(i + 1, len(lines)):
+    # the end and the next block's start in one line; or the end and prose, as no line of a command or of JSON starts so
+    # (a lone word behind the mark starts a block in the text that a command writes, and a quote or bracket ends that text)
+    known, tick = "(?:" + "|".join(_RUN) + r")\b", re.escape(mark[0])
+    glued = re.compile(r"^ {0,3}" + re.escape(mark) + "(?:(?=" + tick + "{3,}" + known + r")|(?!" + tick + r"|[\"'\\)\]}]|\s*" + known
+                       + r"|[a-z][\w+-]*\s*$)(?=\s*(\S)))")
+    end, until, lacks, k = None, "", "", i
+    while (k := k + 1) < len(lines):
       if until:  # a fence inside a heredoc belongs to the file it writes
         until = "" if lines[k].strip() == until else until
       elif close.match(lines[k]):
+        end = k
+        break
+      elif language in _RUN and (first := glued.match(lines[k])) and (
+          language not in PYTHON or not first[1] or _is_python("\n".join(lines[i + 1:k]))):
+        split(k, first.end())
         end = k
         break
       elif language in SHELL:
@@ -156,6 +187,25 @@ def _blocks(text: str) -> list[tuple[int, int, str, str, str, bool, str]]:
     out.append((starts[i], starts[stop if end is None else stop + 1], language, m[4].strip(), body, end is not None, lacks))
     i = stop + 1
   return out
+
+
+def _is_python(code: str) -> bool:
+  """Whether code is whole as it stands: what follows it is then not in a string of it."""
+  try:
+    ast.parse(textwrap.dedent(code))
+  except (SyntaxError, ValueError, RecursionError, MemoryError):
+    return False
+  return True
+
+
+def around(text: str) -> str:
+  """An answer without its blocks that are calls."""
+  rest, at = [], 0
+  for start, end, language, *_ in _blocks(text):
+    if language in _RUN:
+      rest.append(text[at:start].strip())
+      at = end
+  return "\n".join(part for part in rest + [text[at:].strip()] if part)
 
 
 def native(text: str) -> tuple[list[tuple[str, str, bool]], str]:
@@ -310,11 +360,23 @@ def _python(code: str) -> dict[str, Any]:
   return {"command": f"python3 - <<'FORGE_PYTHON'\n{code}\nFORGE_PYTHON"}
 
 
+def _unfenced(body: str) -> str:
+  """A body without the one fence around it."""
+  return re.sub(r"\A\s*```\w*\n|\n```\s*\Z", "", body).strip()
+
+
+def _loose_call(body: str) -> tuple[str, dict[str, Any], str]:
+  """A call that names no tool and holds no block: a command alone, or nothing to run."""
+  if _COMMAND.match(body):
+    return "bash", {"command": body}, ""
+  return "tool", {}, "error: nothing was run: the call names no tool. Write the command as a ```bash block in your answer"
+
+
 def _native_calls(to: str, body: str, names: set[str], hint: str = "") -> list[tuple[str, dict[str, Any], str]]:
   """What a call in gpt-oss's markup asks for: tools with their arguments, and
   an error for the model where nothing can be run."""
-  text = re.sub(r"\A\s*```\w*\n|\n```\s*\Z", "", body).strip()
-  if not re.match(r"[{\[]\s*[\"{\[\]}]", text):  # plain code
+  text = _unfenced(body)
+  if not _JSON.match(text):  # plain code
     return [_native_call(to, None, text, names)]
   try:
     return [_native_call(to, value, "", names) for value in _values(text)]
@@ -359,16 +421,15 @@ def _native_call(to: str, value: Any, code: str, names: set[str]) -> tuple[str, 
   return name, given, f"error: nothing was run: there is no tool named {name!r} here; use one of " + ", ".join(sorted(names))
 
 
-def _json_call(body: str, names: set[str]) -> tuple[str, dict[str, Any]] | None:
-  """The tool and arguments a JSON body names, or None. Raises ValueError when it is not JSON."""
+def _json_call(body: str, names: set[str]) -> tuple[str, dict[str, Any], str] | None:
+  """The call a JSON body holds, or None when it names no tool. Raises ValueError when it is not JSON."""
   value = json.loads(body, strict=False)
   if not isinstance(value, dict):
     return None
-  name = str(value.get("name") or value.get("tool") or "").removeprefix("functions.")
-  args = value.get("arguments", value.get("args", value.get("parameters", {})))
-  if isinstance(args, str):
-    args = json.loads(args or "{}", strict=False)
-  return (name, args) if name in names and isinstance(args, dict) else None
+  name = _PREFIX.sub("", str(value.get("name") or value.get("tool") or ""))
+  if name not in names and name.lower() not in _SHELL_NAMES + _PYTHON_NAMES:
+    return None
+  return _native_call("", value, "", names)
 
 
 def take_calls(text: str, names: set[str], cut: bool = False, blocks: bool = True) -> tuple[str, list[dict[str, Any]]]:
@@ -382,13 +443,27 @@ def take_calls(text: str, names: set[str], cut: bool = False, blocks: bool = Tru
     blocks: Whether blocks are calls, and not only gpt-oss's markup.
 
   Returns:
-    The rest of the text and the calls, each with a name and its arguments as
-    JSON, or with an `error` for the model instead of being run.
+    The text before the first call, and the calls, each with a name and its
+    arguments as JSON, or with an `error` for the model instead of being run.
   """
   text, calls, spans = _THINK.sub("", text.replace("\r\n", "\n"), count=1), [], []
   own, text = native(text)
-  # a block beside such a call only shows what the call does
-  fenced = _blocks(text) if blocks and not own else []
+  sent = []  # (name, arguments, error) of the calls in the markup
+  loose = []  # what was sent off as a call that names no tool, and is no JSON: mostly a block, or a command alone
+  for to, body, ended in own:
+    if cut and not ended:
+      sent.append(("tool", {}, "error: the call was cut off at the output limit, so nothing was run. Write long files in parts"))
+    elif blocks and _PREFIX.sub("", to).lower() in _NOBODY and not _JSON.match(_unfenced(body)):
+      loose.append(body.strip())
+    else:
+      sent += _native_calls(to, body, names, " A ```bash block needs no escapes." if blocks else "")
+  if not all(error for _, _, error in sent):
+    loose = []  # a block beside a call that runs only shows what the call does
+  elif any(b[2] in _RUN for part in (text, *loose) for b in _blocks(part)):
+    text, sent, loose = "\n\n".join(part for part in (text, *loose) if part), [], []
+  elif blocks:
+    sent = sent or [_loose_call(part) for part in loose]
+  fenced = _blocks(text) if blocks and not sent else []
   shell = any(b[2] in SHELL + ("tool",) for b in fenced)
   stopped = False
 
@@ -396,13 +471,9 @@ def take_calls(text: str, names: set[str], cut: bool = False, blocks: bool = Tru
     spans.append(span)
     calls.append({"name": name, "arguments": json.dumps(args or {}, ensure_ascii=False), **({"error": error} if error else {})})
 
-  for to, body, ended in own:
-    if cut and not ended:
-      add((0, 0), "tool", error="error: the call was cut off at the output limit, so nothing was run. Write long files in parts")
-      continue
-    for name, args, error in _native_calls(to, body, names, " A ```bash block needs no escapes." if blocks else ""):
-      # an endpoint takes no other name back in the conversation
-      add((0, 0), re.sub(r"[^\w-]", "_", name, flags=re.A)[:64] or "tool", args, error)
+  for name, args, error in sent:
+    # an endpoint takes no other name back in the conversation
+    add((0, 0), re.sub(r"[^\w-]", "_", name, flags=re.A)[:64] or "tool", args, error)
   for start, end, language, info, body, closed, lacks in fenced:
     span = (start, end)
     if language not in SHELL + PYTHON + ("tool", "json") or not body.strip():
@@ -428,7 +499,9 @@ def take_calls(text: str, names: set[str], cut: bool = False, blocks: bool = Tru
       try:
         call = _json_call(body, names)
       except (ValueError, RecursionError) as exc:
-        if language == "tool":
+        if language == "tool" and _COMMAND.match(body):
+          add(span, "bash", {"command": body})
+        elif language == "tool":
           add(span, "tool", error=f"error: the block is not valid JSON ({exc}); send it again")
         continue
       if call:
@@ -442,12 +515,9 @@ def take_calls(text: str, names: set[str], cut: bool = False, blocks: bool = Tru
         add((0, len(text)), *call)
     except (ValueError, RecursionError):
       pass
-  if len(calls) > MAX_BLOCKS:
-    for call in calls[MAX_BLOCKS:]:
-      call["error"] = f"error: not run: an answer may hold {MAX_BLOCKS} blocks at most"
-  rest, at = [], 0
-  for start, end in spans:
-    rest.append(text[at:start])
-    at = end
-  rest.append(text[at:])
-  return "\n".join(part.strip() for part in rest if part.strip()), calls
+  # the same call twice in a row, as a bash block and as a tool block, is one
+  calls = [call for before, call in zip([None, *calls], calls) if call != before or "error" in call]
+  for call in calls[MAX_BLOCKS:]:
+    call["error"] = f"error: not run: an answer may hold {MAX_BLOCKS} blocks at most"
+  # what stands behind the first block was written without its output ("the files have been created"), so it is not kept
+  return (text[:spans[0][0]] if fenced and spans else "" if spans and spans[0][1] else text).strip(), calls

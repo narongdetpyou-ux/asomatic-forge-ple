@@ -68,7 +68,7 @@ ARCHIVES = (".zip",) + TAR_TYPES
 # open. Only a broken deliverable is ever restored, rebuilt or written.
 REBUILD = ("missing", "empty", "not a valid zip/Office file", "zip member corrupt",
            "zip has no entries", "not a valid tar.gz", "tar has no entries",
-           "not a valid PDF", "invalid JSON")
+           "not a valid PDF", "invalid JSON", "not a valid DXF")
 
 
 def scope_paths(instruction: str) -> list[str]:
@@ -266,6 +266,24 @@ class Ledger:
     return text if len(text) <= limit else text[: limit - 40] + "\n[ledger clipped]"
 
 
+DXF_END = "the DXF does not end with the pair 0, EOF"  # some programs open it all the same
+
+
+def dxf_fault(data: bytes) -> str:
+  """Where a text DXF stops being one, or "": it is made of pairs of lines, a
+  number that says what follows and the value. One line too many, as a hand-made
+  file easily has, and no program opens it. What stands behind the end is ignored."""
+  if data.startswith(b"AutoCAD Binary DXF"):
+    return ""
+  lines = data.removeprefix(b"\xef\xbb\xbf").rstrip().splitlines()
+  for n in range(0, len(lines), 2):
+    if not re.fullmatch(rb"\s*-?\d{1,4}\s*", lines[n]):
+      return f"line {n + 1} holds {lines[n][:40].decode('utf-8', 'replace').strip()!r} where a DXF group code belongs"
+    if int(lines[n]) == 0 and lines[n + 1 : n + 2] and lines[n + 1].strip() == b"EOF":
+      return ""
+  return DXF_END
+
+
 def file_problems(path: str, data: bytes | None, inputs: set[str]) -> list[str]:
   """Returns problems with one deliverable's bytes; empty when it looks real."""
   if data is None:
@@ -308,6 +326,10 @@ def file_problems(path: str, data: bytes | None, inputs: set[str]) -> list[str]:
     if not data.startswith(b"%PDF"):
       problems.append("not a valid PDF")
     text = ""
+  elif low.endswith(".dxf"):
+    text = data[:MAX_CHECK_BYTES].decode("utf-8", "ignore")
+    if fault := dxf_fault(data):
+      problems += [fault] if fault == DXF_END else ["not a valid DXF", fault]
   elif low.endswith(".json"):
     text = data.decode("utf-8", "ignore")
     try:

@@ -373,6 +373,34 @@ class SourcesTest(unittest.TestCase):
     self.assertEqual(self.state(("cat /app/inputs/boring_log.txt > /tmp/copy.txt", "")), "unknown")
     self.assertEqual(self.state(("python3 -c \"open('/app/inputs/boring_log.txt').read()\"", "")), "unknown")
 
+  def test_a_script_that_only_names_a_file_did_not_read_it(self):
+    run = "python3 - <<'EOF'\n{}\nEOF"
+    for says in ("rec = {'sources': ['boring_log.txt', 'survey.txt']}", 'memo = """# Soil\nValues are taken from boring_log.txt\n"""',
+                 "open('memo.md', 'w').write('from ' + 'boring_log.txt')", "ws.append(['Load case 1', 4.2, 'boring_log.txt'])",
+                 "loads.append(('Dead', 4.2, 'boring_log.txt'))", "memo.write('Dead load (D) from ' '\"boring_log.txt\"')"):
+      with self.subTest(says):
+        self.assertEqual(self.state((run.replace("{}", says), "saved")), "listed")
+        self.assertEqual(self.state(('python3 -c "\n' + says.replace('"', '\\"') + '\n"', "saved")), "listed")
+        self.sources.saw(says, "", "script")
+        self.sources.read({self.LOG: self.TEXT})
+        self.assertEqual(self.sources.refs[self.LOG].state, "listed", "as a file of its own")
+    for reads in ("print(len(open('/app/inputs/boring_log.txt').read()))", "df = pd.read_csv(base + '/boring_log.txt', sep=',')",
+                  "text = (BASE / 'boring_log.txt').read_text()", "out = subprocess.run(['cat', 'inputs/boring_log.txt'], capture_output=True)",
+                  "const text = fs.readFileSync('inputs/boring_log.txt', 'utf8')", "rec = json.load(open('boring_log.txt')); n = len(rec)"):
+      with self.subTest(reads):
+        self.assertEqual(self.state((run.replace("{}", reads), "42")), "unknown")
+    self.assertEqual(self.state(("bash <<'EOF'\ncat inputs/boring_log.txt > copy.txt\nEOF", "")), "unknown")
+    self.assertEqual(self.state(("python3 - <<'EOF' | tee run.log\nprint(len(open('inputs/boring_log.txt').read()))\nEOF", "4711")), "unknown")
+    self.assertEqual(self.state(('python3 -c "print(len(open(\\"inputs/boring_log.txt\\").read()))"', "4711")), "unknown")
+
+  def test_a_few_lines_found_by_a_search_are_reading(self):
+    lines = self.TEXT.splitlines()[13:15]
+    for shown in ("\n".join(f"inputs/boring_log.txt:{n}:{line}" for n, line in enumerate(lines, 14)), "==> inputs/boring_log.txt <==\n" + lines[0],
+                  "boring_log.txt:14:" + lines[0]):
+      with self.subTest(shown[:40]):
+        self.assertEqual(self.state(("grep -rn 'Depth 1[4-5]' inputs/", shown)), "opened")
+    self.assertNotEqual(self.state(("grep -rhn 'Depth 1[4-5]' inputs/", lines[0])), "opened", "with nothing to say where it is from")
+
   def test_a_part_names_which_part(self):
     text = "\n".join(f"## Sheet: {name}\nR1: A=Zone; B={name} load\n" + "\n".join(
         f"R{i}: A={name} zone {i}; B={i * k}.5" for i in range(2, 30)) for name, k in (("Dead", 3), ("Live", 7), ("Wind", 11)))
@@ -432,6 +460,76 @@ class SourcesTest(unittest.TestCase):
     checks.sources.saw("cat /app/inputs/boring_log.txt", self.TEXT)
     checks.sources.read({self.LOG: self.TEXT})
     self.assertEqual(checks.check(memo, {}, "", {MEMO: "1"}), [])
+
+
+class ReadFirstTest(unittest.TestCase):
+  """Which files a run must read that handed in its work without them."""
+
+  TASK = ("# Tank foundation\n\nRead brief/scope_note.txt first, then design the ring foundation of the storage tank. The project"
+          f" documents are in project/. Save the memo as {MEMO}. Start from the template in templates/.\n")
+  DOCS = {
+      "brief/scope_note.txt": "The scope covers one foundation under the northern vessel and nothing else besides it at all.",
+      "project/criteria.pdf": "Design criteria of the storage tank: the ring foundation rests on the design bearing pressure given here.",
+      "project/bolts.csv": "size,grade,count\nM20,8.8,12\nM24,10.9,16\nM30,10.9,4\nM36,8.8,2\nM42,8.8,1\nM48,8.8,1\n",
+      "project/survey.txt": "Levels taken by the surveyor on Monday morning before the crew arrived from the yard with the crane.",
+      "project/99_archive/criteria_2019.pdf": "Design criteria of the storage tank in 2019: the ring foundation rests on the design pressure of that year.",
+      "templates/memo_template.md": "Title, purpose, basis, results and checks go here, one heading each, in this very order please.",
+  }
+
+  def checks(self, *calls, docs=None, memo="The ring is 1.2 m wide.\n", final=""):
+    docs = {f"/app/{name}": text for name, text in (docs or self.DOCS).items()}
+    checks = Evidence(self.TASK, "/app")
+    checks.sources.list({path: "1" for path in docs})
+    for command, output in calls:
+      checks.sources.saw(command, output)
+    checks.sources.read(docs)
+    checks.check({MEMO: memo}, {}, final, {MEMO: "1"})
+    return checks
+
+  def order(self, *calls, **more):
+    return [ref.path.removeprefix("/app/") for ref in self.checks(*calls, **more).first_reads()]
+
+  def many(self, n):
+    return {f"project/doc_{i}.txt": " ".join(f"word{i}x{k}" for k in range(20)) for i in range(n)}
+
+  def test_the_order(self):
+    names = "\n".join(self.DOCS)
+    self.assertEqual(self.order(("find . -type f", names)), [
+        "brief/scope_note.txt", "templates/memo_template.md", "project/criteria.pdf", "project/bolts.csv", "project/survey.txt",
+        "project/99_archive/criteria_2019.pdf"], "what the task names, the forms, by the task's words, the archive last")
+    self.assertEqual(self.order(memo="The levels are in survey.txt.\n")[2], "project/survey.txt", "what the files cite goes before the rest")
+
+  def test_how_much_is_enough(self):
+    read = lambda n, docs: [("cat x", docs[f"project/doc_{i}.txt"]) for i in range(n)]
+    for total, opened, cited, wanted in ((5, 0, False, 5), (5, 1, True, 0), (12, 1, True, 11), (12, 1, False, 0), (12, 2, True, 0),
+                                         (60, 3, True, 57), (60, 4, True, 0), (1, 0, False, 1)):
+      with self.subTest(total=total, opened=opened, cited=cited):
+        docs = self.many(total)
+        memo = f"See doc_{total - 1}.txt.\n" if cited else "The ring is 1.2 m wide.\n"
+        self.assertEqual(len(self.order(*read(opened, docs), docs=docs, memo=memo)), wanted)
+
+  def test_a_form_that_was_read_is_no_document(self):
+    form = "templates/memo_template.md"
+    self.assertIn("project/criteria.pdf", self.order((f"cat {form}", self.DOCS[form])))
+    self.assertEqual(self.order(docs={form: self.DOCS[form]}), [], "with nothing but a form there is nothing to read")
+
+  def test_the_tasks_own_text_is_read_already(self):
+    docs = {"brief/scope_note.txt": self.TASK, "project/survey.txt": self.DOCS["project/survey.txt"]}
+    checks = self.checks(docs=docs)
+    self.assertEqual([ref.path for ref in checks.first_reads()], ["/app/project/survey.txt"])
+    self.assertEqual([f.kind for f in checks.findings.values() if "scope_note" in f.problem], [])
+
+  def test_names_in_a_listing_are_no_text_of_an_index(self):
+    docs = self.many(8)
+    index = "\n".join(docs)
+    checks = self.checks(("ls -R", index), docs={**docs, "project/index.txt": index})
+    self.assertEqual(checks.sources.refs["/app/project/index.txt"].state, "listed")
+
+  def test_the_saved_file_is_not_the_form_it_came_from(self):
+    docs = {**self.DOCS, "templates/memo.md": self.DOCS["templates/memo_template.md"]}
+    checks = self.checks(docs=docs, final="The memo is in /app/output/memo.md, from criteria.pdf.")
+    self.assertEqual([f.problem.split(",")[0] for f in checks.findings.values() if f.kind == "unread" and f.file],
+                     ["names criteria.pdf"])
 
 
 if __name__ == "__main__":

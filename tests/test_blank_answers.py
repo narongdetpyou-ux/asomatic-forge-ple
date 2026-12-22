@@ -428,8 +428,8 @@ class TextToolsTest(unittest.TestCase):
         ("```bash timeout=600\nmake\n```", "", [sh("make", timeout_sec=600)]),
         ("```sh\r\nls\r\npwd\r\n```\r\n", "", [sh("ls\npwd")]),
         ("- step\n  ```bash\n  ls\n  ```", "- step", [sh("ls")]),
-        ("```bash\nls\n```\nthen\n```bash\npwd\n```", "then", [sh("ls"), sh("pwd")]),
-        ("```bash\necho $((1<<n))\n```\nand\n```bash\nls\n```", "and", [sh("echo $((1<<n))"), sh("ls")]),
+        ("First\n```bash\nls\n```\nthen\n```bash\npwd\n```\nIt is done.", "First", [sh("ls"), sh("pwd")]),
+        ("```bash\necho $((1<<n))\n```\nand\n```bash\nls\n```", "", [sh("echo $((1<<n))"), sh("ls")]),
         ("```bash\ngrep a <<< \"$x\"\n```", "", [sh('grep a <<< "$x"')]),
         ("```bash\nls -la", "", [sh("ls -la")]),
         ("```python\nprint(1)\n```", "", [sh("python3 - <<'FORGE_PYTHON'\nprint(1)\nFORGE_PYTHON")]),
@@ -445,7 +445,9 @@ class TextToolsTest(unittest.TestCase):
 
   def test_a_fence_in_the_file_a_command_writes_stays_in_it(self):
     command = "cat > a.md <<'EOF'\n# Steps\n```python\nprint(1)\n```\nend\nEOF\nls"
-    self.assertEqual(self.take(f"```bash\n{command}\n```\nthen"), ("then", [("bash", {"command": command}, False)]))
+    text = f"First\n```bash\n{command}\n```\nthen"
+    self.assertEqual(self.take(text), ("First", [("bash", {"command": command}, False)]))
+    self.assertEqual(text_tools.around(text), "First\nthen")
     for arguments in ({"command": command}, {"command": "printf '```\\n'\n```\nls"}, {"command": "make", "timeout_sec": 600}):
       block = text_tools.block("bash", json.dumps(arguments))
       self.assertEqual(self.take(block), ("", [("bash", arguments, False)]), "what is shown reads back the same")

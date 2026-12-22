@@ -1481,15 +1481,16 @@ jobs:
       fail-fast: true
       max-parallel: 1
       matrix:
-        task: [seismic-diaphragm-shear]
+        task: [seismic-diaphragm-shear, frame-extension-method, mv-conveyance-study]
     concurrency:
-      group: ple-live-run
+      # by task, as a group keeps one waiting job and cancels the others
+      group: ple-live-run-${{ matrix.task }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       # A new campaign is a new allowance: change it only for a run the owner approved.
-      CAMPAIGN: kaggle-04
+      CAMPAIGN: kaggle-05
       TASK: ${{ matrix.task }}
       LIVE: ${{ github.event.label.name == 'run-ple-kaggle-live' && '--live' || '' }}
     steps:
@@ -1554,6 +1555,7 @@ jobs:
       # The same caps as the run-ple-dev label, so that a result can be paired
       # with the Gemini runs of the same harness. The tools go as text from the
       # start, because Kaggle's gateway lost most of gpt-oss's tool calls (22 Dec).
+      # The thinking level is the model's highest, as in the benchmark's own runs.
       - name: Switch the entry to gpt-oss-120b for this run
         run: |
           python3 - <<'PY'
@@ -1564,7 +1566,8 @@ jobs:
           text, count = re.subn(r"(?m)^model_api:.*$", "model_api: google-cloud/gpt-oss-120b", path.read_text())
           if count != 1 or re.search(r"(?m)^env:", text):
               raise SystemExit("::error::submission.yaml changed shape: update this step of the workflow")
-          path.write_text(text.rstrip("\n") + '\nenv:\n  TIME_CAP_SEC: "1200"\n  TRACE: "1"\n  PAUSE_MAX_SEC: "3600"\n  TOOL_FORM: "text"\n')
+          path.write_text(text.rstrip("\n") + '\nenv:\n  TIME_CAP_SEC: "1200"\n  TRACE: "1"\n  PAUSE_MAX_SEC: "3600"\n  TOOL_FORM: "text"\n'
+                          '  EVIDENCE_MODE: "repair"\n  REASONING_EFFORT: "high"\n')
           PY
           git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \
             commit -qam "LOCAL RUN (kaggle-gpt-oss): time-capped and traced"

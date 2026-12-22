@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import time
 import types
 import unittest
@@ -64,11 +65,14 @@ class RunTest(unittest.TestCase):
   def tearDown(self):
     self.assertEqual(rig.OUTSIDE, [])
 
-  def play(self, *turns, mode="repair", task=TASK, review="off", aside=None, direct=False, limit=60, total=1200.0, **patches):
-    """Runs a task; returns the final message. The record has two files."""
+  def play(self, *turns, mode="repair", task=TASK, review="off", aside=None, direct=False, limit=60, total=1200.0, more=None, **patches):
+    """Runs a task; returns the final message. The record has two files, and `more`."""
     s, self.work = rig.session(task, total)
     for name, text in (("soil_report.txt", SOIL), ("survey_log.txt", SURVEY)):
       rig.rescue_check.write(self.work, f"inputs/{name}", text)
+    for name, data in (more or {}).items():
+      with open(self.path(f"inputs/{name}"), "wb") as f:
+        f.write(data)
     self.model = Play(*turns, aside=aside)
     self.rig = r = Rig(self.model)
     self.addCleanup(r.close)
@@ -213,8 +217,129 @@ class FixRoundTest(RunTest):
     self.assertIn("made-up failure", self.looks()["answer"]["error"])
 
 
+class ReadingTest(RunTest):
+  """Work handed in without the project's documents goes back with their text."""
+
+  GUESS = [save("output/memo.md", MEMO.replace("0.057", "0.9")), save("output/table.csv", TABLE.format("0.9"))]
+  RIGHT = [save("output/memo.md", MEMO), save("output/table.csv", TABLE.format("0.057"))]
+
+  def sent(self):
+    return list(dict.fromkeys(m["content"] for b in self.model.bodies for m in b["messages"]
+                              if m["role"] == "user" and m["content"].startswith("[harness] Not accepted yet")))
+
+  def test_the_documents_come_back_with_the_work(self):
+    # as on 22 December: a listing, a form, every file from one script, and a summary
+    answer = self.play(["ls -R inputs"], self.GUESS, "All is done.", self.RIGHT, DONE)
+    [note] = self.sent()
+    self.assertIn("without opening any of the project's 2 documents", note)
+    for name, text in (("inputs/soil_report.txt", SOIL), ("inputs/survey_log.txt", SURVEY)):
+      self.assertIn(f"=== {name} ===\n{text}", note)
+    self.assertRegex(note, r"About 1\d minutes are left")
+    self.assertEqual((answer, self.read("output/table.csv")), (DONE, TABLE.format("0.057")))
+    self.assertEqual((len(self.model.bodies), self.notes()), (5, []), "once, and what it printed counts as read")
+    looks = self.looks()
+    self.assertEqual((looks["answer"]["sources"], looks["answer"]["to_read"]), ({"opened": 2}, 0))
+    self.assertEqual([(e["n"], e.get("opened"), e.get("of")) for e in rig.rescue_check.events("reading")], [(1, 0, 2)])
+
+  def test_the_fix_round_still_comes_after_it(self):
+    self.play(self.GUESS, DONE, self.RIGHT[:1], DONE, self.RIGHT[1:], DONE)
+    self.assertEqual((len(self.sent()), len(self.notes()), len(self.model.bodies)), (1, 1, 6))
+    self.assertIn("0.9", self.notes()[0])
+    self.assertEqual(self.read("output/table.csv"), TABLE.format("0.057"))
+
+  def test_a_model_that_changes_nothing_is_told_once_more(self):
+    self.play(self.GUESS, DONE)
+    first, second = self.sent()
+    self.assertIn(SOIL, first)
+    self.assertIn("no saved file has changed", second)
+    self.assertNotIn(SOIL, second)
+    self.assertLessEqual(len(self.model.bodies), 5)
+
+  def test_who_read_something_is_left_alone(self):
+    for command in ("cat inputs/soil_report.txt", "python3 -c \"print(open('inputs/survey_log.txt').read()[:900])\"",
+                    "cd inputs && for f in *.txt; do head -c 400 $f; done"):
+      with self.subTest(command):
+        self.play([command], self.RIGHT, DONE)
+        self.assertEqual(self.sent(), [])
+
+  def test_watching_only_records_it(self):
+    for mode in ("off", "observe"):
+      with self.subTest(mode):
+        rig.rescue_check.EVENTS.clear()
+        self.assertEqual(self.play(self.RIGHT, DONE, mode=mode), DONE)
+        self.assertEqual((self.sent(), len(self.model.bodies)), ([], 2))
+        self.assertEqual([look["to_read"] for look in self.looks().values()], [] if mode == "off" else [2, 2])
+
+  def test_not_without_time_or_money(self):
+    self.play(self.GUESS, DONE, total=300.0)
+    self.assertEqual(self.sent(), [])
+    stop = lambda body: (429, "application/json", [b"{}"])
+    self.assertTrue(self.play(self.GUESS, DONE, stop, "never asked").startswith(DONE))
+    self.assertEqual((len(self.rig.mock.chats), self.read("output/table.csv")), (3, TABLE.format("0.9")))
+
+  def test_a_long_document_can_be_read_to_its_end(self):
+    lines = [f"Clause {i}: the allowable drift of wall type {i} is {i * 0.013:.3f} in." for i in range(1, 400)]
+    given = []
+
+    def reads(body):
+      given.extend(re.findall(r"all of it: (.+?)\) ===", body["messages"][-1]["content"]))
+      return gateway(body, calls(*[f"{command} | tail -n 2" for command in given]), finish="tool_calls")
+
+    self.play(self.GUESS, DONE, reads, self.RIGHT, DONE, more={
+        "criteria.docx": forge.docx_from_text("\n\n".join(lines)), "site.geojson": "\n".join(lines).replace("Clause", "Point").encode()})
+    [note] = self.sent()
+    self.assertIn("=== inputs/criteria.docx (the first 8000 of ", note)
+    self.assertIn(lines[0], note)
+    self.assertNotIn(lines[-1], note)
+    self.assertCountEqual(given, [f"cat {harness.TEXT_DIR}/inputs/criteria.docx.txt", f"cat {self.path('inputs/site.geojson')}"])
+    for line in (lines[-1], lines[-1].replace("Clause", "Point")):
+      self.assertIn(line, self.said(self.model.bodies[3]), "the command that the note gives shows the end")
+    self.assertFalse(os.path.exists(harness.TEXT_DIR + "/inputs/soil_report.txt.txt"), "plain text needs no copy")
+
+  def test_a_name_in_a_text_that_was_written_is_no_reading(self):
+    memo = "# Wall\n\nThe drift is 0.9 in, from soil_report.txt and\nthe log survey_log.txt here\n" + "The wall was measured at mid height.\n" * 5
+    self.play([save("output/memo.md", memo), save("output/table.csv", TABLE.format("0.9"))], DONE, self.RIGHT, DONE)
+    self.assertEqual(len(self.sent()), 1)
+    script = "cat > calc.py <<'EOT'\nprint(len(open('inputs/soil_report.txt').read()))\nEOT\npython3 calc.py"
+    self.play([script], self.RIGHT, DONE)
+    self.assertEqual(self.sent(), [], "a script that uses the record did open it")
+
+  def test_sources_named_by_the_script_that_made_the_files(self):
+    made = f"""python3 - <<'EOF'
+open('output/memo.md', 'w').write('''# Wall
+The drift is 0.9 in.
+Values are taken from soil_report.txt
+and also survey_log.txt
+''')
+sources = ['soil_report.txt', 'survey_log.txt']
+open('output/table.csv', 'w').write({TABLE.format('0.9')!r})
+EOF"""
+    self.play(["ls inputs"], [made], DONE, self.RIGHT, DONE)
+    self.assertEqual((len(self.sent()), self.read("output/table.csv")), (1, TABLE.format("0.057")))
+
+  def test_a_failure_costs_the_note_and_not_the_run(self):
+    cut = {"tool_calls": [{"id": "c0", "type": "function", "function": {"name": "write_file", "arguments": '{"path": "calc.py", "content": "pri'}}]}
+    self.play(lambda body: gateway(body, cut, finish="tool_calls"), self.GUESS, DONE, self.RIGHT, DONE)
+    self.assertEqual((len(self.sent()), self.read("output/table.csv")), (1, TABLE.format("0.057")), "arguments that broke off")
+    for where, name in ((harness, "squeezed"), (evidence.Evidence, "first_reads")):
+      with self.subTest(name), mock.patch.object(where, name, side_effect=ValueError("made up")):
+        rig.rescue_check.EVENTS.clear()
+        self.assertTrue(self.play(self.GUESS, DONE).startswith(DONE))
+        self.assertEqual((self.sent(), self.read("output/table.csv")), ([], TABLE.format("0.9")))
+        self.assertIn("ValueError: made up", json.dumps(rig.rescue_check.events("reading") + rig.rescue_check.events("evidence")))
+
+  def test_the_note_fits_a_small_window(self):
+    with mock.patch.object(harness.Agent, "compact_at", lambda agent: 1000):
+      self.play(self.GUESS, DONE, self.RIGHT, DONE)
+    [note] = self.sent()
+    self.assertLess(len(note), 3600)
+    self.assertRegex(note, r"=== not printed ===\ninputs/\w+\.txt$")
+
+
 class EndTest(RunTest):
   """E06: how a run ends. No file that opens is replaced, and nothing is certified."""
+
+  READ = ["cat inputs/soil_report.txt"]
 
   def hashes(self):
     out = {}
@@ -234,13 +359,13 @@ class EndTest(RunTest):
 
   def test_a_task_without_a_file(self):
     answer = "The footing is 4 ft deep."
-    self.assertEqual(self.play(answer, task="How deep is the footing? Answer in one sentence."), answer)
-    self.assertEqual(len(self.model.bodies), 1)
+    self.assertEqual(self.play(self.READ, answer, task="How deep is the footing? Answer in one sentence."), answer)
+    self.assertEqual(len(self.model.bodies), 2)
     self.assertEqual(list(self.looks()), ["answer", "end"], "the answer itself is still looked at")
 
   def test_a_wrong_statement_in_a_task_without_a_file(self):
     wrong, right = "Utilisation 1.08 <= 1.00, so the beam is fine.", "Utilisation 1.08 exceeds 1.00, so the beam fails."
-    self.assertEqual(self.play(wrong, right, task="Is the beam fine?"), right)
+    self.assertEqual(self.play(self.READ, wrong, right, task="Is the beam fine?"), right)
     self.assertIn("does not hold", self.notes()[0])
     self.assertIn("your answer", self.notes()[0])
 
@@ -257,7 +382,7 @@ class EndTest(RunTest):
     made = os.path.join(rig.tempfile.mkdtemp(prefix="made_"), "memo.docx")
     with open(made, "wb") as f:
       f.write(good)
-    answer = self.play([f"cp {made} output/memo.docx", save("output/table.csv", TABLE.format("0.896"))], DONE,
+    answer = self.play(self.READ, [f"cp {made} output/memo.docx", save("output/table.csv", TABLE.format("0.896"))], DONE,
                        ["head -c 90 output/memo.docx > cut && mv cut output/memo.docx", save("output/table.csv", TABLE.format("0.057"))], DONE, task=task)
     with open(self.path("output/memo.docx"), "rb") as f:
       self.assertEqual(f.read(), good)

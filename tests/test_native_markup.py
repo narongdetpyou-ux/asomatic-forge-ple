@@ -129,6 +129,64 @@ class ReaderTest(unittest.TestCase):
     self.assertEqual(self.take(FINAL % shown, blocks=False), (shown, []))
     self.assertEqual(self.take(FINAL % shown), ("", [("bash", {"command": "rm a"})]))
 
+  def test_blocks_glued_together_are_read_one_by_one(self):
+    # as on 22 December: several messages came as one text, with no line end where one stops and the next begins
+    bash, tool = lambda command: f"```bash\n{command}\n```", lambda call: f"```tool\n{json.dumps(call)}\n```"
+    ls, cat = ("bash", {"command": "ls /app"}), ("bash", {"command": "cat /app/a.md"})
+    self.assertEqual(self.take(
+        "I look first." + bash("ls /app") + tool({"name": "bash", "arguments": {"cmd": "ls /app"}}) + bash("cat /app/a.md")
+        + tool({"name": "read_file", "arguments": {"path": "/app/b.md"}}) + "The package `a.zip` has been created."),
+                     ("I look first.", [ls, cat, ("read_file", {"path": "/app/b.md"})]))
+    self.assertEqual(self.take(bash("ls /app") + bash("cat /app/a.md") + "\n" + SEEN % ""), ("", [ls, cat]))
+    # a mark within a script is the script's
+    script = 'python3 - <<\'PY\'\ntext = """\n```bash\nls\n```\n"""\nPY'
+    self.assertEqual(self.take(bash(script) + tool({"name": "check_deliverables", "arguments": {}}) + "Done."),
+                     ("", [("bash", {"command": script}), ("check_deliverables", {})]))
+    code = 'print("""\n```text of the file\n```bash is a shell\n""")'
+    self.assertEqual(self.take(f"```python\n{code}\n```"),
+                     ("", [("bash", {"command": f"python3 - <<'FORGE_PYTHON'\n{code}\nFORGE_PYTHON"})]))
+
+  def test_prose_behind_a_python_block(self):
+    ran = lambda code: ("bash", {"command": f"python3 - <<'FORGE_PYTHON'\n{code}\nFORGE_PYTHON"})
+    for code in ("print(1)", 'text = """# Memo\n```Load of the wall\n4.2 kip\n"""\nprint(text)'):
+      with self.subTest(code):
+        self.assertEqual(self.take(f"```python\n{code}\n```Now the next one.```python\nprint(2)\n```"), ("", [ran(code), ran("print(2)")]))
+
+  def test_a_block_quoted_in_a_sentence_is_no_call(self):
+    for said in ('Both files are saved. The call I used was ```json\n{"name": "write_file", "arguments": {"path": "memo.md", "content": "..."}}\n```',
+                 "All is done. To clear it run ```bash\nrm -rf output\n```"):
+      with self.subTest(said[:40]):
+        self.assertEqual(self.take(said), (said, []))
+
+  def test_the_start_of_a_block_in_a_written_text_is_no_end(self):
+    text = "# Memo\n```text\nload 4.2 kip"
+    call = '```tool\n{"name": "write_file", "arguments": {"path": "a.md", "content": "%s"}}\n```'
+    self.assertEqual(self.take(call % text), ("", [("write_file", {"path": "a.md", "content": text})]))
+    self.assertEqual(self.take(call % "x" + "Saved it."), ("", [("write_file", {"path": "a.md", "content": "x"})]))
+    whole = "# Memo\n```text\nload 4.2 kip\n```"
+    self.assertEqual(self.take(call % whole), ("", [("write_file", {"path": "a.md", "content": whole})]))
+    script = f'echo "{whole}" > a.md\nls'
+    self.assertEqual(self.take(f"```bash\n{script}\n```"), ("", [("bash", {"command": script})]))
+
+  def test_a_call_that_names_no_tool(self):
+    ls = ("bash", {"command": "ls -R /app"})
+    block, spoken = "```bash\nls -R /app\n```", '```tool\n{"name": "check_deliverables", "arguments": {}}\n```'
+    for to in ("", " to=tool code", " to=functions code"):
+      call = f"<|start|>assistant<|channel|>commentary{to}<|message|>%s<|call|>"
+      with self.subTest(to):
+        self.assertEqual(self.take(call % block), ("", [ls]))
+        self.assertEqual(self.take(call % "ls -R /app"), ("", [ls]))
+        self.assertEqual(self.take(call % spoken), ("", [("check_deliverables", {})]))
+        self.assertEqual(self.take(FINAL % block + call % "ls -R /app"), ("", [ls]), "shown first, then sent off")
+        for nothing in ("", "I will now read the files."):
+          self.assertIn("names no tool", self.one(call % nothing))
+
+  def test_the_same_call_twice_in_a_row_is_one(self):
+    ls, make = ("bash", {"command": "ls"}), ("bash", {"command": "make"})
+    text = "\n".join(f"```bash\n{c}\n```" for c in ("ls", "ls", "make", "ls", "ls", "ls"))
+    self.assertEqual(self.take(text), ("", [ls, make, ls]))
+    self.assertEqual(self.take(seen("ls") + seen("ls") + seen("make")), ("", [ls, make]))
+
   def test_python_code_runs_through_the_shell(self):
     code = "import math\nprint(math.pi)"
     ran = ("bash", {"command": f"python3 - <<'FORGE_PYTHON'\n{code}\nFORGE_PYTHON"})
@@ -321,6 +379,23 @@ class RunTest(unittest.TestCase):
     self.assertEqual(self.written(), MEMO)
     said = "\n".join(str(m["content"]) for m in self.bodies[-1]["messages"] if m["role"] == "assistant")
     self.assertIn("```bash\nls -la\n```", said, "its own call comes back as a block")
+
+  def test_an_answer_that_cannot_be_read_is_recorded(self):
+    with mock.patch.object(harness, "trace") as trace:
+      self.assertEqual(self.play(lambda path: lambda body, n: gateway(
+          body, {"content": SEEN % "Now the files." if n == 1 else seen(f"echo B1 > {path}") if n == 2 else FINAL % DONE})), DONE)
+    events = [c.kwargs for c in trace.call_args_list if c.args[0] == "unread_call"]
+    self.assertEqual([("Now the files." in e["text"], len(e["errors"])) for e in events], [(True, 1)])
+
+  def test_a_summary_written_before_the_output_is_not_the_answer(self):
+    def script(path):
+      return lambda body, n: gateway(
+          body, {"content": f"I write it.```bash\necho B1 > {path}\n```The memo is complete and checked." if n == 1 else DONE})
+
+    self.assertEqual(self.play(script, first=len(harness.FORMS) - 1), DONE)
+    self.assertEqual((self.written(), len(self.bodies)), ("B1\n", 2))
+    self.assertIn("I write it.", str(self.bodies[-1]["messages"]))
+    self.assertNotIn("complete and checked", str(self.bodies[-1]["messages"]))
 
   def test_a_block_beside_the_markup_is_run_in_the_text_form_only(self):
     def script(path):
