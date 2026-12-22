@@ -42,6 +42,7 @@ import unicodedata
 from typing import Any
 
 import openai
+import evidence
 import forge
 import taskbridge
 import text_tools
@@ -70,6 +71,13 @@ REVIEW_FIX_REQUESTS = 40  # model requests in a fix round before it must answer
 REVIEW_MAJORS = 8  # major findings sent back, at most
 REVIEW_TOKENS = 24000
 ENGINEERING_PROMPT = (os.environ.get("ENGINEERING_PROMPT") or "1") != "0"
+# The checks of the task, the files read and the files saved (evidence.py): "off",
+# "observe" (they only trace what they find) or "repair" (they may ask for one fix
+# round, in place of the reviewer and the self-check). They never call a model,
+# and the money guard (BudgetStop) does not depend on them.
+EVIDENCE_MODE = (os.environ.get("EVIDENCE_MODE") or "observe").strip().lower()
+EVIDENCE_LOOK_SEC = 45.0  # the most time one comparison may take
+EVIDENCE_SOURCES = 200  # project files read for it, at most
 # Our own cap on a task's time, within the evaluator's agent_timeout_sec, and
 # the longest one command may block.
 TIME_CAP_SEC = int(os.environ.get("TIME_CAP_SEC", "3600"))
@@ -423,6 +431,9 @@ from xml.etree import ElementTree as ET
 
 PER_FILE, TOTAL, MEMBER_MAX, BIG = 40000, 100000, 20 * 1024 * 1024, 50 * 1024 * 1024
 PER_FILE_SEC, LONG = 8, 80000  # seconds per file; text past LONG is not read
+MEMBERS = 300  # members of one archive that are read
+if os.environ.get("FORGE_EXTRACT"):
+    PER_FILE, TOTAL, LONG = map(int, os.environ["FORGE_EXTRACT"].split(","))
 TEXT = (".md", ".txt", ".csv", ".tsv", ".json", ".geojson", ".xml", ".html", ".htm", ".yaml", ".yml",
         ".py", ".tex", ".log", ".ini", ".cfg", ".toml", ".svg")
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -467,7 +478,8 @@ def para(p):
     t = (t + marks) if t.strip() else marks.strip()
     style = p.find(W + "pPr/" + W + "pStyle")
     s = (style.get(W + "val") or "").lower() if style is not None else ""
-    return "# " + t if t and (s.startswith("heading") or s == "title") else t
+    level = re.search(r"\d", s)
+    return "#" * (min(6, int(level.group())) if level else 1) + " " + t if t and (s.startswith("heading") or s == "title") else t
 
 
 def blocks(parent, out, size):
@@ -556,6 +568,8 @@ def xlsx_text(data):
         for c in ET.fromstring(part(z, path)).iter(S + "c"):
             kind, f, v = c.get("t", "n"), c.find(S + "f"), c.find(S + "v")
             value = v.text if v is not None else None
+            if kind == "str" and v is not None:
+                value = v.text or ""  # a formula whose saved result is an empty text
             if kind == "s" and value is not None:
                 try:
                     value = shared[int(value)]
@@ -573,6 +587,8 @@ def xlsx_text(data):
             cell = "%s=%s" % (col, "" if value is None else value)
             if formula:
                 cell += " [=%s%s]" % (formula, "" if value is not None else ", no saved value")
+            elif kind == "e":
+                cell += " [error value]"
             rows.setdefault(row, []).append(cell)
             size += len(cell) + 2
             if size > LONG:
@@ -651,10 +667,13 @@ def dxf_text(data):
 
 def archive_text(members, depth):
     out, budget = [], 100 * 1024 * 1024
-    for name, size, read in members:
+    for n, (name, size, read) in enumerate(members):
         head = "### member: %s (%d bytes)" % (name, size)
-        if size > MEMBER_MAX or size > budget:
-            out.append(head + "\n[not extracted: too large]")
+        if n >= 2000:
+            out.append("[further members not read: the archive holds %d]" % len(members))
+            break
+        if size > MEMBER_MAX or size > budget or n >= MEMBERS:
+            out.append(head + "\n[not extracted: %s]" % ("too many members" if n >= MEMBERS else "too large"))
             continue
         budget -= size
         try:
@@ -684,7 +703,7 @@ def extract(name, data, depth=0):
     if low.endswith(".pptx"):
         return pptx_text(data)
     if low.endswith(".pdf"):
-        tmp = "/tmp/.forge/extract_tmp.pdf"
+        tmp = "/tmp/.forge/extract_%d.pdf" % os.getpid()
         with open(tmp, "wb") as f:
             f.write(data)
         return pdf_text(tmp)
@@ -693,9 +712,11 @@ def extract(name, data, depth=0):
     if low.endswith(TEXT):
         return data.decode("utf-8", "replace")
     try:
-        return data.decode("utf-8")
+        if b"\0" not in data[:8192]:
+            return data.decode("utf-8")
     except UnicodeDecodeError:
-        return "[binary file, %d bytes, not extracted]" % len(data)
+        pass
+    return "[binary file, %d bytes, not extracted]" % len(data)
 
 
 class TooSlow(BaseException):
@@ -707,8 +728,8 @@ def too_slow(signum, frame):
 
 
 def save(out_path, result):
-    with open(out_path + ".part", "w") as f:
-        json.dump(result, f)
+    with open(out_path + ".part", "w", encoding="utf-8", errors="replace") as f:
+        json.dump(result, f, ensure_ascii=False)
     os.replace(out_path + ".part", out_path)
 
 
@@ -752,6 +773,10 @@ def main():
 main()
 '''
 
+
+# project files whose text the script above cannot give
+NO_TEXT_TYPES = (".png", ".jpg", ".jpeg", ".gif", ".tif", ".tiff", ".bmp", ".webp", ".ico", ".mp4", ".mov", ".mp3", ".wav", ".dwg",
+                 ".rvt", ".exe", ".dll", ".so", ".bin", ".pyc", ".ttf", ".otf", ".woff", ".gz", ".7z", ".rar", ".parquet", ".pkl", ".npy")
 
 MCP_DIRECT = """
 
@@ -1530,6 +1555,9 @@ class Agent:
     self.self_checked = False
     self.prefix: dict[str, str] = {}  # deliverable -> its copy from before a fix round
     self.writer_task: asyncio.Future | None = None
+    self.evidence: evidence.Evidence | None = None  # None when off, or when it failed at the start
+    self.texts: dict[str, tuple[str, str]] = {}  # file -> (version, the text a script extracted)
+    self.at_start: set[str] = set()  # the project's own files
     self.budget_stop = ""  # why no more model calls can be made (HTTP 402)
     self.form = 0 if self.responses else FORM_FIRST  # how answers are asked for: an index into FORMS
     self.blanks = 0  # empty answers in a row
@@ -1567,13 +1595,19 @@ class Agent:
     ]
     self.total_time = left
     self.t0 = time.monotonic()
+    self.start_evidence()
     for path in forge.scope_paths(self.session.instruction):
       self.ledger.add_deliverable(path, source="scope")
-    if not self.ledger.deliverables:
+    if self.repairs():
+      # names without a full path as well, also beside full paths
+      for path, quote in evidence.deliverables(self.session.instruction, self.session.workdir or "/"):
+        self.ledger.add_deliverable(path, source="path" if "/" in quote.strip("./") else "bare")
+    elif not self.ledger.deliverables:
       # "Save it as X.docx" with no folder: the working folder
       for path in forge.bare_paths(self.session.instruction, self.session.workdir):
         self.ledger.add_deliverable(path, source="bare")
     await self.start_recorder()
+    await self.list_files(first=True)
     if self.ledger.deliverables:
       self.messages[-1]["content"] += (
           "\n\n[harness] Paths this task appears to ask you to produce: "
@@ -1701,6 +1735,7 @@ class Agent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+        self.saw(call["name"], args, result)
       if late:
         return await self.finish("Time is almost up.")
       left = self.session.time_left()
@@ -1894,7 +1929,9 @@ class Agent:
         self.session.final_message, answered = self.review_answer, True
       await self.put_back()
     if not self.ledger.deliverables:
-      return self.session.final_message if answered else await self.model_finish(why)
+      answer = self.session.final_message if answered else await self.model_finish(why)
+      await self.look("end", self.end_room(), last=True)
+      return answer
     budget = forge.pending_budget(self.ledger) + 10
     hard = self.hard_left()
     if hard is not None:
@@ -1911,14 +1948,173 @@ class Agent:
     trace("rescue", why=why, dur_s=round(time.monotonic() - started, 2),
           budget_s=round(budget, 1), actions=actions)
     model_text = self.session.final_message or ""
+    fresh = await self.look("end", self.end_room(), last=True)
+    if self.repairs() and self.evidence.fixed_format and model_text:
+      return model_text  # the task fixes the answer's form: nothing is added to it
+    # points of an older look may be of files that have changed since: they are not told
+    points = self.evidence.open_points() if self.repairs() and fresh else []
+    points = "\n\nPoints the harness still finds open in the saved files:\n- " + "\n- ".join(points) if points else ""
     if answered and model_text and not actions and not any(report.values()):
-      return model_text  # the model's own answer, unchanged, when all is in order
+      self.session.final_message = model_text + points
+      return self.session.final_message  # the model's own answer when all is in order
     note = ("Repairs made by the agent harness at the end: " + "; ".join(actions) + ".") if actions else ""
     text = forge.final_message(self.ledger, report, note)
     if model_text:
       text = (model_text if answered else model_text[:4000]) + "\n\n" + text
-    self.session.final_message = text
-    return text
+    self.session.final_message = text + points
+    return self.session.final_message
+
+  # --- evidence: the task, the files read and the files saved (evidence.py) ----
+
+  def repairs(self) -> bool:
+    """Whether the evidence checks may ask the model for a fix round."""
+    return self.evidence is not None and EVIDENCE_MODE == "repair"
+
+  def start_evidence(self) -> None:
+    if EVIDENCE_MODE == "off":
+      return
+    try:
+      self.evidence = evidence.Evidence(self.session.instruction, self.session.workdir or "/")
+    except Exception as exc:  # pylint: disable=broad-except
+      trace("evidence", at="start", error=f"{type(exc).__name__}: {clipped(str(exc), 200)}")
+
+  async def list_files(self, first: bool = False) -> dict[str, str]:
+    """The files in the work folder with size and time; never of the whole machine."""
+    root = (self.session.workdir or "/").rstrip("/") or evidence.base_folder(self.session.instruction, "/")
+    if self.evidence is None or root in ("", "/"):
+      return {}
+    result = await forge.run(
+        self.session, f"find {shlex.quote(root)} -xdev \\( -name '.?*' -o -name node_modules -o -name __pycache__ \\) -prune"
+        " -o -type f -printf '%p|%s|%T@\\n' 2>/dev/null | head -2000", 15)
+    found = {}
+    for line in ((result or {}).get("output") or "").splitlines():
+      path, _, sig = line.partition("|")
+      if path.startswith("/") and re.fullmatch(r"\d+\|[\d.]+", sig):
+        found[path] = sig
+    if first:
+      self.at_start = set(found) - set(self.ledger.deliverables)
+    self.evidence.sources.list({p: sig for p, sig in found.items() if p in self.at_start})
+    return found
+
+  def saw(self, name: str, args: Any, result: str) -> None:
+    """Notes what a tool's output showed the model: the proof that a file was read."""
+    if self.evidence is None or not isinstance(args, dict) or name in ("write_file", "edit_file", "ledger_update"):
+      return
+    try:
+      what = (args.get("command") if name == "bash" else self.path(str(args.get("path"))) if name == "read_file"
+              else json.dumps(args))
+      self.evidence.sources.saw(str(what or ""), result, name)
+    except Exception as exc:  # pylint: disable=broad-except
+      trace("evidence", at="tool", error=f"{type(exc).__name__}: {clipped(str(exc), 200)}")
+
+  def look_room(self, also: float = 0.0) -> float:
+    """The time a comparison may take and still leave a fix round, and what is
+    needed `also`, their time."""
+    left = self.session.time_left()
+    return EVIDENCE_LOOK_SEC if left is None else min(EVIDENCE_LOOK_SEC, left - REVIEW_FIX_MIN_SEC - self.margin() - also)
+
+  def end_room(self) -> float:
+    """The time the last comparison may take before the final message goes out."""
+    hard = self.hard_left()
+    return 15.0 if hard is None else min(15.0, hard - 25)
+
+  async def look(self, at: str, seconds: float, last: bool = False) -> bool:
+    """Compares the saved files with the task and with what was read, within
+    `seconds`. Reads a file again only when it changed. Returns whether the
+    findings are of the files as they are now.
+
+    It changes no file, and a failure here costs the check, never the run.
+    """
+    if self.evidence is None or seconds < 5:
+      return False
+    began = time.monotonic()
+    room = lambda: seconds - (time.monotonic() - began)
+    try:
+      now = await self.list_files()
+      if self.repairs() and not last:
+        self.take_from_folders(now)
+      report = await self.checked("evidence")
+      sigs = await forge.stat_paths(self.session, list(report)) or {}
+      stale = [p for p in sigs if p not in self.texts or self.texts[p][0] != sigs[p]]
+      if stale:
+        texts, _ = await self.extracted(stale, max(3.0, min(15.0, room())), "200000,600000,400000")
+        self.texts.update({p: (sigs[p], texts[p]) for p in stale})
+      files = {p: self.texts[p][1] for p in sigs}
+      refs = self.evidence.sources.refs
+      new = [p for p, ref in refs.items() if (p not in self.texts or self.texts[p][0] != ref.sig) and not p.lower().endswith(NO_TEXT_TYPES)]
+      if new and not last and room() > 8:
+        said = self.session.instruction + "\n" + "\n".join(files.values())
+        new.sort(key=lambda p: (posixpath.basename(p) not in said, int(refs[p].sig.split("|")[0])))
+        texts, _ = await self.extracted(new[:EVIDENCE_SOURCES], room() - 4, "60000,3000000,120000")
+        self.texts.update({p: (refs[p].sig, t) for p, t in texts.items() if not t.startswith("[not extracted: the text")})
+      await self.aside(self.evidence.sources.read, {p: self.texts[p][1] for p in refs if p in self.texts}, wait=max(3.0, room()))
+      guessed = {p for p, d in self.ledger.deliverables.items() if d.source in ("bare", "path")}
+      await self.aside(self.evidence.check, files, report, self.session.final_message or "", sigs, guessed, wait=max(3.0, room()))
+    except Exception as exc:  # pylint: disable=broad-except
+      forge.stop_if_cancelled(self.session, exc)
+      trace("evidence", at=at, mode=EVIDENCE_MODE, dur_s=round(time.monotonic() - began, 2),
+            error=f"{type(exc).__name__}: {clipped(str(exc), 300)}")
+      return False
+    trace("evidence", at=at, mode=EVIDENCE_MODE, dur_s=round(time.monotonic() - began, 2), **self.evidence.summary())
+    return True
+
+  def take_from_folders(self, now: dict[str, str]) -> None:
+    """Files the agent saved in a folder the task wants files in are deliverables."""
+    folders = [r.file.rstrip("/") + "/" for r in self.evidence.requirements if r.kind == "folder"]
+    new = [p for p in now if p not in self.at_start and p not in self.ledger.deliverables and p.startswith(tuple(folders))]
+    for path in new[:12] if folders else []:
+      self.ledger.add_deliverable(path, source="folder")
+
+  async def aside(self, work: Any, *args: Any, wait: float) -> Any:
+    """Runs code that only computes in a thread; a kit cancel does not wait for it."""
+    task = asyncio.ensure_future(asyncio.to_thread(work, *args))
+    flag = getattr(self.session, "cancelled", None)
+    waiter = asyncio.ensure_future(flag.wait()) if flag is not None else None
+    try:
+      await asyncio.wait([t for t in (task, waiter) if t is not None], timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+      if waiter is not None:
+        waiter.cancel()
+      if not task.done():
+        task.cancel()
+        self.evidence.stop()  # a thread cannot be ended from outside: it ends itself at its next step
+    forge.stop_if_cancelled(self.session)
+    if task.cancelled() or not task.done():
+      raise TimeoutError(f"the comparison took longer than {wait:.0f} s")
+    return task.result()
+
+  async def evidence_round(self) -> bool:
+    """The one fix round of EVIDENCE_MODE=repair, in place of the reviewer and the
+    self-check, when the model has answered. Returns True when its message went out
+    and the loop goes on.
+
+    After it only the changed files and the new summary are compared again; what
+    is still open is reported, not sent back a second time.
+    """
+    self.ledger.review = ""
+    if self.review_rounds:
+      self.review_effect()
+      await self.look("after the fix", self.look_room() + REVIEW_FIX_MIN_SEC / 2)
+      return False
+    fresh = await self.look("answer", self.look_room())
+    left, need = self.session.time_left(), REVIEW_FIX_MIN_SEC + self.margin()
+    why = ("the comparison did not finish, or there was no time for it" if not fresh
+           else "no model call is left" if self.budget_stop else "too little time" if left is not None and left < need else "")
+    message = "" if why else self.evidence.message(None if left is None else max(1, int(left // 60)))
+    trace("review", round=1, mode="evidence", items=len(self.evidence.sent) if message else 0,
+          result=f"skipped: {why or 'nothing to fix'}" if not message else "sent")
+    if not message:
+      return False
+    self.stop_writers()
+    self.review_rounds, self.review_next, self.fix_requests = 1, False, 0
+    self.review_answer = self.session.final_message or None
+    self.review_sigs = {p: d.sig for p, d in self.ledger.deliverables.items()}
+    self.gates_passed.add("review")
+    set_phase(self.ledger, "check")
+    await self.keep_prefix()
+    self.ledger.review = message.rsplit("\n", 1)[0][:2500]
+    self.messages.append({"role": "user", "content": message})
+    return True
 
   # --- the review after an early answer (designs/reviewer_plan_v3.md) ----------
 
@@ -1982,6 +2178,10 @@ class Agent:
     to the model for a fix round. Without a usable review the model gets a fixed
     self-check once. Returns True when a message went out and the loop goes on.
     """
+    if self.repairs():
+      return await self.evidence_round()
+    if not self.review_rounds:
+      await self.look("answer", self.look_room(REVIEW_CAP_MAX))
     self.ledger.review = ""  # an answer ends the fix round
     mode = REVIEW_MODE if REVIEW_MODE in ("full", "quick", "self") else "off"
     if mode == "off" or self.responses or not self.total_time or self.budget_stop:
@@ -2088,13 +2288,22 @@ class Agent:
     return self.review_message(majors, minors, checker), info
 
   async def review_texts(self, timeout: float) -> tuple[dict[str, str], list[str]]:
-    """The text of each deliverable and the project's file names, from a
-    standard-library script in the container (it writes only under /tmp)."""
+    """The text of each deliverable and the project's file names."""
+    files, names = await self.extracted(list(self.ledger.deliverables), timeout)
+    for p in self.ledger.deliverables:
+      files.setdefault(p, "[not extracted: the text extraction ran out of time]")
+    return files, names
+
+  async def extracted(self, paths: list[str], timeout: float, limits: str = "") -> tuple[dict[str, str], list[str]]:
+    """The text of `paths` as far as `timeout` allows, and the project's file names,
+    from a standard-library script in the container (it writes only under /tmp).
+    `limits`: characters of one file, of all files, and where reading one stops."""
     q, tag = shlex.quote, secrets.token_hex(4)
-    script, out = f"{forge.FORGE_DIR}/extract.py", f"{forge.FORGE_DIR}/extract_{tag}.json"
+    script, out = f"{forge.FORGE_DIR}/extract_{tag}.py", f"{forge.FORGE_DIR}/extract_{tag}.json"
     cmd = (f"mkdir -p {q(forge.FORGE_DIR)} && cat > {q(script)} <<'FORGE_EXTRACT_{tag}'\n{EXTRACT_PY}\n"
-           f"FORGE_EXTRACT_{tag}\ntimeout -k 2 {max(1, int(timeout))} python3 {q(script)} {q(out)}"
-           f" {q(self.session.workdir)} " + " ".join(q(p) for p in self.ledger.deliverables))
+           f"FORGE_EXTRACT_{tag}\n" + (f"FORGE_EXTRACT={limits} " if limits else "")
+           + f"timeout -k 2 {max(1, int(timeout))} python3 {q(script)} {q(out)}"
+           f" {q(self.session.workdir)} " + " ".join(q(p) for p in paths))
     result = await forge.run(self.session, cmd, timeout + 5)
     try:
       data = json.loads((await self.session.read_file(out)).decode("utf-8", "replace"))
@@ -2102,10 +2311,7 @@ class Agent:
       forge.stop_if_cancelled(self.session, exc)
       raise RuntimeError("text extraction failed: "
                          + clipped((result or {}).get("output") or "", 300)) from exc
-    files = dict(data.get("files") or {})
-    for p in self.ledger.deliverables:
-      files.setdefault(p, "[not extracted: the text extraction ran out of time]")
-    return files, list(data.get("list") or [])
+    return dict(data.get("files") or {}), list(data.get("list") or [])
 
   def review_prompt(self, texts: dict[str, str], names: list[str]) -> str:
     parts = ["Task:", self.session.instruction[:20000], "",
@@ -2274,7 +2480,7 @@ class Agent:
     stats = await forge.stat_paths(self.session, paths) if self.ledger.stat_ok and paths else None
     for path in paths:
       d = self.ledger.deliverables[path]
-      if d.source == "bare" and (stats is None or stats.get(path)):
+      if d.source in ("bare", "path") and (stats is None or stats.get(path)):
         # a file there at the start is an input, never a deliverable
         del self.ledger.deliverables[path]
         trace("bare_dropped", path=path, exists=stats is not None)

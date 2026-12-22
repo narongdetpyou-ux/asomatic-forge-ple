@@ -5,14 +5,18 @@ task session on this machine, and a guard that keeps every connection on it."""
 import asyncio
 import base64
 import importlib.util
+import io
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
+from xml.sax.saxutils import escape
 
 # The repository checks (main.yml) run tests/ on a bare Python: there the tests
 # skip and say why. The preflight of ple-run.yml installs the packages and sets
@@ -181,3 +185,71 @@ def whole(text="OK", usage=None, **message):
 
 
 USAGE = {"prompt_tokens": 72, "completion_tokens": 35, "total_tokens": 107}
+
+
+def workbook(sheets):
+  """A made-up .xlsx. `sheets` maps each sheet's name to its rows. A cell is None,
+  a number, text (an error when it starts with #) or (formula, saved value), whose
+  value is None when it was never saved."""
+  def cell(ref, value):
+    if value is None:
+      return ""
+    formula = ""
+    if isinstance(value, tuple):
+      formula, value = f"<f>{escape(value[0])}</f>", value[1]
+    if value is None:
+      return f'<c r="{ref}">{formula}</c>'
+    if isinstance(value, str) and value.startswith("#"):
+      return f'<c r="{ref}" t="e">{formula}<v>{escape(value)}</v></c>'
+    if isinstance(value, str) and formula:
+      return f'<c r="{ref}" t="str">{formula}<v>{escape(value)}</v></c>'
+    if isinstance(value, str):
+      return f'<c r="{ref}" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
+    return f'<c r="{ref}">{formula}<v>{value}</v></c>'
+
+  main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+  rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  package = "http://schemas.openxmlformats.org/package/2006"
+  spread = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+  parts = {f"xl/worksheets/sheet{n}.xml": f'<worksheet xmlns="{main}"><sheetData>' + "".join(
+      f'<row r="{r}">' + "".join(cell(f"{chr(65 + c)}{r}", v) for c, v in enumerate(row)) + "</row>"
+      for r, row in enumerate(rows, 1)) + "</sheetData></worksheet>" for n, rows in enumerate(sheets.values(), 1)}
+  parts["[Content_Types].xml"] = (
+      f'<Types xmlns="{package}/content-types"><Default Extension="rels" ContentType="application/'
+      'vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+      f'<Override PartName="/xl/workbook.xml" ContentType="{spread}.sheet.main+xml"/>'
+      + "".join(f'<Override PartName="/xl/worksheets/sheet{n}.xml" ContentType="{spread}.worksheet+xml"/>'
+                for n in range(1, len(sheets) + 1)) + "</Types>")
+  parts["_rels/.rels"] = (f'<Relationships xmlns="{package}/relationships"><Relationship Id="rId1" '
+                          f'Type="{rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+  parts["xl/workbook.xml"] = (f'<workbook xmlns="{main}" xmlns:r="{rel}"><sheets>' + "".join(
+      f'<sheet name="{escape(name)}" sheetId="{n}" r:id="rId{n}"/>' for n, name in enumerate(sheets, 1)) + "</sheets></workbook>")
+  parts["xl/_rels/workbook.xml.rels"] = f'<Relationships xmlns="{package}/relationships">' + "".join(
+      f'<Relationship Id="rId{n}" Type="{rel}/worksheet" Target="worksheets/sheet{n}.xml"/>'
+      for n in range(1, len(sheets) + 1)) + "</Relationships>"
+  return archive({name: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + body for name, body in parts.items()})
+
+
+def archive(members):
+  """A .zip of `members`: name -> text or bytes."""
+  out = io.BytesIO()
+  with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    for name, body in members.items():
+      z.writestr(name, body)
+  return out.getvalue()
+
+
+def extracted(files):
+  """The text of made-up files (path -> bytes or text), read by the script that
+  the harness runs in the task container."""
+  os.makedirs(harness.forge.FORGE_DIR, exist_ok=True)
+  folder = tempfile.mkdtemp(prefix="evidence_")
+  where = {}
+  for path, data in files.items():
+    where[os.path.join(folder, path.lstrip("/"))] = path
+    rescue_check.write(folder, path.lstrip("/"), data)
+  out = os.path.join(folder, "extracted.json")
+  subprocess.run([sys.executable, "-c", harness.EXTRACT_PY, out, folder, *where], check=True, timeout=60,
+                 env={**os.environ, "FORGE_EXTRACT": "200000,600000,400000"})
+  with open(out, encoding="utf-8") as f:
+    return {where[path]: text for path, text in json.load(f)["files"].items()}
