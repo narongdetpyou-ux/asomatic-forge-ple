@@ -5,6 +5,7 @@ import asyncio
 import io
 import json
 import os
+import subprocess
 import sys
 import time
 import zipfile
@@ -72,13 +73,24 @@ def docx_bytes(text):
   return buf.getvalue()
 
 
+def settings(**env):
+  """What a new process finds in harness.py, with these variables and no others of its own."""
+  names = ("TIME_CAP_SEC", "EVIDENCE_MODE", "INPUT_POLICY", "COMPACT_AT_TOKENS", "TRACE")
+  code = f"import json, harness; print(json.dumps([getattr(harness, name) for name in {names} + ('EFFORT',)]))"
+  clean = {k: v for k, v in os.environ.items() if k not in names + ("REASONING_EFFORT",)}
+  out = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, env={**clean, **env}, capture_output=True, text=True, check=True)
+  return json.loads(out.stdout.splitlines()[-1])
+
+
 def test_config():
   import yaml  # pylint: disable=g-import-not-at-top
   cfg = yaml.safe_load(open(os.path.join(ROOT, "submission.yaml")))
   expect(cfg["model_api"] == "google-cloud/gemini-3.8-flash", "model is gemini-3.8-flash")
-  expect("env" not in cfg, "no env block: the PLE run workflow appends its own")
-  expect(harness.TIME_CAP_SEC == 3600, "TIME_CAP_SEC defaults to 3600")
-  expect(harness.EFFORT == "medium", "reasoning effort set explicitly")
+  expect("env" not in cfg, "no env block: the settings are the ones in harness.py")
+  found = settings()
+  expect(found == [1200, "repair", "compact", 60000, True, "medium"], f"the settings of the dev runs, without a variable: {found}")
+  found = settings(TIME_CAP_SEC="77", EVIDENCE_MODE="off", INPUT_POLICY="baseline", COMPACT_AT_TOKENS="9", TRACE="0", REASONING_EFFORT="low")
+  expect(found == [77, "off", "baseline", 9, False, "low"], f"each of them follows its variable: {found}")
   for f in ("serve.py", "harness.py", "taskbridge.py", "LICENSE", "requirements.txt"):
     expect(os.path.exists(os.path.join(ROOT, f)), f"{f} present")
   src = open(os.path.join(ROOT, "harness.py")).read()
@@ -210,13 +222,14 @@ def test_trace():
   bad = io.StringIO()
   with contextlib.redirect_stdout(bad):
     harness.trace("call")
-  expect(bad.getvalue() == "", "no trace output unless TRACE=1")
+  expect(bad.getvalue() == "", "no trace output with TRACE=0")
 
 
 def main():
   harness.REVIEW_MODE = "off"  # the review has its own suite
   test_trace()
   test_config()
+  harness.EVIDENCE_MODE = "observe"  # the fix round has its own tests
   test_scope()
   test_checker()
   test_ledger_render()

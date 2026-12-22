@@ -30,9 +30,9 @@ MEMO = ("# Wall drift\n\nThe seismic wall drift at grid A is 0.057 in, from soil
         + "The wall was measured at the top and at mid height.\n" * 5)
 TABLE = "Case,Location,Wall drift (in)\nSeismic,Grid A,{}\n"
 DONE = "The memo and the table are saved. The seismic wall drift at grid A is 0.057 in."
-DEFAULT = harness.EVIDENCE_MODE
 NOTE = ("[harness] The saved files were compared", "[harness] Your answer was compared")
 OPEN = "Points the harness still finds open"
+SAME = harness.UNCHANGED_NOTE.split(",")[0]
 
 
 def save(path, text):
@@ -95,6 +95,11 @@ class RunTest(unittest.TestCase):
     return list(dict.fromkeys(m["content"] for b in self.model.bodies for m in b["messages"]
                               if m["role"] == "user" and m["content"].startswith(NOTE)))
 
+  def sent_back(self):
+    """Each message that says that no file has changed, once."""
+    return list(dict.fromkeys(m["content"] for b in self.model.bodies for m in b["messages"]
+                              if m["role"] == "user" and m["content"].startswith(SAME)))
+
   def looks(self):
     return {e["at"]: e for e in rig.rescue_check.events("evidence")}
 
@@ -128,15 +133,75 @@ class FixRoundTest(RunTest):
     self.assertEqual((looks["end"]["sources"], looks["end"]["findings"]), ({"extracted": 2}, {}))
     self.assertEqual(set(looks["end"]["sent"].values()), {"resolved"})
 
-  def test_what_stays_open_is_said_once_and_not_sent_again(self):
+  def test_what_stays_open_is_said_at_the_end(self):
     answer = self.play(*self.WORK, "I looked at it again. " + DONE)
-    self.assertEqual((len(self.notes()), len(self.model.bodies)), (1, 5))
+    self.assertEqual((len(self.notes()), len(self.sent_back()), len(self.model.bodies)), (1, 1, 6))
     self.assertTrue(answer.startswith("I looked at it again."))
     self.assertIn(OPEN, answer)
     self.assertIn("0.896", answer.split(OPEN)[1])
+    self.assertTrue(answer.endswith(harness.UNCHANGED_END))
     self.assertEqual(self.read("output/table.csv"), TABLE.format("0.896"), "the harness does not change the file itself")
     for word in ("verified", "approved"):
       self.assertNotIn(word, answer.lower())
+
+  def test_a_correction_that_is_only_said_goes_back_once(self):
+    """As in all three fix rounds of 22 December: the answer says that it is
+    corrected, and the files are as they were."""
+    fixed = "I corrected the table: it now gives 0.057 in."
+    answer = self.play(*self.WORK, fixed, *self.FIX)
+    [note] = self.sent_back()
+    self.assertIn("0.896", note)
+    self.assertRegex(note, r"About 1\d minutes are left")
+    self.assertEqual((answer, self.read("output/table.csv")), (DONE, TABLE.format("0.057")), "nothing is left to say about it")
+    self.assertEqual(len(self.model.bodies), 7)
+    self.assertEqual([e["result"] for e in rig.rescue_check.events("review")], ["sent", "sent back: no file has changed"])
+
+  def test_the_same_text_in_a_new_file_is_no_change(self):
+    """An archive that is packed again, and a file that is written again."""
+    task = "Check the wall. Pack memo.md and table.csv into /app/output/pack.zip."
+    pack = ("python3 - <<'EOF'\nimport zipfile\nwith zipfile.ZipFile('output/pack.zip', 'w') as z:\n  z.writestr('memo.md', %r)\n"
+            "  z.writestr('table.csv', %r)\nEOF")
+    work = [["cat inputs/soil_report.txt inputs/survey_log.txt"], [pack % (MEMO, TABLE.format("0.896"))], DONE, ["sleep 1.1\n" + pack % (MEMO, TABLE.format("0.896"))], DONE]
+    answer = self.play(*work, task=task)
+    self.assertEqual((len(self.notes()), len(self.sent_back())), (1, 1))
+    self.assertTrue(answer.endswith(harness.UNCHANGED_END))
+    self.play(*work, [pack % (MEMO, TABLE.format("0.057"))], DONE, task=task)
+    self.assertEqual(set(self.looks()["end"]["sent"].values()), {"resolved"})
+
+  def test_a_change_that_does_not_help_ends_the_round(self):
+    answer = self.play(*self.WORK, [save("output/table.csv", TABLE.format("0.412"))], DONE)
+    self.assertEqual((self.sent_back(), len(self.model.bodies)), ([], 6))
+    self.assertIn("0.412", answer.split(OPEN)[1])
+    self.assertNotIn(harness.UNCHANGED_END, answer)
+
+  def test_it_does_not_go_back_without_time_or_money(self):
+    def late(body):
+      harness.REVIEW_FIX_MIN_SEC = 1190.0  # as if the time had gone by in the fix round
+      return gateway(body, {"content": DONE})
+    with mock.patch.object(harness, "REVIEW_FIX_MIN_SEC", harness.REVIEW_FIX_MIN_SEC):
+      answer = self.play(*self.WORK, late)
+    self.assertEqual((self.sent_back(), len(self.model.bodies)), ([], 5))
+    self.assertTrue(answer.endswith(harness.UNCHANGED_END))
+    stop = lambda body: (429, "application/json", [b"{}"])
+    self.assertIn(OPEN, self.play(*self.WORK, DONE, stop, "never asked"))
+    self.assertEqual(len(self.rig.mock.chats), 6, "the money ran out in the second try: the files as they are")
+
+  def test_formulas_that_give_no_value(self):
+    """A workbook that code made: its cells are formulas without values, or with
+    an error that only calculating them shows."""
+    task = "Compare the options. Save the study as /app/output/study.xlsx."
+    rows = lambda first: {"Cost": [["Option", "Rate", "Total"], ["A", 12.5, (first, None)], ["B", 14, ("C2+B3*2", None)]]}
+    more = {"bad.xlsx": rig.workbook(rows("A2*40")), "good.xlsx": rig.workbook(rows("B2*40"))}
+    read = ["cat inputs/soil_report.txt inputs/survey_log.txt"]
+    done = "The study is saved as study.xlsx."
+    self.assertEqual(self.play(read, ["cp inputs/bad.xlsx output/study.xlsx"], done,
+                               ["cp inputs/good.xlsx output/study.xlsx && recalc output/study.xlsx"], done, task=task, more=more), done)
+    [note] = self.notes()
+    self.assertIn("2 of 2 formulas give an error when they are calculated; it begins in Cost!C2", note)
+    self.assertIn("run the command: recalc study.xlsx", note)
+    self.assertEqual(set(self.looks()["end"]["sent"].values()), {"resolved"})
+    answer = self.play(read, ["cp inputs/good.xlsx output/study.xlsx"], done, done, task=task, more=more)
+    self.assertIn("2 of 2 formula cells have no saved value", answer.split(OPEN)[1])
 
   def test_a_point_is_not_resolved_by_other_words(self):
     """The answer no longer names the value, but the two files still disagree."""
@@ -160,8 +225,8 @@ class FixRoundTest(RunTest):
     self.assertEqual((seen["off"][2], list(seen["observe"][2])), ({}, ["answer", "end"]))
     self.assertEqual(seen["observe"][2]["answer"]["findings"], {"conflict: confirmed": 1, "unread: confirmed": 1})
 
-  def test_watching_is_what_happens_without_a_setting(self):
-    self.assertEqual((DEFAULT, "EVIDENCE_MODE" in os.environ), ("observe", False))
+  def test_the_fix_round_is_what_happens_without_a_setting(self):
+    self.assertEqual((rig.DEFAULT_MODE, "EVIDENCE_MODE" in os.environ), ("repair", False))
 
   def test_what_each_tool_proves(self):
     log, checks = "/app/inputs/survey_log.txt", evidence.Evidence(TASK, "/app")
@@ -198,12 +263,12 @@ class FixRoundTest(RunTest):
 
     def last_fails(*args, **kwargs):
       n.append(1)
-      if len(n) == 3:
+      if len(n) == 4:
         raise RuntimeError("made-up failure")
       return check(*args, **kwargs)
     with mock.patch.object(evidence.Evidence, "check", last_fails):
       answer = self.play(*self.WORK, "Both files are saved.")
-    self.assertEqual((len(n), answer), (3, "Both files are saved."))
+    self.assertEqual((len(n), answer), (4, "Both files are saved."))
     self.assertIn("made-up failure", self.looks()["end"]["error"])
 
   def test_a_failing_check_costs_the_check_not_the_run(self):
@@ -224,8 +289,8 @@ class ReadingTest(RunTest):
   RIGHT = [save("output/memo.md", MEMO), save("output/table.csv", TABLE.format("0.057"))]
 
   def sent(self):
-    return list(dict.fromkeys(m["content"] for b in self.model.bodies for m in b["messages"]
-                              if m["role"] == "user" and m["content"].startswith("[harness] Not accepted yet")))
+    return list(dict.fromkeys(m["content"] for b in self.model.bodies for m in b["messages"] if m["role"] == "user"
+                              and m["content"].startswith("[harness] Not accepted yet") and not m["content"].startswith(SAME)))
 
   def test_the_documents_come_back_with_the_work(self):
     # as on 22 December: a listing, a form, every file from one script, and a summary
@@ -253,7 +318,7 @@ class ReadingTest(RunTest):
     self.assertIn(SOIL, first)
     self.assertIn("no saved file has changed", second)
     self.assertNotIn(SOIL, second)
-    self.assertLessEqual(len(self.model.bodies), 5)
+    self.assertEqual((len(self.notes()), len(self.sent_back()), len(self.model.bodies)), (1, 1, 6), "then the points, twice, and the end")
 
   def test_who_read_something_is_left_alone(self):
     for command in ("cat inputs/soil_report.txt", "python3 -c \"print(open('inputs/survey_log.txt').read()[:900])\"",

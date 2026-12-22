@@ -756,6 +756,7 @@ async def cleanup():
 
 def main():
   harness.REVIEW_MODE = "off"  # the review has its own suite
+  harness.EVIDENCE_MODE = "observe"  # and the fix round its own tests
   saved = (harness.GRACE_SEC, harness.WRITER_MIN_SEC, harness.W1_AT, harness.W2_AT)
   tests = [test_o7_wrapper, test_o21_background, test_o14_short_final_kept, test_o2_two_step_build,
            test_o1_unrun_script, test_o3_zip, test_o15_pack_bytes, test_o4_notes_only,

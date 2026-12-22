@@ -22,8 +22,8 @@ message. Calls go to the Chat Completions API, or to the Responses API for
 OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 
 Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
-`COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT` (default `max`
-for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
+`COMPACT_AT_TOKENS` (default `60000`), `INPUT_POLICY` (default `compact`) and
+`REASONING_EFFORT` (default `medium`).
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ ENGINEERING_PROMPT = (os.environ.get("ENGINEERING_PROMPT") or "1") != "0"
 # "observe" (they only trace what they find) or "repair" (they may ask for one fix
 # round, in place of the reviewer and the self-check). They never call a model,
 # and the money guard (BudgetStop) does not depend on them.
-EVIDENCE_MODE = (os.environ.get("EVIDENCE_MODE") or "observe").strip().lower()
+EVIDENCE_MODE = (os.environ.get("EVIDENCE_MODE") or "repair").strip().lower()
 EVIDENCE_LOOK_SEC = 45.0  # the most time one comparison may take
 EVIDENCE_SOURCES = 200  # project files read for it, at most
 # In "repair" a run that hands in its work without having opened the project's
@@ -83,12 +83,13 @@ EVIDENCE_SOURCES = 200  # project files read for it, at most
 READ_ROUNDS = 2  # such messages in a run, the second one only when no file changed after the first
 READ_PACK, READ_FILE, READ_FORM = 60_000, 8_000, 2_500  # characters printed in all, of one file, of a file to fill in
 # Our own cap on a task's time, within the evaluator's agent_timeout_sec, and
-# the longest one command may block.
-TIME_CAP_SEC = int(os.environ.get("TIME_CAP_SEC", "3600"))
+# the longest one command may block. 20 minutes are for the dev runs; the commit
+# that is submitted gets the time of the second stage.
+TIME_CAP_SEC = int(os.environ.get("TIME_CAP_SEC", "1200"))
 PAUSE_MAX_SEC = int(os.environ.get("PAUSE_MAX_SEC", "600"))
-# TRACE=1 (test runs only, set by the PLE run workflow) prints one JSON line per
-# event, which tools/trace_metrics.py reads. Never set in the submission.
-TRACE = os.environ.get("TRACE") == "1"
+# One JSON line per event in the harness's own log, which tools/trace_metrics.py
+# reads; TRACE=0 leaves them out. The files of a run say which settings it had.
+TRACE = os.environ.get("TRACE") != "0"
 TRACE_CHARS = 1500
 _TRACE = {"start": time.monotonic(), "seat": "scope"}
 
@@ -104,7 +105,7 @@ def clipped(value: Any, limit: int = TRACE_CHARS) -> str:
 
 
 def trace(event: str, **fields: Any) -> None:
-  """Prints one trace event as a JSON line when TRACE=1; never raises."""
+  """Prints one trace event as a JSON line unless TRACE=0; never raises."""
   if not TRACE:
     return
   try:
@@ -135,6 +136,19 @@ RESPONSES_ONLY = re.compile(
 # (marked()); other models cache on their own.
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "60000"))
+# When old tool results leave the conversation. Whatever a provider has cached of it
+# is lost from there on, and the next call pays the full price for the rest, about
+# ten times the cached one. In a run of 19 Dec 2026, 11 of 94 calls did so to be rid
+# of a single result each, for two fifths of what the run cost. "compact" waits until
+# a cut takes out CUT_GAIN of the conversation; "baseline" cuts on each turn past the
+# limit; "observe" does as baseline and traces what compact would do.
+INPUT_POLICY = (os.environ.get("INPUT_POLICY") or "compact").strip().lower()
+CUT_GAIN = 1 / 3
+NOTES_AT = 1.5  # times the limit: from there notes replace the older turns when a cut would not pay
+NOTES_AGAIN = 1.25  # times the prompt: after a call for notes that gave none, the next one waits until then
+NOTES_SEC = 120
+NOTES_TOKENS = 16_000  # for notes that are asked for in a message of their own
+NOTES_CHARS = 150_000  # of the turns in that message
 TOOL_RESULT_CHARS = 8_000
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
@@ -179,9 +193,9 @@ BLANK_NOTE = ("[harness] Your last answer arrived empty: neither text nor a tool
               " make it again. If the task is done, answer with your summary of the deliverables.")
 BLANK_LONG_NOTE = ("[harness] Your last answer reached the output limit while you were still thinking, so nothing came"
                    " through. Think less and take one small step: make one tool call now.")
-BLANK_TEXT_NOTE = ("[harness] Your last answer arrived empty: this connection loses tool calls. From now on write each command"
-                   " in your answer as a ```bash block, as the system message says at its end. Go on with the task where you"
-                   " were. When it is done, answer with your summary of the deliverables and no block.")
+BLANK_TEXT_NOTE = ("[harness] Your last answer arrived empty: this connection loses tool calls, so nothing was run and no file was"
+                   " changed. Write the command again, in the answer itself as a ```bash block, as the system message says at its"
+                   " end. Only when the work is saved in the files, answer with your summary of the deliverables and no block.")
 READ_NOTE = """[harness] Not accepted yet: you finished {opened} of the project's {of} documents, so the values in your \
 work are guesses, and guessed values are graded as wrong. The harness has taken the text out of the documents: the most \
 telling ones are printed below, and those that are not plain text can be read as text in {folder} with cat or grep -n.
@@ -194,6 +208,14 @@ start from it and keep its keys, sheets and layers. Leave no value that comes ne
 calculation.
 {time}Go on with a command now, and answer with your summary only when all of this is done.
 """
+UNCHANGED_NOTE = """[harness] Not accepted yet: the saved files say exactly what they said when these points were sent, so no \
+correction that your answer names is in them. Still open:
+{points}
+For each point: go back to the source it is about, then correct the script that writes the file and run it, or change the file \
+itself with a short script. Print the changed lines from the saved file, to see that they are there, and pack the archive again \
+if the task asks for one. Where a point is mistaken, leave the file and say why. {time}Answer again with your summary only when \
+that is done."""
+UNCHANGED_END = "The saved files were not changed after these points were found; a correction named above that is not in the files was not made."
 READ_AGAIN = ("[harness] Not accepted yet: no saved file has changed since you were given the project's documents. {time}Take the"
               " values from the documents above, compute the results with a script and save every deliverable again. If your"
               " work already rests on these documents, say for each main value which document and clause it comes from.")
@@ -287,6 +309,13 @@ missing, empty, invalid or still contain placeholder text.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
+
+# Goes into the system message once the commands of container/ are there.
+MADE_WITH_CODE = "container, so they are real files of that format."
+CONTAINER_TOOLS = """
+- Two more commands are in the container: apply_patch changes text files as a patch says (*** Begin Patch ...), and \
+recalc FILE.xlsx computes the formulas of a workbook, saves their values in it and lists those that give an error. A \
+workbook made with code holds no values, so run recalc on it each time you have saved it."""
 
 ENGINEERING = """
 
@@ -451,7 +480,7 @@ def filter_findings(findings: list[dict[str, Any]], task: str, corpus: str
 # Text of the deliverables for the reviewer, by a standard-library script run in
 # the task container; it writes only its JSON under /tmp/.forge.
 EXTRACT_PY = r'''
-import html, io, json, os, re, signal, subprocess, sys, tarfile, zipfile
+import html, importlib.machinery, io, json, os, re, signal, subprocess, sys, tarfile, types, zipfile
 from xml.etree import ElementTree as ET
 
 PER_FILE, TOTAL, MEMBER_MAX, BIG = 40000, 100000, 20 * 1024 * 1024, 50 * 1024 * 1024
@@ -567,6 +596,21 @@ def docx_text(data):
     return "\n".join(([note] if note else []) + out)
 
 
+TOOLS = {}
+
+
+def calculated(data):
+    """What a workbook's formulas give, where a reader of the saved values should know it."""
+    try:
+        if not TOOLS:
+            loader = importlib.machinery.SourceFileLoader("recalc", os.environ["FORGE_RECALC"])
+            TOOLS["recalc"] = types.ModuleType(loader.name)
+            loader.exec_module(TOOLS["recalc"])
+        return ["[calculated, %s: %s]" % (k, " ".join(v.split())) for k, v in sorted(TOOLS["recalc"].doubts(data).items())]
+    except Exception:
+        return []
+
+
 def xlsx_text(data):
     z = zipfile.ZipFile(io.BytesIO(data))
     names = set(z.namelist())
@@ -626,6 +670,7 @@ def xlsx_text(data):
     if unsaved:
         out.insert(0, "[warning: %d formula cells have no saved value; a reader that does not recalculate"
                       " sees them empty]" % unsaved)
+    out = calculated(data) + out
     note = media(z)
     return "\n".join(([note] if note else []) + out)
 
@@ -833,6 +878,12 @@ to run it.
 SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
 continue without them: what the task requires, what you found in the files, every file you created or changed (with \
 its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+NOTES_PROMPT = """Below is the log of your work on a task: the task, what you wrote, your tool calls and their outputs. \
+Long parts are shortened.
+
+%s
+
+End of the log. """ + SUMMARY_PROMPT + """ Answer with the notes alone: no tool can be called here."""
 
 
 def tool(
@@ -1057,6 +1108,32 @@ def unique_name(name: str, taken: Any) -> str:
     n += 1
     candidate = f"{name[:63 - len(str(n))]}_{n}"
   return candidate
+
+
+def work_log(turns: list[dict[str, Any]]) -> str:
+  """The turns without the system prompt as one text of at most `NOTES_CHARS`
+  characters. Its long parts are clipped, all at the same length."""
+
+  def shown(call: dict[str, Any], most: int) -> str:
+    name, text = call["function"]["name"], call["function"]["arguments"]
+    try:
+      text = "\n".join(str(v) for v in json.loads(text).values())
+    except (ValueError, AttributeError):
+      pass
+    return f"[call of {name}]\n{clip(text, most)}"
+
+  text = ""
+  for most in (8_000, 4_000, 2_000, 1_000):
+    parts = []
+    for m in turns:
+      if m["role"] != "system":
+        said = [clip(m["content"], most)] if m.get("content") else []
+        said += [shown(call, most) for call in m.get("tool_calls") or []]
+        parts.append("\n".join([{"assistant": "[you]", "tool": "[output]"}.get(m["role"], f"[{m['role']}]"), *said]))
+    text = "\n\n".join(parts)
+    if len(text) <= NOTES_CHARS:
+      return text
+  return clip(text, NOTES_CHARS - 100)
 
 
 def visible(text: str) -> str:
@@ -1593,6 +1670,8 @@ class Agent:
     self.review_next = False  # the last round sent major findings back
     self.review_answer: str | None = None  # the model's summary before the round
     self.review_sigs: dict[str, str | None] = {}
+    self.before: dict[str, str] | None = None  # what the deliverables said when the fix round began
+    self.told_unchanged = False
     self.fix_requests: int | None = None  # model requests since the review message
     self.self_checked = False
     self.prefix: dict[str, str] = {}  # deliverable -> its copy from before a fix round
@@ -1600,12 +1679,16 @@ class Agent:
     self.evidence: evidence.Evidence | None = None  # None when off, or when it failed at the start
     self.texts: dict[str, tuple[str, str]] = {}  # file -> (version, the text a script extracted)
     self.at_start: set[str] = set()  # the project's own files
+    self.commands: list[str] = []  # the commands of container/ that are installed
     self.budget_stop = ""  # why no more model calls can be made (HTTP 402)
+    self.notes_apart = False  # ask for notes in a message of their own
+    self.notes_after = 0.0  # no call for notes below this prompt size
     self.form = 0 if self.responses else FORM_FIRST  # how answers are asked for: an index into FORMS
     self.blanks = 0  # empty answers in a row
     self.recent: list[bool] = []  # which answers in this form were empty
     self.blocks: list[tuple[str, str]] = []  # what the last answer ran as text
     self.repeats = 0  # how often in a row it was the same
+    self.waited = False  # whether a command of the last answer had to wait for what the answer read
     self.stops = 0  # answers sent back because files were not there
     self.idle_stops = 0  # those in a row without a call in between
     self.stop_text = ""  # the answer sent back last
@@ -1651,6 +1734,7 @@ class Agent:
       for path in forge.bare_paths(self.session.instruction, self.session.workdir):
         self.ledger.add_deliverable(path, source="bare")
     await self.start_recorder()
+    await self.install_commands()
     await self.list_files(first=True)
     if self.ledger.deliverables:
       self.messages[-1]["content"] += (
@@ -1743,7 +1827,8 @@ class Agent:
         note = await (self.blank(reply) if empty else self.unfinished(text))
         if note:
           head = head if empty else ""
-          self.messages.append({"role": "user", "content": note})
+          if self.messages[-1].get("content") != note:
+            self.messages.append({"role": "user", "content": note})
           continue
         if text and await self.review():
           head, self.blanks, self.recent = "", 0, []
@@ -1754,6 +1839,8 @@ class Agent:
                                    answered=bool(self.session.final_message) and not self.review_answer)
         return await self.finish("The model answered.", answered=True)
       head, self.idle_stops = "", 0
+      # only calls written as text come with nothing seen in between; others are the model's to run side by side
+      batch = text_tools.Batch(self.unread_files, wait=not self.waited) if FORMS[self.form][2] else None
       for call, args in zip(reply.calls.values(), arguments):
         forge.stop_if_cancelled(self.session)
         if late and time.monotonic() >= self.tools_until:
@@ -1763,7 +1850,8 @@ class Agent:
               {"role": "tool", "tool_call_id": call["id"], "content": "not run: the time is up"})
           continue
         started = time.monotonic()
-        result = (
+        refused = batch.refused(call["name"], args) if batch and isinstance(args, dict) else ""
+        result = refused or (
             await self.run_tool(call["name"], args)
             if isinstance(args, dict)
             else args
@@ -1779,7 +1867,11 @@ class Agent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
-        self.saw(call["name"], args, result)
+        if not refused:
+          self.saw(call["name"], args, result)
+          if batch and isinstance(args, dict):
+            batch.ran(call["name"], args, result)
+      self.waited = bool(batch and batch.waited)
       if late:
         return await self.finish("Time is almost up.")
       left = self.session.time_left()
@@ -1804,8 +1896,9 @@ class Agent:
     self.blanks += 1
     tokens = getattr(reply.usage, "completion_tokens", None)
     trace("blank", n=self.blanks, form=FORMS[self.form][0], finish=reply.finish, completion_tokens=tokens)
-    # Once nothing can drop a call any more, and the files are in order, it is done.
-    if (self.blanks > BLANKS_MAX or self.blanks > 2 and (FORMS[self.form][2] or self.responses)
+    # Once nothing can drop a call any more, and the files are in order, it is done:
+    # unless it thinks at length each time, as for a call that is lost.
+    if (self.blanks > BLANKS_MAX or self.blanks > (2 if (tokens or 0) < 300 else 5) and (FORMS[self.form][2] or self.responses)
         and await self.in_order("blank")):
       return ""
     if not tokens:  # the model wrote nothing: give the endpoint a moment
@@ -1813,7 +1906,7 @@ class Agent:
       await self.pause(max(0.0, min(30, 2 ** self.blanks, 30 if to_cut is None else to_cut - 5)))
     if reply.finish == "length":
       return BLANK_LONG_NOTE
-    if (self.blanks % 2 == 0 or sum(self.recent[-8:]) >= 3) and not self.responses:
+    if (self.blanks % 2 == 0 or sum(self.recent[-8:]) >= 3) and not self.responses and not (FORMS[self.form][2] and reply.marked):
       self.next_form()
       await self.session.log(f"answers arrive empty: asking in the form {FORMS[self.form][0]!r}")
     return BLANK_TEXT_NOTE if FORMS[self.form][2] else BLANK_NOTE
@@ -1998,6 +2091,8 @@ class Agent:
     # points of an older look may be of files that have changed since: they are not told
     points = self.evidence.open_points() if self.repairs() and fresh else []
     points = "\n\nPoints the harness still finds open in the saved files:\n- " + "\n- ".join(points) if points else ""
+    if points and self.before is not None and self.contents() == self.before:
+      points += "\n" + UNCHANGED_END
     if answered and model_text and not actions and not any(report.values()):
       self.session.final_message = model_text + points
       return self.session.final_message  # the model's own answer when all is in order
@@ -2056,6 +2151,14 @@ class Agent:
     except Exception as exc:  # pylint: disable=broad-except
       trace("evidence", at="tool", error=f"{type(exc).__name__}: {clipped(str(exc), 200)}")
 
+  def unread_files(self) -> int:
+    """How many of the project's files no command has opened so far."""
+    try:
+      return self.evidence.sources.unopened() if self.evidence is not None else 0
+    except Exception as exc:  # pylint: disable=broad-except
+      trace("evidence", at="count", error=f"{type(exc).__name__}: {clipped(str(exc), 200)}")
+      return 0
+
   def look_room(self, also: float = 0.0) -> float:
     """The time a comparison may take and still leave a fix round, and what is
     needed `also`, their time."""
@@ -2086,7 +2189,7 @@ class Agent:
       sigs = await forge.stat_paths(self.session, list(report)) or {}
       stale = [p for p in sigs if p not in self.texts or self.texts[p][0] != sigs[p]]
       if stale:
-        texts, _ = await self.extracted(stale, max(3.0, min(15.0, room())), "200000,600000,400000")
+        texts, _ = await self.extracted(stale, max(3.0, min(15.0, room())), "200000,600000,400000", calculate=True)
         self.texts.update({p: (sigs[p], texts[p]) for p in stale})
       files = {p: self.texts[p][1] for p in sigs}
       refs = self.evidence.sources.refs
@@ -2183,8 +2286,7 @@ class Agent:
     self.ledger.review = ""
     if self.review_rounds:
       self.review_effect()
-      await self.look("after the fix", self.look_room() + REVIEW_FIX_MIN_SEC / 2)
-      return False
+      return await self.look("after the fix", self.look_room() + REVIEW_FIX_MIN_SEC / 2) and self.unchanged()
     fresh = await self.look("answer", self.look_room())
     left, need = self.session.time_left(), REVIEW_FIX_MIN_SEC + self.margin()
     why = ("the comparison did not finish, or there was no time for it" if not fresh
@@ -2212,7 +2314,29 @@ class Agent:
     set_phase(self.ledger, "check")
     await self.keep_prefix()
     self.ledger.review = message.rsplit("\n", 1)[0][:2500]
+    self.before = self.contents()
     self.messages.append({"role": "user", "content": message})
+    return True
+
+  def contents(self) -> dict[str, str]:
+    """What each deliverable says: its text, or its size and time where not all of the text could be read."""
+    out = {}
+    for path in self.ledger.deliverables:
+      sig, text = self.texts.get(path, ("", ""))
+      out[path] = text if text and not evidence.partly_read(text) else sig
+    return out
+
+  def unchanged(self) -> bool:
+    """Within the fix round, once: whether the model says that it is done though no
+    file says anything new. Then it is told so, and the loop goes on."""
+    left, points = self.session.time_left(), self.evidence.open_points()
+    if (self.told_unchanged or not points or self.contents() != self.before or self.budget_stop
+        or left is not None and left < REVIEW_FIX_MIN_SEC + self.margin()):
+      return False
+    self.told_unchanged, self.fix_requests = True, 0
+    trace("review", round=1, mode="evidence", items=len(points), result="sent back: no file has changed")
+    self.messages.append({"role": "user", "content": UNCHANGED_NOTE.format(
+        points="\n".join(f"- {p}" for p in points), time="" if left is None else f"About {max(1, int(left // 60))} minutes are left. ")})
     return True
 
   # --- the review after an early answer (designs/reviewer_plan_v3.md) ----------
@@ -2393,16 +2517,18 @@ class Agent:
       files.setdefault(p, "[not extracted: the text extraction ran out of time]")
     return files, names
 
-  async def extracted(self, paths: list[str], timeout: float, limits: str = "", copies: str = "") -> tuple[dict[str, str], list[str]]:
+  async def extracted(self, paths: list[str], timeout: float, limits: str = "", copies: str = "",
+                      calculate: bool = False) -> tuple[dict[str, str], list[str]]:
     """The text of `paths` as far as `timeout` allows, and the project's file names,
     from a standard-library script in the container (it writes only under /tmp).
     `limits`: characters of one file, of all files, and where reading one stops.
-    `copies`: a folder that gets the text of each document as a file."""
+    `copies`: a folder that gets the text of each document as a file.
+    `calculate`: workbooks' formulas are calculated, and their errors told."""
     q, tag = shlex.quote, secrets.token_hex(4)
     script, out = f"{forge.FORGE_DIR}/extract_{tag}.py", f"{forge.FORGE_DIR}/extract_{tag}.json"
     cmd = (f"mkdir -p {q(forge.FORGE_DIR)} && cat > {q(script)} <<'FORGE_EXTRACT_{tag}'\n{EXTRACT_PY}\n"
            f"FORGE_EXTRACT_{tag}\n" + (f"FORGE_EXTRACT={limits} " if limits else "") + (f"FORGE_COPIES={q(copies)} " if copies else "")
-           + f"timeout -k 2 {max(1, int(timeout))} python3 {q(script)} {q(out)}"
+           + (f"FORGE_RECALC={forge.BIN}/recalc " if calculate and self.commands else "") + f"timeout -k 2 {max(1, int(timeout))} python3 {q(script)} {q(out)}"
            f" {q(self.session.workdir)} " + " ".join(q(p) for p in paths))
     result = await forge.run(self.session, cmd, timeout + 5)
     try:
@@ -2601,6 +2727,26 @@ class Agent:
           trace("bare_dropped", path=path, exists=True, elsewhere=True)
     trace("recorder", stat_ok=self.ledger.stat_ok,
           deliverables={p: d.state for p, d in self.ledger.deliverables.items()})
+
+  async def install_commands(self) -> None:
+    """Puts the commands of container/ where the agent's commands find them. Without them the run goes on as it is."""
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "container")
+    try:
+      names = sorted(name[:-3] for name in os.listdir(folder) if name.endswith(".py"))
+      for name in names:
+        with open(os.path.join(folder, name + ".py"), encoding="utf-8") as f:
+          await self.session.write_file(f"{forge.BIN}/{name}", f.read())
+      result = await forge.run(self.session, f"cd {forge.BIN} && chmod 755 {' '.join(names)} && "
+                               + " && ".join(f"./{name} --help >/dev/null" for name in names) + " && echo __FORGE_TOOLS", 20)
+      self.commands = names if "__FORGE_TOOLS" in ((result or {}).get("output") or "") else []
+    except Exception as exc:  # pylint: disable=broad-except
+      forge.stop_if_cancelled(self.session, exc)
+      await self.session.log(f"the container's commands could not be installed: {type(exc).__name__}: {str(exc)[:200]}")
+    trace("commands", installed=self.commands)
+    if self.commands:
+      self.messages[0]["content"] = self.messages[0]["content"].replace(MADE_WITH_CODE, MADE_WITH_CODE + CONTAINER_TOOLS, 1)
+      if self.evidence is not None:
+        self.evidence.recalc = "recalc"
 
   async def named(self, paths: list[str]) -> set[str]:
     """Which of these file names there are anywhere in the work folder."""
@@ -3249,6 +3395,15 @@ class Agent:
         min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
     )
 
+  def notes_at(self) -> float:
+    """Returns the prompt size from which notes replace the older turns even
+    though a cut would not pay, within the known context window."""
+    most = NOTES_AT * self.compact_at()
+    if not self.context_window:
+      return most
+    room = min(self.output_ceiling, self.context_window // 2)
+    return max(self.compact_at(), min(most, self.context_window - room - CONTEXT_MARGIN))
+
   def estimate_prompt_tokens(self) -> int:
     """Estimates prompt token count at four JSON characters per token.
 
@@ -3272,6 +3427,7 @@ class Agent:
       tool_choice: str,
       reserve: float,
       head: str | None = None,
+      apart: bool = False,
   ) -> Reply:
     """Streams a single chat completion call up to `reserve` seconds before end.
 
@@ -3283,6 +3439,8 @@ class Agent:
       tool_choice: OpenAI `tool_choice` setting (`"auto"` or `"none"`).
       reserve: Seconds to hold back before the session deadline.
       head: Prefix text from an earlier truncated response, or `None`.
+      apart: Whether `messages` are a question of their own: it goes out
+        without tools, with low effort and at most `NOTES_TOKENS` to answer.
 
     Returns:
       The accumulated `Reply` instance.
@@ -3293,12 +3451,14 @@ class Agent:
     """
     self.may_call()
     left = self.session.time_left()
-    self.max_output = self.output_limit()
+    self.max_output = min(self.output_limit(), NOTES_TOKENS) if apart else self.output_limit()
+    effort = {k: "low" for k in self.effort} if apart else self.effort
+    tools = [] if apart else self.tools
     reply = Reply()
 
     async def read():
       try:
-        await (self.respond(reply, messages, tool_choice) if self.responses else chat())
+        await (self.respond(reply, messages, tool_choice, tools, effort) if self.responses else chat())
       except (AttributeError, LookupError, TypeError, ValueError) as exc:
         raise Unreadable(f"the answer could not be read: {type(exc).__name__}: {exc}") from exc
 
@@ -3317,14 +3477,14 @@ class Agent:
         reply.add_call(call)
 
     async def chat():
-      sent = text_tools.as_text(messages, self.tools) if as_text else messages
+      sent = text_tools.as_text(messages, tools) if as_text else messages
       asked = client.chat.completions.create(
           model=MODEL,
           messages=marked(sent),
           stream=not in_one_piece,
-          **({} if as_text else {"tools": self.tools, "tool_choice": tool_choice}),
+          **({} if as_text or not tools else {"tools": tools, "tool_choice": tool_choice}),
           **({} if in_one_piece else {"stream_options": {"include_usage": True}}),
-          **self.effort,
+          **effort,
           **{self.token_limit: self.max_output},
       )
       if in_one_piece:
@@ -3402,7 +3562,8 @@ class Agent:
     return reply
 
   async def respond(
-      self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
+      self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str,
+      tools: list[dict[str, Any]], effort: dict[str, str],
   ) -> None:
     """Streams a single Responses API call into `reply`.
 
@@ -3416,25 +3577,26 @@ class Agent:
       reply: The `Reply` to populate as events arrive.
       messages: Conversation message list to send.
       tool_choice: `"auto"` or `"none"`.
+      tools: The function tools on offer.
+      effort: `{"reasoning_effort": ...}`, or empty.
 
     Raises:
       StreamCut: If the stream reports a transient error.
       StreamBadRequest: If the stream reports a non-retryable bad request.
     """
-    effort = self.effort.get("reasoning_effort")
     stream = await client.responses.create(
         model=MODEL,
         input=response_input(messages),
         tools=[
             {"type": "function", **t["function"], "strict": False}
-            for t in self.tools
+            for t in tools
         ],
         tool_choice=tool_choice,
         stream=True,
         store=False,
         include=["reasoning.encrypted_content"],
         max_output_tokens=self.max_output,
-        **({"reasoning": {"effort": effort}} if effort else {}),
+        **({"reasoning": {"effort": effort["reasoning_effort"]}} if effort else {}),
     )
     async for event in stream:
       kind = getattr(event, "type", "")
@@ -3709,7 +3871,8 @@ class Agent:
     """Compacts conversation history without modifying unread tool results.
 
     First truncates older read tool outputs (keeping `KEEP_RECENT_RESULTS`
-    unless `force` is `True`). If that is insufficient, summarizes older turns
+    unless `force` is `True`), all at once and only when that pays
+    (`INPUT_POLICY`). If that is insufficient, summarizes older turns
     via a model call. Claude's thinking blocks stay on the kept turns: a block's
     signature does not depend on the turns before it, and Claude refuses a tool
     loop whose newest turn lost its block.
@@ -3729,17 +3892,28 @@ class Agent:
     cuts, size = [], max(
         self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
     )
-    for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
+    old = [
+        (n, m) for n, m in (results if force else results[:-KEEP_RECENT_RESULTS])
+        if len(m["content"]) > 600 and id(m) not in unread
+    ]
+    if not force and INPUT_POLICY != "baseline":
+      gain = sum(len(m["content"]) - 400 for _, m in old) // 4
+      plan = "cut" if gain >= CUT_GAIN * size else "notes" if self.prompt_tokens > max(self.notes_at(), self.notes_after) else "wait"
+      trace("input", plan=plan, prompt_tokens=self.prompt_tokens, estimate=size, gain=gain, results=len(old))
+      if INPUT_POLICY != "observe":
+        if plan == "wait":
+          return False
+        old = old if plan == "cut" else []
+    for n, m in old:
       if force and self.context_window and size <= self.compact_at():
         break
-      if len(m["content"]) > 600 and id(m) not in unread:
-        size -= (len(m["content"]) - 400) // 4
-        m["content"] = (
-            m["content"][:400]
-            + "\n[... removed to save context; run the tool again if needed"
-            " ...]"
-        )
-        cuts.append(n)
+      size -= (len(m["content"]) - 400) // 4
+      m["content"] = (
+          m["content"][:400]
+          + "\n[... removed to save context; run the tool again if needed"
+          " ...]"
+      )
+      cuts.append(n)
     if cuts:
       await self.session.log(f"context: cut {len(cuts)} old tool results")
       self.prompt_tokens = self.estimate_prompt_tokens()
@@ -3756,31 +3930,11 @@ class Agent:
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
       return bool(cuts)
-    try:
-      notes = await self.stream(
-          self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
-          "none",
-          self.margin(),
-      )
-    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
-      await self.session.log(
-          f"context: notes failed ({str(exc)[:200] or 'out of time'})"
-      )
-      return bool(cuts)
-    await self.report(notes)
-    if notes.finish is None:
-      await self.session.log(
-          "context: the notes were cut short, so the turns are kept"
-      )
-      return bool(cuts)
-    text = visible(notes.text)
+    text = await self.take_notes(self.messages[:cut])
     if not text:
-      await self.session.log(
-          "context: the notes came back empty, so the turns are kept"
-      )
+      await self.session.log("context: no notes, so the turns are kept")
+      self.notes_after = self.prompt_tokens * NOTES_AGAIN
       return bool(cuts)
-    if notes.finish == "length":
-      text += "\n[the notes were cut off at the output limit]"
     self.messages = (
         self.messages[:2]
         + [{
@@ -3798,6 +3952,41 @@ class Agent:
     await self.session.log(f"context: replaced {cut - 2} messages with notes")
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
+
+  async def take_notes(self, turns: list[dict[str, Any]]) -> str:
+    """Returns the model's notes on `turns`, or "" when it gave none.
+
+    The question goes behind the turns, which the provider has in its cache. A
+    model that has only called tools there may answer with nothing (Gemini 3.8
+    Flash did 14 times out of 17). From then on it gets the turns as the text of
+    one message instead, and no tools.
+    """
+    while True:
+      apart, left, began = self.notes_apart, self.session.time_left(), time.monotonic()
+      reserve = self.margin() if left is None else max(self.margin(), left - NOTES_SEC)
+      try:
+        if apart:
+          reply = await self.stream([{"role": "user", "content": NOTES_PROMPT % work_log(turns)}], "none", reserve, apart=True)
+        else:
+          reply = await self.stream([*turns, {"role": "user", "content": SUMMARY_PROMPT}], "none", reserve)
+      except (openai.APIError, StreamBadRequest, StreamCut, asyncio.TimeoutError) as exc:
+        await self.session.log(f"context: notes failed ({str(exc)[:200] or 'out of time'})")
+        return ""
+      await self.report(reply)
+      usage = reply.usage
+      trace("call", notes=True, apart=apart, dur_s=round(time.monotonic() - began, 2),
+            prompt_tokens=getattr(usage, "prompt_tokens", None), completion_tokens=getattr(usage, "completion_tokens", None),
+            cached_tokens=getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None),
+            finish=reply.finish, content=clipped(reply.text, 600))
+      if reply.finish is None:
+        await self.session.log("context: the notes were cut short")
+        return ""
+      if text := visible(reply.text):
+        return text + ("\n[the notes were cut off at the output limit]" if reply.finish == "length" else "")
+      await self.session.log("context: the notes came back empty")
+      if apart:
+        return ""
+      self.notes_apart = True
 
   def cut_unread(self) -> bool:
     """Truncates unread tool results as a last resort when context is full.
@@ -3852,7 +4041,8 @@ async def solve(session: taskbridge.Session) -> str:
   _TRACE.update(start=time.monotonic(), seat="scope")
   trace("start", model=MODEL, budget_s=session.time_left(), time_cap_s=TIME_CAP_SEC,
         hard_s=None if session.hard_deadline is None else round(session.hard_deadline - time.monotonic()),
-        workdir=session.workdir, effort=EFFORT)
+        workdir=session.workdir, effort=EFFORT, evidence=EVIDENCE_MODE, input=INPUT_POLICY, review=REVIEW_MODE,
+        compact_at=COMPACT_AT_TOKENS)
   try:
     answer = await Agent(session).run()
   except BaseException as exc:

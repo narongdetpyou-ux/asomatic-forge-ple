@@ -40,6 +40,8 @@ import websockets.asyncio.client  # pylint: disable=g-import-not-at-top
 import websockets.asyncio.server  # pylint: disable=g-import-not-at-top
 
 KEY, JUDGE_KEY = "solver-key-0123456789", "judge-key-0123456789"
+DEFAULT_MODE = harness.EVIDENCE_MODE
+harness.EVIDENCE_MODE = "observe"  # tests/test_evidence_run.py turns the fix round on
 OUTSIDE = []  # addresses off this machine that something tried to reach
 _connect = socket.socket.connect
 

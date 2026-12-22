@@ -245,7 +245,7 @@ class BlankAnswerTest(unittest.TestCase):
     self.assertEqual(self.forms, ["whole"])
 
   def test_a_review_round_starts_counting_afresh(self):
-    rounds = []
+    rounds, silent = [], 1 + harness.BLANKS_MAX + 4  # it falls silent again after the review
 
     async def review(agent):
       rounds.append(agent.blanks)
@@ -256,9 +256,7 @@ class BlankAnswerTest(unittest.TestCase):
       def answers(body, n):
         if n == 1:
           return gateway(body, {"content": "The memo so far"}, finish="length")
-        if "made-up review" not in str(body["messages"]):
-          return gateway(body)
-        if str(body["messages"]).count("arrived empty") < 10:
+        if "made-up review" not in str(body["messages"]) or n < silent:
           return gateway(body)
         return gateway(body, {"content": DONE})
       return answers
@@ -477,9 +475,6 @@ class TextToolsTest(unittest.TestCase):
         self.assertEqual((rest, len(calls)), ("", 1))
         self.assertTrue(harness.parse_arguments(calls[0]).startswith("error: "))
         self.assertEqual(calls[0]["arguments"], "{}", "an endpoint accepts it in the history")
-    many = "\n".join(f"```bash\necho {i}\n```" for i in range(7))
-    _, calls = text_tools.take_calls(many, NAMES)
-    self.assertEqual([bool(c.get("error")) for c in calls], [False] * 5 + [True] * 2)
 
   def test_the_tools_that_are_no_command_are_listed(self):
     text = text_tools.offer(harness.Agent.__init__.__globals__["TOOLS"] + harness.FORGE_TOOLS)

@@ -746,6 +746,8 @@ class Sources:
     self.heads: set[str] = set()  # the files whose names an output puts before their text
     self.readable: set[str] = set()  # the sources whose text could be compared
     self.printed: set[str] = set()  # those whose text the harness itself gave the model
+    self.named: set[str] = set()  # those that a command names as something to read, of `used` as far as `counted`
+    self.counted = 0
     self.task = set(_grams(task))
     self.task_words = {word for word in _words(task) if len(word) >= 5 and word.isalpha()}
     self.turn = 0  # see Evidence.stop
@@ -780,10 +782,16 @@ class Sources:
     for word in _words(output):
       self.words.setdefault(word, n)
 
-  def _named(self, path: str) -> int | None:
+  def unopened(self) -> int:
+    """How many project files no command has named so far; quick, for use between two commands."""
+    since, self.counted = self.counted, len(self.used)
+    self.named |= {p for p in self.refs if p not in self.named and self._named(p, since) is not None}
+    return len(self.refs.keys() - self.named - self.printed)
+
+  def _named(self, path: str, since: int = 0) -> int | None:
     """The command that names the file, or a pattern it fits, as a path."""
     name = posixpath.basename(path)
-    for part, n in self.used:
+    for part, n in self.used[since:]:
       for m in re.finditer(re.escape(name) + r"(?![\w.])", part):
         start = re.search(r"[\w./~${}\-]*$", part[:m.start()]).start()
         quoted = part[start - 1:start] in ("'", '"') and part[m.end():m.end() + 1] in ("'", '"')
@@ -909,6 +917,7 @@ _VALUE_HEAD = re.compile(r"\W*(?:(?:calculated|computed|design|adopted|final|gov
 _TITLE_UNIT = re.compile(r"[(\[,]\s*([^()\[\],]{1,8})\s*[)\]]?\s*$")  # "Drift (in)", "Load, kip"
 _INDEX_HEAD = re.compile(r"\W*(?:no|nos|nr|num(?:ber)?|id|item|row|ref|s/?n|index|line|seq|rev)?\W*", re.I)
 _UNIT_HEAD = re.compile(r"\W*units?\W*$", re.I)
+_SUMS = re.compile(r"^\[calculated, (\w+): (.*)\]\n?", re.M)  # a line of the text extraction, no part of the file
 ERROR_CELL = " [error value]"  # as the text extraction marks a cell that is one and has no formula
 _ERROR = re.compile(r"#(?:REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!|NULL!|SPILL!|CALC!)|\bErr:5\d\d\b")
 # a formula in symbols, or a calculation in words
@@ -933,6 +942,12 @@ class Unit:
   text: str
   version: str = ""
   cut: bool = False  # a part of it was not extracted: nothing in it is called missing
+  sums: dict[str, str] = field(default_factory=dict)  # what calculating a workbook's formulas showed: "errors", "zeros"
+
+  def __post_init__(self) -> None:
+    self.sums = {m[1]: m[2] for m in _SUMS.finditer(self.text)}
+    if self.sums:
+      self.text = _SUMS.sub("", self.text)
 
   @property
   def name(self) -> str:
@@ -941,6 +956,11 @@ class Unit:
   @property
   def ext(self) -> str:
     return posixpath.splitext(self.name)[1].lower().lstrip(".")
+
+
+def partly_read(text: str) -> bool:
+  """Whether an extracted text lacks a part of its file."""
+  return bool(_CUT.search(text) or _NO_TEXT.match(text))
 
 
 def units(path: str, text: str, version: str = "") -> list[Unit]:
@@ -1185,6 +1205,7 @@ class Evidence:
     self.sources = Sources(task)
     self.findings: dict[tuple[str, ...], Finding] = {}
     self.sent: list[Finding] = []
+    self.recalc = ""  # the command in the container that computes a workbook's formulas
     self.cache: dict[str, tuple[str, list[Finding], list[Claim]]] = {}  # unit -> version, findings, numbers
     self.checked = 0  # readable files in the last check
     self.standing: dict[str, int] = {}  # how many of their numbers are given, derived, assumed or only stated
@@ -1228,11 +1249,13 @@ class Evidence:
           formulas, unsaved = formulas + bool(formula), unsaved + empty
           if (formula or value.endswith(ERROR_CELL)) and _ERROR.search(value) and len(value) < 60:  # not a text about errors
             errors.append(f"{col}{row[1]} {value.removesuffix(ERROR_CELL).strip()}")
-      if errors:
-        add(1, "error value", "confirmed", f"{len(errors)} cells hold an error value: {', '.join(errors[:5])}")
-      if unsaved:
-        add(1, "no saved value", "confirmed", f"{unsaved} of {formulas} formula cells have no saved value, so a reader that does"
-            " not recalculate sees them empty; recalculate the workbook and save it, for example with LibreOffice")
+      if errors or "errors" in unit.sums:
+        add(1, "error value", "confirmed", unit.sums.get("errors") or f"{len(errors)} cells hold an error value: {', '.join(errors[:5])}")
+      if unsaved or "zeros" in unit.sums:
+        add(1, "no saved value", "confirmed", (f"{unsaved} of {formulas} formula cells have no saved value, so a reader that does"
+                                               " not recalculate sees them empty" if unsaved else unit.sums["zeros"])
+            + (f"; run the command: {self.recalc} {posixpath.basename(unit.key.split('::')[0])} (it computes the formulas, saves the values"
+               " and lists the errors)" if self.recalc else "; recalculate the workbook and save it, for example with LibreOffice"))
     numbers = statements(unit)
     for c in numbers:
       if self.subject & c.context.get("point", frozenset()):

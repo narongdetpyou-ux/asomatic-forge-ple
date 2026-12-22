@@ -186,8 +186,8 @@ def prompt_growth(events):
     if e["ev"] == "stage":
       close()
       label, tokens = stage_label(e), []
-    elif e["ev"] == "call" and e.get("prompt_tokens") is not None and not e.get("wrap_up"):
-      tokens.append(e["prompt_tokens"])  # a wrap-up call adds its own request
+    elif e["ev"] == "call" and e.get("prompt_tokens") is not None and not any(e.get(k) for k in ("wrap_up", "notes", "writer", "reviewer")):
+      tokens.append(e["prompt_tokens"])  # these add a request of their own
   close()
   return growth
 

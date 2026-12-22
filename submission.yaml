@@ -1,8 +1,8 @@
 # Derived from sample_submissions/custom-openai in google-research/ple
 # (Copyright 2026 Google LLC, Apache License 2.0; see LICENSE).
-# Defaults (TIME_CAP_SEC 3600, PAUSE_MAX_SEC 600, REASONING_EFFORT medium,
-# REVIEW_EFFORT high, COMPACT_AT_TOKENS 60000) live in harness.py: the PLE run
-# workflow appends its own env block for test runs.
+# The settings live in harness.py (TIME_CAP_SEC 1200 for the dev runs,
+# REASONING_EFFORT medium, EVIDENCE_MODE repair, INPUT_POLICY compact), so a run
+# of these files needs nothing from outside.
 
 name: asomatic-forge
 model_api: google-cloud/gemini-3.8-flash

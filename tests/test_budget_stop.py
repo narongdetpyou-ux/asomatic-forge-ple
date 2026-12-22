@@ -116,7 +116,7 @@ class BudgetStopTest(unittest.TestCase):
         refused.append(len(agent.messages))
         raise
 
-    with (mock.patch.object(harness, "COMPACT_AT_TOKENS", 60),  # below the 72 each answer reports
+    with (mock.patch.object(harness, "COMPACT_AT_TOKENS", 40),  # NOTES_AT times this is below the 72 each answer reports
           mock.patch.object(harness.Agent, "compact", noted)):
       answer, path = self.play(lambda p: tool("write_file", path=p, content=MEMO),
                                *[tool("bash", command=f"echo step {i}") for i in range(6)])

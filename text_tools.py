@@ -19,11 +19,12 @@ import json
 import re
 import shlex
 import textwrap
-from typing import Any
+from typing import Any, Callable
 
 SHELL = ("bash", "sh", "shell")
 PYTHON = ("python", "python3", "py")
-MAX_BLOCKS = 5  # blocks run from one answer; the model has not seen a result in between
+MAX_BLOCKS = 5  # blocks run from one answer, beside those that only read; the model has not seen a result in between
+MAX_READS, MAX_READ_CHARS = 30, 60_000  # blocks that only read run from one answer, and what they may print in all
 _OPEN = re.compile(r"^( {0,3})(`{3,}|~{3,})[ \t]*([\w+-]*)([^`\n]*)$")
 _RUN = SHELL + PYTHON + ("tool", "json")  # the languages of blocks that are calls
 _OPEN_BEHIND = re.compile(r"^(.*[^`\s])(`{3,}(?:" + "|".join(_RUN) + r")(?:[ \t][^`\n]*)?)$")  # with no space between: glued, not quoted
@@ -48,6 +49,156 @@ _JSON = re.compile(r"[{\[]\s*[\"{\[\]}]")
 _SHELL_NAMES = SHELL + ("terminal", "exec", "execute", "cmd", "command", "container.exec", "container.run", "local_shell", "zsh")
 _PYTHON_NAMES = PYTHON + ("ipython", "jupyter", "code_interpreter")
 
+# Commands that show something and change nothing, as long as their output goes to no file.
+_SHOWS = frozenset("""ls cat head tail wc stat file du df tree sort uniq cut tr diff cmp comm strings xxd od hexdump jq grep egrep
+    fgrep rg pdfinfo pdffonts zipinfo echo printf pwd cd date which type test [ [[ true false : basename dirname realpath readlink
+    md5sum sha1sum sha256sum cksum nl column paste seq less more printenv uname whoami id for do done if then else elif fi while
+    read in export set unset sleep""".split())
+_LEADS = frozenset("do then else elif if while until ! { } time nice sudo env command stdbuf -oL".split())  # the command comes after them
+_PY_CHANGES = re.compile(
+    r"""\bopen\s*\((?:(?:[^()]|\((?:[^()]|\([^()]*\))*\))*,)?\s*(?:mode\s*=\s*)?['"][rbt]*[wax+][bt+]*['"]"""
+    r"""|\.(?:save|saveas|write_text|write_bytes|writelines|writestr|writerows?|writeheader|savefig|mkdir|touch|unlink|rmdir|rename"""
+    r"""|extract|extractall|tofile|output|export\w*|to_(?!string|dict|list|numpy|records|markdown|datetime|frame)\w+)\s*\("""
+    r"""|(?<!stdout)(?<!stderr)\.write\s*\("""
+    r"""|\.dump\s*\(|\b(?:shutil|subprocess|runpy)\b|\bos\.(?!path\b|listdir\b|walk\b|environ\b|getcwd\b|stat\b|scandir\b|sep\b)"""
+    r"""|ZipFile\s*\(.*['"][wax]['"]|\b(?:exec|eval|__import__)\s*\(""")
+
+
+def only_reads(command: str) -> bool:
+  """Whether a shell command only shows things. In doubt it does not."""
+  lines, kept, codes, i = command.split("\n"), [], [], 0
+  while i < len(lines):
+    line, i = lines[i], i + 1
+    if line.lstrip().startswith("#"):
+      continue
+    kept.append(line)
+    for here in _HEREDOC.finditer(line):
+      start, word = i, here[2] or here[3]
+      while i < len(lines) and lines[i].strip() != word:
+        i += 1
+      codes.append("\n".join(lines[start:i]))
+      i += 1
+  text = "\n".join(kept)
+  if "`" in text:
+    return False
+  while inner := re.search(r"\$\(([^()]*)\)", text):  # what a substitution runs
+    if not only_reads(inner[1]):
+      return False
+    text = text[:inner.start()] + "x" + text[inner.end():]
+  lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|<>()\n")
+  lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
+  try:
+    tokens = list(lexer)
+  except ValueError:
+    return False
+  words: list[str] = []
+  todo, skip = [words], False
+  for token, after in zip(tokens, tokens[1:] + [""]):
+    if skip:
+      skip = False
+    elif set(token) <= set(";&|<>()\n") and token:
+      if ">" in token:
+        if after not in ("/dev/null", "/dev/stdout", "/dev/stderr") and not (token.endswith("&") and re.fullmatch(r"\d|-", after)):
+          return False
+        skip = True
+      elif "<" in token:
+        skip = "(" not in token
+      else:
+        words = []
+        todo.append(words)
+    else:
+      words.append(token)
+  return all(_shows(words, codes) for words in todo)
+
+
+def _shows(words: list[str], codes: list[str]) -> bool:
+  """The same for one simple command; `codes` are the heredocs of the whole."""
+  while words and (words[0] in _LEADS or re.match(r"\w+=", words[0]) or words[0] == "timeout"):
+    words = words[2 if words[0] == "timeout" else 1:]
+  if not words:
+    return True
+  name, args = words[0].rsplit("/", 1)[-1], words[1:]
+  flags = [a for a in args if a.startswith("-")]
+  if name in _SHOWS:
+    return not (name == "sort" and any(f.startswith(("-o", "--output")) for f in flags))
+  if name == "sed":
+    return not any(re.match(r"-[a-zA-Z]*i|--in-place", f) for f in flags)
+  if name in ("awk", "gawk", "mawk"):
+    return not any(re.search(r">|system\s*\(|\|\s*\"", a) for a in args)
+  if name == "find":
+    run = [args[i + 1:i + 2] for i, a in enumerate(args) if a in ("-exec", "-execdir")]
+    return not {"-delete", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"} & set(args) and all(r and r[0] in _SHOWS for r in run)
+  if name == "xargs":
+    return any(a in _SHOWS for a in args) and not {"rm", "mv", "cp", "sh", "bash", "python3", "tee"} & set(args)
+  if name == "unzip":
+    return any(re.fullmatch(r"-[a-zA-Z]*[lpvtZc][a-zA-Z]*", f) for f in flags)
+  if name == "tar":
+    return bool(args) and re.fullmatch(r"-?[a-zA-Z]*t[a-zA-Z]*|--list", args[0]) is not None
+  if name in ("pdftotext", "pdftohtml"):
+    return args[-1:] == ["-"]
+  if name in SHELL and any(re.fullmatch(r"-\w*c", f) for f in flags) and len(args) > 1:
+    return only_reads(args[-1])
+  if name in PYTHON:
+    if args[:1] in (["-V"], ["--version"]) or args[:2] == ["-m", "json.tool"] and len(args) < 4:
+      return True
+    code = args[1:2] if args[:1] == ["-c"] else codes if args in ([], ["-"]) and codes else []
+    return bool(code) and not any(_PY_CHANGES.search(c) for c in code)
+  return False
+
+
+class Batch:
+  """What runs of an answer that holds several calls.
+
+  The model wrote them all before it saw any output. So what only reads runs,
+  many at once. A command that does more waits when a call before it shows a
+  project file for the first time: it was written without knowing the file. And
+  behind a command that failed, no other runs.
+  """
+
+  WAIT = ("error: not run: you wrote this command before you saw the output above, which shows project files for the first time."
+          " Read it, then send the command again with the values that the files really give")
+  FAILED = "error: not run, because the command before it failed. Put that right first"
+  AFTER = "error: not run, because the block before it was not"
+
+  def __init__(self, unread: Callable[[], int], wait: bool = True):
+    """`unread` counts the project files never opened so far. Without `wait`
+    nothing waits: twice in a row would keep a model from working at all."""
+    self.unread, self.wait, self.left = unread, wait, unread()
+    self.reads = self.acts = self.chars = 0
+    self.new = False  # whether a call that only reads has opened a project file for the first time
+    self.waited, self.stop = False, ""
+
+  @staticmethod
+  def reading(name: str, args: Any) -> bool:
+    if name == "bash":
+      return isinstance(args, dict) and only_reads(str(args.get("command") or ""))
+    return name in ("read_file", "check_deliverables", "ledger_update")
+
+  def refused(self, name: str, args: Any) -> str:
+    """Why the next call does not run, or ""."""
+    if self.stop:
+      return self.stop
+    if self.reading(name, args):
+      if self.reads >= MAX_READS or self.chars >= MAX_READ_CHARS:
+        return "error: not run: the output above is long already. Read it, then ask for this again"
+      return ""
+    if self.wait and self.new:
+      self.waited, self.stop = True, self.AFTER
+      return self.WAIT
+    if self.acts >= MAX_BLOCKS:
+      return f"error: not run: an answer may hold {MAX_BLOCKS} blocks at most, beside those that only read"
+    return ""
+
+  def ran(self, name: str, args: Any, result: str) -> None:
+    before, self.left = self.left, self.unread()
+    if self.reading(name, args):
+      self.reads, self.chars, self.new = self.reads + 1, self.chars + len(result), self.new or self.left < before
+      return
+    self.acts += 1
+    if result.startswith("exit code ") and not result.startswith("exit code 0\n"):
+      self.stop = self.FAILED
+
+
 OFFER = """
 
 HOW TO RUN TOOLS HERE: this connection loses tool calls, so make none. Write the command in your answer instead, as \
@@ -68,8 +219,9 @@ put four backticks around the block. These tools take a block with JSON:
 
 {tools}
 
-Write one block per answer, in the answer itself and not in your reasoning, then stop and wait for its output: what you \
-write behind a block is dropped. An answer without a block ends the task."""
+Write the block in the answer itself and not in your reasoning, then stop and wait for its output: what you write behind \
+a block is dropped. One answer may hold several blocks that only read files. A block that writes files gets an answer of its \
+own, after you have seen what the files say. An answer without a block ends the task."""
 
 
 def offer(tools: list[dict[str, Any]]) -> str:
@@ -411,6 +563,8 @@ def _native_call(to: str, value: Any, code: str, names: set[str]) -> tuple[str, 
     if isinstance(value, dict) or value is None and not code:
       return name, given, ""
     return name, {}, "error: nothing was run: the arguments must be a JSON object; send the call again"
+  if low in ("ls", "cat", "head", "tail", "tree", "find") and isinstance(given.get("path"), str):
+    return "bash", {"command": f"{low} {shlex.quote(given['path'])}"}, ""
   if given.get("command") or given.get("cmd"):  # an unknown name: the arguments say what it is
     if args := _shell(given):
       return "bash", args, ""
@@ -461,8 +615,8 @@ def take_calls(text: str, names: set[str], cut: bool = False, blocks: bool = Tru
     loose = []  # a block beside a call that runs only shows what the call does
   elif any(b[2] in _RUN for part in (text, *loose) for b in _blocks(part)):
     text, sent, loose = "\n\n".join(part for part in (text, *loose) if part), [], []
-  elif blocks:
-    sent = sent or [_loose_call(part) for part in loose]
+  elif blocks:  # an endpoint that drops the hidden reasoning leaves nothing of a call written there: that is an empty answer
+    sent = sent or [_loose_call(part) for part in loose if part]
   fenced = _blocks(text) if blocks and not sent else []
   shell = any(b[2] in SHELL + ("tool",) for b in fenced)
   stopped = False
@@ -487,6 +641,8 @@ def take_calls(text: str, names: set[str], cut: bool = False, blocks: bool = Tru
       stopped = True
       add(span, "bash", error=f"error: nothing was run: the heredoc has no end line {lacks!r} in its block. When the file"
                               " holds ``` lines, put four backticks around the block")
+    elif language in SHELL and body.strip() in names:
+      add(span, body.strip())
     elif language in SHELL:
       timeout = re.search(r"timeout\D{0,3}(\d{1,5})", info)
       add(span, "bash", {"command": body, **({"timeout_sec": int(timeout[1])} if timeout else {})})
@@ -515,9 +671,15 @@ def take_calls(text: str, names: set[str], cut: bool = False, blocks: bool = Tru
         add((0, len(text)), *call)
     except (ValueError, RecursionError):
       pass
-  # the same call twice in a row, as a bash block and as a tool block, is one
-  calls = [call for before, call in zip([None, *calls], calls) if call != before or "error" in call]
-  for call in calls[MAX_BLOCKS:]:
-    call["error"] = f"error: not run: an answer may hold {MAX_BLOCKS} blocks at most"
+  # the same call twice in a row, as a bash block and as a tool block, is one; and nothing is read twice without a change in between
+  once: list[dict[str, Any]] = []
+  shown: list[dict[str, Any]] = []
+  for call in calls:
+    if "error" not in call:
+      if call in once[-1:] or call in shown:
+        continue
+      shown = shown + [call] if Batch.reading(call["name"], json.loads(call["arguments"])) else []
+    once.append(call)
+  calls = once
   # what stands behind the first block was written without its output ("the files have been created"), so it is not kept
   return (text[:spans[0][0]] if fenced and spans else "" if spans and spans[0][1] else text).strip(), calls

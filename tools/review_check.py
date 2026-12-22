@@ -522,6 +522,7 @@ async def test_v16_put_back():
 
 
 def main():
+  harness.EVIDENCE_MODE = "observe"  # its fix round takes the reviewer's place
   saved = (harness.REVIEW_MODE, harness.ENGINEERING_PROMPT, harness.REVIEW_CAP_MIN, harness.REVIEW_CAP_MAX,
            harness.REVIEW_FIX_MIN_SEC, harness.REVIEW_FIX_REQUESTS, harness.GRACE_SEC,
            harness.REVIEW_CALL_MIN_SEC, harness.EXTRACT_PY)

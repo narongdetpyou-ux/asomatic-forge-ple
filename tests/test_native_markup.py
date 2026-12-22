@@ -178,13 +178,16 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(self.take(call % "ls -R /app"), ("", [ls]))
         self.assertEqual(self.take(call % spoken), ("", [("check_deliverables", {})]))
         self.assertEqual(self.take(FINAL % block + call % "ls -R /app"), ("", [ls]), "shown first, then sent off")
-        for nothing in ("", "I will now read the files."):
-          self.assertIn("names no tool", self.one(call % nothing))
+        self.assertIn("names no tool", self.one(call % "I will now read the files."))
+        self.assertEqual(self.take(call % ""), ("", []), "what is left of a lost call is an empty answer")
 
   def test_the_same_call_twice_in_a_row_is_one(self):
     ls, make = ("bash", {"command": "ls"}), ("bash", {"command": "make"})
     text = "\n".join(f"```bash\n{c}\n```" for c in ("ls", "ls", "make", "ls", "ls", "ls"))
     self.assertEqual(self.take(text), ("", [ls, make, ls]))
+    text = "\n".join(f"```bash\n{c}\n```" for c in ("ls", "pwd", "ls", "make", "pwd", "ls", "make"))
+    self.assertEqual([args["command"] for _, args in self.take(text)[1]], ["ls", "pwd", "make", "pwd", "ls", "make"],
+                     "nothing is read twice before something may have changed")
     self.assertEqual(self.take(seen("ls") + seen("ls") + seen("make")), ("", [ls, make]))
 
   def test_python_code_runs_through_the_shell(self):
@@ -261,8 +264,7 @@ class ReaderTest(unittest.TestCase):
     self.assertIn("more behind the first call", self.one(SEEN % f"{one} and {two}"))
     self.assertEqual(self.one('<|channel|>commentary to=shell<|message|>{"commands": ["cd /app", "ls -la"]}<|call|>'),
                      ("bash", {"command": "cd /app\nls -la"}))
-    _, found = self.take("".join(seen(f"echo {i}") for i in range(7)))
-    self.assertEqual([isinstance(f, str) for f in found], [False] * text_tools.MAX_BLOCKS + [True] * 2)
+    self.assertEqual(len(self.take("".join(seen(f"make step{i}") for i in range(7)))[1]), 7, "how many of them run: test_batch.py")
 
   def test_a_backslash_that_json_does_not_know_is_kept(self):
     command = r"echo \$HOME | grep -E '\d+\.\d' \\ \"x\"" + "\n"

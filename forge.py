@@ -617,6 +617,8 @@ STAT_FMT = "%n|%i|%s|%y"
 STAT_LINE = re.compile(r"^(/[^|\n]*)\|(\d+)\|(\d+)\|(\d{4}-\d\d-\d\d [^|\n]+)$", re.M)
 FORGE_DIR = "/tmp/.forge"
 START_MARK = FORGE_DIR + "/start"
+BIN = FORGE_DIR + "/bin"  # the harness's own commands for the agent (container/), last on the PATH
+WITH_BIN = f'PATH="$PATH:{BIN}"'
 # The kit stages longer commands through a file, but `bash -c "$cmd"` passes the
 # command as one argument, which Linux caps at 128 KiB.
 MAX_WRAP_BYTES = 100_000
@@ -663,7 +665,7 @@ def wrap(command: str, paths: list[str], token: str) -> str | None:
       "__forge_cmd=${__forge_cmd%$'\\n'}\n"
       f"if [ -z \"$__forge_cmd\" ]; then echo __FORGE_{token}_NOREAD; exit 97; fi\n"
       f"echo __FORGE_{token}_PRE\n{stat}\necho __FORGE_{token}_RUN\n"
-      f"FORGE_RUN={token} bash -c \"$__forge_cmd\"\n__forge_rc=$?\n"
+      f"FORGE_RUN={token} {WITH_BIN} bash -c \"$__forge_cmd\"\n__forge_rc=$?\n"
       f"printf '\\n%s\\n' __FORGE_{token}_POST\n{stat}\nexit $__forge_rc\n"
   )
 
@@ -700,7 +702,7 @@ async def stat_paths(session: Any, paths: list[str]) -> dict[str, str] | None:
 async def mark_start(session: Any, ledger: Ledger) -> None:
   """Marks the run's start in the container and checks that stat works there."""
   ledger.t0 = ledger.t0 or time.monotonic()
-  result = await run(session, f"mkdir -p {FORGE_DIR} && touch {START_MARK} && "
+  result = await run(session, f"mkdir -p {BIN} && touch {START_MARK} && "
                      f"{stat_command([START_MARK])} && echo __FORGE_OK", 20)
   out = (result or {}).get("output") or ""
   ledger.stat_ok = "__FORGE_OK" in out and START_MARK in parse_stat(out)
@@ -1019,7 +1021,7 @@ class Rescue:
     self.marked = True
     if "\0" in command or len(command.encode()) > MAX_WRAP_BYTES:
       return await run(self.session, command, timeout)
-    return await run(self.session, f"FORGE_RUN={secrets.token_hex(8)} bash -c {shlex.quote(command)}",
+    return await run(self.session, f"FORGE_RUN={secrets.token_hex(8)} {WITH_BIN} bash -c {shlex.quote(command)}",
                      timeout)
 
   def run_room(self) -> float:
