@@ -3,10 +3,11 @@
 # Google's key and sends each accepted request on once. Judge requests come here
 # under the same name; the gateway tells them apart by their key.
 #
-# LiteLLM 1.90.0 has no entry for this model in the list it comes with, and then
-# leaves the thinking level out without a word (seen with a stand-in for Google,
-# 22 Dec 2026). model_info says what the list on the net says, so that a run does
-# not depend on fetching it: start LiteLLM with LITELLM_LOCAL_MODEL_COST_MAP=True.
+# LiteLLM 1.90.0 has no entry for this model in the list it comes with. Without a
+# word it then leaves the thinking level out and sends the system prompt as the
+# user's words (seen with a stand-in for Google, 22 Dec 2026). model_info says what
+# the list on the net says, so that a run does not depend on fetching it: start
+# LiteLLM with LITELLM_LOCAL_MODEL_COST_MAP=True.
 
 model_list:
   - model_name: gemini-3.8-flash
@@ -16,6 +17,7 @@ model_list:
       api_key: os.environ/EXIT_KEY
     model_info:
       supports_reasoning: true
+      supports_system_messages: true
 
 # After an error LiteLLM would answer HTTP 429 by itself for some seconds. Whether
 # to ask again is for the harness, and what it costs for the account.

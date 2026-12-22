@@ -248,9 +248,9 @@ class CountTest(GatewayCase):
     self.assertEqual(sent["body"]["tools"], [{"function_declarations": [TOOL["function"]]}])
     self.assertNotIn(gateway.NUMBER, sent["headers"], "the number is no business of Google's")
 
-  def test_the_thinking_level_arrives(self):
+  def test_the_thinking_level_and_the_system_prompt_arrive(self):
     with open(os.path.join(rig.ROOT, "tools", "budget_proxy.yaml"), encoding="utf-8") as f:
-      self.assertIs(yaml.safe_load(f)["model_list"][0]["model_info"]["supports_reasoning"], True)
+      self.assertEqual(yaml.safe_load(f)["model_list"][0]["model_info"], {"supports_reasoning": True, "supports_system_messages": True})
     if not os.environ.get("PLE_LITELLM"):
       self.skipTest("needs the real LiteLLM: PLE_LITELLM=<its program>")
     self.start(whole(answer()))
@@ -259,6 +259,9 @@ class CountTest(GatewayCase):
       self.assertEqual(self.google.calls[-1]["body"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], level)
     self.assertEqual(self.ask(tools=[TOOL], tool_choice="none")[0], 200, "as the harness asks for notes")
     self.assertEqual(self.google.calls[-1]["body"]["toolConfig"], {"functionCallingConfig": {"mode": "NONE"}})
+    self.assertEqual(self.ask(messages=[{"role": "system", "content": "the rules"}, *HELLO["messages"]])[0], 200)
+    sent = self.google.calls[-1]["body"]
+    self.assertEqual((sent["system_instruction"], sent["contents"]), ({"parts": [{"text": "the rules"}]}, [{"role": "user", "parts": [{"text": "hello"}]}]))
 
   def test_the_judge_has_its_own_line(self):
     self.start(whole(answer(1_000, 0, 20, 30)))
