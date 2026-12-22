@@ -14,7 +14,7 @@ Rebuilt in December 2026 on the official [`custom-openai`](https://github.com/go
 - **Checker.** `check_deliverables` reads each deliverable and flags missing, empty, invalid zip/Office/PDF/JSON, placeholder text, or a copy of an input.
 - **Guard.** At the deadline, missing deliverables are written from ledger drafts and the final message is built from the ledger and checker without a model call.
 - **Cost.** Reasoning effort set explicitly (`medium`; `high` for review), compaction at 60k tokens, tool output clipped to 8k characters, `TIME_CAP_SEC` 3600 and `PAUSE_MAX_SEC` 600.
-- Model: `google-cloud/gemini-3.8-flash`. Offline check: `python3 tools/offline_check.py`.
+- Model: `google-cloud/gemini-3.8-flash`. Offline checks: `python3 tools/offline_check.py` and `python3 -m unittest discover -s tests`.
 - License: Apache 2.0, derived from [google-research/ple](https://github.com/google-research/ple); see [LICENSE](LICENSE).
 
 ## Checks

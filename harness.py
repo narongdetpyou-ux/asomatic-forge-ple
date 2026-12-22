@@ -1389,6 +1389,15 @@ class OutOfTime(Exception):  # pylint: disable=g-bad-exception-name
   """Raised when retrying a failed model call would exceed the time budget."""
 
 
+class BudgetStop(Exception):  # pylint: disable=g-bad-exception-name
+  """Raised when a model call is refused with HTTP 402: no more can be paid for.
+
+  The runner's budget gate answers this way before it sends anything (dev runs
+  only), and so does a provider without credit. No later call can pass, so none
+  is tried: the run ends with the files and notes there are.
+  """
+
+
 class CutOff(asyncio.TimeoutError):  # pylint: disable=g-bad-exception-name
   """Raised when a streamed reply is cut off by its per-call deadline.
 
@@ -1491,6 +1500,7 @@ class Agent:
     self.self_checked = False
     self.prefix: dict[str, str] = {}  # deliverable -> its copy from before a fix round
     self.writer_task: asyncio.Future | None = None
+    self.budget_stop = ""  # why no more model calls can be made (HTTP 402)
     self.busy = 0  # the agent's commands in flight; a writer waits for none
     self.idle = asyncio.Event()
     self.idle.set()
@@ -1536,6 +1546,10 @@ class Agent:
       self.writer_task = asyncio.ensure_future(self.writers())
     try:
       return await self.loop()
+    except BudgetStop:
+      if len(self.messages) <= 2:
+        raise  # the model never answered: there is nothing to hand in
+      return await self.finish("The budget for model calls is used up.")
     finally:
       self.stop_writers()
 
@@ -1851,7 +1865,7 @@ class Agent:
     """
     self.ledger.review = ""  # an answer ends the fix round
     mode = REVIEW_MODE if REVIEW_MODE in ("full", "quick", "self") else "off"
-    if mode == "off" or self.responses or not self.total_time:
+    if mode == "off" or self.responses or not self.total_time or self.budget_stop:
       return False
     n = self.review_rounds + 1
     if n > REVIEW_ROUNDS:
@@ -1884,7 +1898,8 @@ class Agent:
       except Exception as exc:  # pylint: disable=broad-except
         forge.stop_if_cancelled(self.session, exc)
         info["result"] = f"failed: {type(exc).__name__}: {clipped(str(exc), 200)}"
-    if message is None and info.get("result") == "clean":
+    if message is None and (info.get("result") == "clean" or self.budget_stop):
+      # nothing to fix, or no model call left to fix it with: the answer stands
       trace("review", round=n, mode=mode, dur_s=round(time.monotonic() - started, 2), **info)
       return False
     from_reviewer = message is not None
@@ -1988,6 +2003,7 @@ class Agent:
 
   async def review_call(self, system: str, prompt: str, budget: float) -> str:
     """One model call without tools; stops at the budget or a kit cancel."""
+    self.may_call()
     began = time.monotonic()
     effort = {"reasoning_effort": REVIEW_QUICK_EFFORT} if self.effort else {}
     call = asyncio.ensure_future(client.chat.completions.create(
@@ -2012,7 +2028,11 @@ class Agent:
         pass
       forge.stop_if_cancelled(self.session)
       raise TimeoutError(f"the reviewer did not answer within {budget:.0f} s")
-    response = call.result()
+    try:
+      response = call.result()
+    except openai.APIStatusError as exc:
+      self.refused_for_good(exc)
+      raise
     usage = getattr(response, "usage", None)
     cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None) or 0
     report = getattr(self.session, "usage", None)
@@ -2285,14 +2305,19 @@ class Agent:
 
   async def writer_call(self, targets: list[str], error: str) -> str:
     """The backup writer's model call, without tools. Returns its text."""
+    prompt = await self.writer_prompt(targets, error)
+    self.may_call()
     began = time.monotonic()
-    response = await client.chat.completions.create(
-        model=MODEL,
-        messages=[{"role": "system", "content": WRITER_SYSTEM},
-                  {"role": "user", "content": await self.writer_prompt(targets, error)}],
-        **self.effort,
-        **{self.token_limit: WRITER_TOKENS},
-    )
+    try:
+      response = await client.chat.completions.create(
+          model=MODEL,
+          messages=[{"role": "system", "content": WRITER_SYSTEM}, {"role": "user", "content": prompt}],
+          **self.effort,
+          **{self.token_limit: WRITER_TOKENS},
+      )
+    except openai.APIStatusError as exc:
+      self.refused_for_good(exc)
+      raise
     usage = getattr(response, "usage", None)
     cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None) or 0
     report = getattr(self.session, "usage", None)
@@ -2387,7 +2412,7 @@ class Agent:
               await self.complete(tool_choice="none", reserve=reserve, head="")
           ).text
       )
-    except (CutOff, openai.OpenAIError, OutOfTime):
+    except (BudgetStop, CutOff, openai.OpenAIError, OutOfTime):
       text = ""
     return text or self.session.final_message
 
@@ -2492,6 +2517,18 @@ class Agent:
       found.pop()
     return "\n\n".join(found)
 
+  def may_call(self) -> None:
+    """Raises BudgetStop once a model call was refused with HTTP 402."""
+    if self.budget_stop:
+      raise BudgetStop(self.budget_stop)
+
+  def refused_for_good(self, exc: openai.APIStatusError) -> None:
+    """Raises BudgetStop when `exc` is an HTTP 402; returns for other errors."""
+    if exc.status_code == 402:
+      self.budget_stop = clipped(str(exc), 300)
+      trace("budget_stop", message=self.budget_stop)
+      raise BudgetStop(self.budget_stop) from exc
+
   async def complete(
       self,
       tool_choice: str = "auto",
@@ -2519,6 +2556,7 @@ class Agent:
       OutOfTime: If a transient error occurs and there is not enough time left
         to wait and retry.
       CutOff: If the response is still streaming when `reserve` is reached.
+      BudgetStop: If the call is refused with HTTP 402.
       openai.APIError: If a non-retryable API error occurs or retries are
         exhausted.
       StreamCut: If every stream, retries included, ends without a finish
@@ -2806,6 +2844,7 @@ class Agent:
       CutOff: If the stream times out at `left - reserve`.
       asyncio.CancelledError: If the task is cancelled during streaming.
     """
+    self.may_call()
     left = self.session.time_left()
     self.max_output = self.output_limit()
     reply = Reply()
@@ -2871,6 +2910,8 @@ class Agent:
         raise
       raise CutOff(reply) from None
     except openai.APIError as exc:
+      if isinstance(exc, openai.APIStatusError):
+        self.refused_for_good(exc)
       # the SDK raises an error sent inside a chat stream as an APIError
       said = {
           "message": getattr(exc, "message", None) or str(exc),

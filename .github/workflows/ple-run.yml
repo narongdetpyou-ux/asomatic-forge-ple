@@ -12,6 +12,8 @@ name: PLE run
 #   from Google AI Studio through tools/aistudio_proxy.yaml, with the key in the
 #   secret GEMINI_API_KEY_GEMMA (a paid project), else GEMINI_API_KEY.
 # - nvidia, gpt-oss: gpt-oss-120b, for local runs only (see the model input).
+# - kaggle-gpt-oss: gpt-oss-120b through Kaggle's Model Proxy, in a job of its
+#   own (kaggle) that reads none of the keys above.
 # Both need the secret HF_TOKEN. Results are uploaded as a workflow artifact;
 # nothing is committed to the repository.
 
@@ -29,7 +31,7 @@ on:
       model:
         description: "auto: aistudio when the GEMINI_API_KEY_GEMMA secret is set, else nvidia when NVIDIA_API_KEY is set, else gpt-oss. aistudio: the model in submission.yaml (Gemini 3.8 Flash) through Google AI Studio. nvidia: gpt-oss-120b on NVIDIA's free API catalog (retired there on 2026-09-03: use gpt-oss). gpt-oss: gpt-oss-120b through OpenRouter. typhoon: test only"
         type: choice
-        options: [auto, aistudio, nvidia, gpt-oss, typhoon]
+        options: [auto, aistudio, nvidia, gpt-oss, typhoon, kaggle-gpt-oss]
         default: auto
       judge:
         description: "model: the run's own model judges (gpt-oss runs: Claude Opus 5.5 on OpenRouter). opus: Claude Opus 5.5, the leaderboard's judge, on OpenRouter for aistudio runs too (needs OpenRouter credit)"
@@ -65,7 +67,7 @@ jobs:
       - name: Validate submission and proxy configuration
         run: |
           git init -q ple
-          git -C ple sparse-checkout set kit
+          git -C ple sparse-checkout set kit eval
           git -C ple fetch -q --depth=1 https://github.com/google-research/ple.git "$PLE_REV"
           git -C ple checkout -q --detach FETCH_HEAD
           test "$(git -C ple rev-parse HEAD)" = "$PLE_REV"
@@ -98,6 +100,8 @@ jobs:
           "$python" tools/offline_check.py
           "$python" tools/rescue_check.py
           "$python" tools/review_check.py
+          # made-up data on loopback only; no tests found is a failure too
+          PLE_KIT="$GITHUB_WORKSPACE/ple" "$python" -m unittest discover -s tests -v
 
   # The run-ple-probe label: checks NVIDIA's API catalog (if the NVIDIA_API_KEY
   # secret is set) and the OpenRouter key, without building any task.
@@ -457,7 +461,7 @@ jobs:
   run:
     name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || github.event.label.name == 'run-ple-check' && 'check' || 'dev') }}${{ matrix.batch != '' && format(' all-batch {0}{1}', matrix.batch, github.event.label.name == 'run-ple-all-check' && ' (check)' || '') || '' }} (${{ inputs.model || 'auto' }})
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && inputs.model != 'kaggle-gpt-oss') ||
       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
       contains(fromJSON('["run-ple-dev", "run-ple-preflight", "run-ple-smoke", "run-ple-apiprobe", "run-ple-check", "run-ple-all", "run-ple-all-check"]'), github.event.label.name) &&
       github.event.pull_request.head.repo.full_name == github.repository)
@@ -1452,6 +1456,206 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ple-${{ env.MODE }}${{ env.BATCH != '' && format('-all-batch{0}', env.BATCH) || '' }}-${{ env.MODEL_CHOICE == 'typhoon' && 'typhoon-test-only' || env.MODEL_CHOICE }}-${{ github.run_number }}-encrypted
+          path: ${{ runner.temp }}/bundle/
+          if-no-files-found: ignore
+          retention-days: 90
+
+  # gpt-oss-120b through Kaggle's Model Proxy (plan of 21 Dec 2026, section 2.4),
+  # apart from the job above: it reads no other provider's key, runs none of
+  # their probes and has nothing to fall back to. The run-ple-kaggle label (and
+  # the kaggle-gpt-oss choice) rehearses the whole path on the proxy's mock, which
+  # calls no model: a score from it means nothing. Only run-ple-kaggle-live calls
+  # Kaggle, once the owner has approved it. One task per job, with its own proxy
+  # and ledger; its grader must be checks alone, as this route has no judge yet.
+  kaggle:
+    name: PLE Kaggle ${{ github.event.label.name == 'run-ple-kaggle-live' && 'live' || 'mock' }} (${{ matrix.task }})
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.model == 'kaggle-gpt-oss') ||
+      (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      contains(fromJSON('["run-ple-kaggle", "run-ple-kaggle-live"]'), github.event.label.name) &&
+      github.event.pull_request.head.repo.full_name == github.repository)
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        task: [seismic-diaphragm-shear]
+    concurrency:
+      group: ple-live-run
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # A new campaign is a new allowance: change it only for a run the owner approved.
+      CAMPAIGN: kaggle-01
+      TASK: ${{ matrix.task }}
+      LIVE: ${{ github.event.label.name == 'run-ple-kaggle-live' && '--live' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Fetch the pinned PLE kit
+        run: |
+          git init -q ple
+          git -C ple fetch -q --depth=1 https://github.com/google-research/ple.git "$PLE_REV"
+          git -C ple checkout -q --detach FETCH_HEAD
+          test "$(git -C ple rev-parse HEAD)" = "$PLE_REV"
+
+      - name: Check the route, the task and the key
+        env:
+          KAGGLE_API_TOKEN: ${{ env.LIVE != '' && secrets.KAGGLE_API_TOKEN || '' }}
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1 || { echo "::error::A Kaggle run is not re-run: what the first attempt used would be lost"; exit 1; }
+          python3 entry/tools/kaggle_proxy.py check --route kaggle-gpt-oss --tasks "$TASK" \
+            --dev-set ple/eval/dev_set.yaml $LIVE
+
+      # The ledger lives on this runner, so a second live run of the same task
+      # could not know what the first one used.
+      - name: Refuse a task this campaign has started already
+        if: env.LIVE != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          count=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=claim-$CAMPAIGN-$TASK" --jq .total_count)
+          test "$count" = 0 || { echo "::error::$CAMPAIGN has started $TASK already"; exit 1; }
+          date -u +%FT%TZ > claim.txt
+
+      - name: Claim the task before any model call
+        if: env.LIVE != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: claim-${{ env.CAMPAIGN }}-${{ matrix.task }}
+          path: claim.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Free disk space and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker system prune -af > /dev/null
+          sudo fallocate -l 16G /swapfile-ple
+          sudo chmod 600 /swapfile-ple
+          sudo mkswap /swapfile-ple > /dev/null
+          sudo swapon /swapfile-ple
+          df -h /
+          free -m
+
+      - name: Install uv and Harbor
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets
+
+      # The same caps as the run-ple-dev label, so that a result can be paired
+      # with the Gemini runs of the same harness.
+      - name: Switch the entry to gpt-oss-120b for this run
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          path = Path("entry/submission.yaml")
+          text, count = re.subn(r"(?m)^model_api:.*$", "model_api: google-cloud/gpt-oss-120b", path.read_text())
+          if count != 1 or re.search(r"(?m)^env:", text):
+              raise SystemExit("::error::submission.yaml changed shape: update this step of the workflow")
+          path.write_text(text.rstrip("\n") + '\nenv:\n  TIME_CAP_SEC: "1200"\n  TRACE: "1"\n  PAUSE_MAX_SEC: "3600"\n')
+          PY
+          git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \
+            commit -qam "LOCAL RUN (kaggle-gpt-oss): time-capped and traced"
+          (cd ple && uv run python -m kit validate ../entry)
+
+      - name: Run the task through the Kaggle proxy
+        timeout-minutes: 90
+        env:
+          KAGGLE_API_TOKEN: ${{ env.LIVE != '' && secrets.KAGGLE_API_TOKEN || '' }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          # Kaggle's key goes to the proxy alone; the kit and its containers get
+          # one made for this run.
+          account=$KAGGLE_API_TOKEN
+          unset KAGGLE_API_TOKEN
+          key=$(openssl rand -hex 24)
+          echo "::add-mask::$key"
+          echo "MODEL_PROXY_KEY=$key" >> "$GITHUB_ENV"
+          KAGGLE_API_TOKEN=$account MODEL_PROXY_KEY=$key python3 entry/tools/kaggle_proxy.py serve \
+            --task "$TASK" --campaign "$CAMPAIGN" --ledger ledger.jsonl $LIVE > kaggle_proxy.log 2>&1 &
+          proxy=$!
+          unset account
+          for _ in $(seq 30); do
+            curl -sf http://localhost:4000/health/liveliness > /dev/null && break
+            sleep 1
+          done
+          curl -sf http://localhost:4000/health/liveliness > /dev/null || { cat kaggle_proxy.log; exit 1; }
+          cat kaggle_proxy.log
+          status=0
+          (cd ple && MODEL_PROXY_URL=http://localhost:4000 MODEL_PROXY_KEY=$key \
+            uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export) || status=$?
+          kill "$proxy"
+          wait "$proxy" || true
+          python3 entry/tools/kaggle_proxy.py summary ledger.jsonl
+          python3 - "$(ls -td ple/runs/*/ | head -n 1)results.json" "$status" <<'PY'
+          import json
+          import sys
+
+          result = json.load(open(sys.argv[1]))
+          print(f"eval/run.py exit status {sys.argv[2]}; every task graded: {result['complete']};"
+                f" dataset commit: {result.get('tasks_revision') or 'not recorded'}")
+          if not result["complete"]:
+              raise SystemExit(f"::error::not graded: {', '.join(result['unmeasured'])}")
+          PY
+
+      # A key in the results is a reason to stop, not to edit them.
+      - name: Hold the results back if a key is in them
+        id: clean
+        if: always() && !cancelled()
+        env:
+          KAGGLE_API_TOKEN: ${{ env.LIVE != '' && secrets.KAGGLE_API_TOKEN || '' }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          mkdir -p ple/runs
+          for name in KAGGLE_API_TOKEN HF_TOKEN MODEL_PROXY_KEY; do
+            if [ -n "${!name}" ] && grep -rqFf <(printf '%s\n' "${!name}") ple/runs $(ls ledger.jsonl kaggle_proxy.log 2>/dev/null); then
+              echo "::error::$name is in the results: nothing is exported"
+              exit 1
+            fi
+          done
+
+      # Encrypted as in the job above, without the graders' files.
+      - name: Export the results (encrypted)
+        if: always() && !cancelled() && steps.clean.outcome == 'success'
+        run: |
+          stage="$RUNNER_TEMP/stage" bundle="$RUNNER_TEMP/bundle"
+          mkdir -p "$stage/run" "$bundle"
+          run=$(ls -td ple/runs/*/ 2>/dev/null | head -n 1)
+          if [ -n "$run" ]; then
+            (cd "$run" && find . -type f -not -path '*/verifier/*' \( \( -path './artifacts/*' -size -95M \) -o \( -size -5M \
+              \( -name results.json -o -name export.json -o -name result.json -o -path '*/agent/*' \) \) \) -print0 \
+              | xargs -0 -r cp --parents -t "$stage/run")
+          fi
+          for f in ledger.jsonl kaggle_proxy.log; do if [ -f "$f" ]; then cp "$f" "$stage/"; fi; done
+          tar -czf "$RUNNER_TEMP/trace.tgz" -C "$stage" .
+          TRACE_PASS=$(openssl rand -hex 32)
+          export TRACE_PASS
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:TRACE_PASS \
+            -in "$RUNNER_TEMP/trace.tgz" -out "$bundle/trajectory.tgz.enc"
+          printf '%s' "$TRACE_PASS" | openssl pkeyutl -encrypt -pubin -inkey entry/tools/trace_public_key.txt \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -out "$bundle/trajectory.key.enc"
+          echo "TRACE-BUNDLE-BEGIN $(sha256sum "$RUNNER_TEMP/trace.tgz" | cut -c1-64) $(stat -c%s "$RUNNER_TEMP/trace.tgz")"
+          echo "TRACE-KEY $(base64 -w0 "$bundle/trajectory.key.enc")"
+          base64 -w0 "$bundle/trajectory.tgz.enc" | fold -w 3000 | sed 's/^/TRACE-DATA /'
+          echo
+          echo "TRACE-BUNDLE-END"
+
+      - name: Upload the encrypted results
+        if: always() && !cancelled() && steps.clean.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-kaggle-${{ env.LIVE != '' && 'live' || 'mock' }}-${{ env.CAMPAIGN }}-${{ matrix.task }}-${{ github.run_number }}-encrypted
           path: ${{ runner.temp }}/bundle/
           if-no-files-found: ignore
           retention-days: 90
