@@ -1,19 +1,18 @@
 # Copyright 2026 Asomatic Forge contributors. Apache License 2.0.
-"""Model proxy for dev runs of gpt-oss-120b on Kaggle's Model Proxy.
+"""A model proxy with a ledger, and a mock of Kaggle's Model Proxy behind it.
 
-It runs on the runner next to the kit, one process per task. The kit and the
-harness reach it with a key made for that run; only this process holds the
-Kaggle token. Chat Completions requests go through as they are (streaming, tool
-calls and usage included) under the model's Kaggle name. A request is never sent
-twice, and there is no other provider to fall back to. The ledger keeps request
-ids, roles, token counts, times and outcomes: no prompt, answer, key or quota
-balance.
+tools/dev_budget_gateway.py is built on the proxy, and the tests run the harness
+against the mock. Chat Completions requests go through as they are (streaming,
+tool calls and usage included). A request is never sent twice, and there is no
+other provider to fall back to. The ledger keeps request ids, roles, token
+counts, times and outcomes: no prompt, answer, key or quota balance.
 
-The default is a mock: the answers come from this file and nothing leaves the
-machine. Only `serve --live` calls Kaggle.
+Nothing here leaves the machine. The way to Kaggle itself was taken out on 22 Dec
+2026, after the competition's FAQ said that its Model Proxy is not for dev runs
+(kaggle.com/competitions/physical-engineerings-last-exam/discussion/771070).
 
-  python3 tools/kaggle_proxy.py check --route kaggle-gpt-oss --tasks a,b --dev-set ple/eval/dev_set.yaml
-  MODEL_PROXY_KEY=... python3 tools/kaggle_proxy.py serve --task a --ledger a.jsonl [--live]
+  python3 tools/kaggle_proxy.py check --tasks a,b --dev-set ple/eval/dev_set.yaml
+  MODEL_PROXY_KEY=... python3 tools/kaggle_proxy.py serve --task a --campaign c --ledger a.jsonl
   python3 tools/kaggle_proxy.py summary a.jsonl
 """
 
@@ -36,11 +35,9 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-ROUTE = "kaggle-gpt-oss"
 MODEL = "gpt-oss-120b"  # the name the kit and the harness use
 JUDGE_MODEL = MODEL + "-judge"  # the name the kit gives judge calls
 UPSTREAM_MODEL = "openai/gpt-oss-120b"
-TOKEN_ENV = "KAGGLE_API_TOKEN"
 TOKEN_HOST = "api.kaggle.com"
 TOKEN_PATH = "/v1/models.ModelProxyApiService/CreateDefaultModelProxyToken"
 HOSTS = (".kaggle.com", ".kaggle.net")
@@ -77,18 +74,6 @@ class Stop(Exception):
 # --- the route ------------------------------------------------------------------
 
 
-def account_key(route, env, live):
-  """The Kaggle key for a live run, None for a mock one. Reads one variable."""
-  if route != ROUTE:
-    raise Refused(f"this proxy serves only the route {ROUTE}, not {route!r}")
-  if not live:
-    return None
-  key = (env.get(TOKEN_ENV) or "").strip()
-  if not key or any(not 33 <= ord(c) <= 126 for c in key):
-    raise Refused(f"{TOKEN_ENV} is missing or malformed")
-  return key
-
-
 def gradings(text):
   """Task id -> grading, from the text of the kit's eval/dev_set.yaml."""
   found, task = {}, None
@@ -101,7 +86,7 @@ def gradings(text):
 
 
 def check_tasks(tasks, dev_set, judge=False):
-  """Refuses tasks this route cannot measure, before any model call."""
+  """Refuses tasks this proxy cannot measure, before any model call."""
   known = gradings(dev_set)
   if not tasks:
     raise Refused("no task is named")
@@ -112,7 +97,7 @@ def check_tasks(tasks, dev_set, judge=False):
       raise Refused(f"{task}: not in the dev set, or its grading is unknown")
   asks = [t for t in tasks if known[t] != "checks"]
   if asks and not judge:
-    raise Refused("NOT EVALUATED, no judge is enabled on this route: " + ", ".join(asks))
+    raise Refused("NOT EVALUATED, no judge is enabled here: " + ", ".join(asks))
 
 
 def chat_url(base_uri):
@@ -221,13 +206,13 @@ class Ledger:
 
   def __init__(self, path, campaign, task, max_requests=MAX_REQUESTS, max_tokens=MAX_TOKENS):
     self.path, self.lock = path, threading.Lock()
-    self.name = {"campaign": campaign, "task": task, "provider": "kaggle", "model": MODEL}
+    self.name = {"campaign": campaign, "task": task, "provider": "kaggle", "model": MODEL, "mode": "mock"}
     self.max_requests, self.max_tokens = max_requests, max_tokens
     self.requests = self.used = 0
     self.pending, self.stopped = {}, None
     for row in read_ledger(path):
       if row["ev"] == "start" and any(row.get(k) != v for k, v in self.name.items()):
-        raise Refused("the ledger belongs to another campaign, task or model")
+        raise Refused("the ledger belongs to another campaign, task, model or mode")
       self.apply(row)
     if self.pending:  # the last process died with requests out
       self.stopped = self.stopped or ("kaggle_stopped", "an earlier run left requests with an unknown outcome")
@@ -328,7 +313,7 @@ def summarize(path):
   rows = read_ledger(path)
   if not rows:
     raise Refused("there is no ledger to summarize")
-  out = {k: rows[0].get(k) for k in ("campaign", "task", "provider", "model")}
+  out = {k: rows[0].get(k) for k in ("campaign", "task", "provider", "model", "mode")}
   opened = {r["id"]: r for r in rows if r["ev"] == "open"}
   closed = {r["id"]: r for r in rows if r["ev"] == "close"}
   roles = {}
@@ -401,6 +386,10 @@ class Meter:
     self.failed, self.bad = False, None  # an error in the stream: Kaggle's, or the request's
     self.empty = True  # until a piece holds text or a tool call
     self.shapes = {}  # how many pieces had which fields, for a harness that fails on one
+    self.held = b""  # what goes on only when the answer is whole
+
+  def whole(self):
+    return self.finished and not self.failed
 
   def line(self, line):
     """Notes one line and returns it as it may go on to the harness. [DONE] and an
@@ -483,10 +472,23 @@ class Proxy(http.server.ThreadingHTTPServer):
   solver and who the judge, not the name in the request."""
 
   daemon_threads = True
+  names = {"solver": MODEL, "judge": JUDGE_MODEL}  # what each role may ask for
+  upstream = {"solver": UPSTREAM_MODEL, "judge": UPSTREAM_MODEL}  # what the provider calls it
 
   def __init__(self, address, keys, ledger, tokens, connect):
     super().__init__(address, Handler)
     self.keys, self.ledger, self.tokens, self.connect = keys, ledger, tokens, connect
+
+  def meter(self, rid):
+    del rid
+    return Meter()
+
+  def reserve(self, role, body, payload):
+    """Sets the most a request can take aside, or raises Stop. Returns the
+    request's id and the payload to send."""
+    room = body.get("max_completion_tokens") or body.get("max_tokens")
+    room = room if type(room) is int and room > 0 else MAX_OUTPUT
+    return self.ledger.open(role, len(payload) + TEMPLATE_TOKENS + room), payload
 
   def handle_error(self, request, client_address):
     exc = sys.exc_info()[1]
@@ -510,7 +512,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     elif not self.role():
       self.refuse(401, "bad_key", "unknown key")
     else:
-      self.answer(200, {"object": "list", "data": [{"id": MODEL, "object": "model"}]})
+      self.answer(200, {"object": "list", "data": [{"id": self.server.names["solver"], "object": "model"}]})
 
   def do_POST(self):  # pylint: disable=invalid-name
     length = self.headers.get("Content-Length") or ""
@@ -528,7 +530,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         raise ValueError
     except ValueError:
       return self.refuse(400, "bad_json", "the request is not a JSON object")
-    if body.get("model") != (JUDGE_MODEL if role == "judge" else MODEL):
+    if body.get("model") != self.server.names[role]:
       self.server.ledger.denied(role, "model_not_allowed")
       return self.refuse(403, "model_not_allowed", f"this key may not use {str(body.get('model'))[:80]!r}")
     if body.get("n") not in (None, 1):
@@ -543,14 +545,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     """Sends one request once, and records what is known of it afterwards."""
     server, ledger = self.server, self.server.ledger
     stream = body.get("stream") is True
-    body = {**body, "model": UPSTREAM_MODEL}
+    body = {**body, "model": server.upstream[role]}
     if stream:
       body["stream_options"] = {**(body.get("stream_options") or {}), "include_usage": True}
     payload = json.dumps(body, separators=(",", ":")).encode()
-    room = body.get("max_completion_tokens") or body.get("max_tokens")
-    room = room if type(room) is int and room > 0 else MAX_OUTPUT
     try:
-      rid = ledger.open(role, len(payload) + TEMPLATE_TOKENS + room)
+      rid, payload = server.reserve(role, body, payload)
     except Stop as stop:
       return self.refuse(402, stop.code, str(stop))
     began = time.monotonic()
@@ -568,7 +568,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
       conn.connect()
     except OSError as exc:
       close("not_sent", note=type(exc).__name__)
-      return self.refuse(503, "unreachable", "Kaggle could not be reached; nothing was sent")
+      return self.refuse(503, "unreachable", "the provider could not be reached; nothing was sent")
     if hung_up(self.connection):  # while the token or the connection was made
       conn.close()
       close("not_sent", note="the harness dropped the request")
@@ -589,21 +589,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
       if resp.status != 200:
         return self.pass_error(resp, close)
       if stream and kind.startswith("text/event-stream"):
-        meter = Meter()
+        meter = server.meter(rid)
         self.start_stream()
         started = True
         self.relay(resp, meter)
         if meter.bad:
           close("refused", http=200, stream="native", shapes=meter.shapes)
           return self.end_stream(sse({"error": meter.bad}))
-        if meter.failed or not meter.finished:
+        if not meter.whole():
           close("unknown", failed=True, http=200, stream="native", shapes=meter.shapes,
                 note="an error in the stream" if meter.failed else "no finish reason")
           self.close_connection = True  # the harness sees a cut stream, not an answer
           return None
         close("answered", read_usage(meter.usage), http=200, stream="native", empty=meter.empty,
               cost_nano=stated_cost(meter.usage), shapes=meter.shapes)
-        self.end_stream(b"data: [DONE]\n\n")
+        self.end_stream(meter.held + b"data: [DONE]\n\n")
         return None
       data = resp.read(MAX_ANSWER + 1)
       answer = json.loads(data)
@@ -647,7 +647,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     stopped = close("refused" if status < 500 else "unknown", failed=not error, http=status, stream="none")
     if stopped:
       return self.refuse(402, *stopped)
-    return self.answer(status, {"error": error})
+    return self.answer(status, {"error": error or {"type": "proxy", "message": f"the provider answered HTTP {status}"}})
 
   def relay(self, resp, meter):
     """Passes the stream on line by line as it arrives, up to [DONE] or an error."""
@@ -825,18 +825,13 @@ def serve(args):
   solver, judge = (os.environ.pop(k, "").strip() for k in ("MODEL_PROXY_KEY", "JUDGE_PROXY_KEY"))
   if len(solver) < 16 or (judge and (len(judge) < 16 or judge == solver)):
     raise Refused("MODEL_PROXY_KEY (and JUDGE_PROXY_KEY, if used) must be separate keys of 16 characters or more")
-  account, connect = account_key(ROUTE, os.environ, args.live), https_connect
-  os.environ.pop(TOKEN_ENV, None)  # no child process inherits it
-  if not args.live:
-    mock = MockKaggle()
-    account, connect = mock.account, mock.connect
+  mock = MockKaggle()
   ledger = Ledger(args.ledger, args.campaign, args.task, args.max_requests, args.max_tokens)
   keys = {solver: "solver", **({judge: "judge"} if judge else {})}
-  proxy = Proxy((args.host, args.port), keys, ledger, Tokens(account, connect), connect)
+  proxy = Proxy((args.host, args.port), keys, ledger, Tokens(mock.account, mock.connect), mock.connect)
   signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=proxy.shutdown).start())
-  print(f"{ROUTE} proxy for {args.task} on port {proxy.server_address[1]}, "
-        + ("LIVE on Kaggle" if args.live else "MOCK: nothing leaves this machine")
-        + f"; judge {'on' if judge else 'off'}", flush=True)
+  print(f"{MODEL} proxy for {args.task} on port {proxy.server_address[1]}, MOCK: nothing leaves this machine;"
+        f" judge {'on' if judge else 'off'}", flush=True)
   proxy.serve_forever(0.2)
   proxy.server_close()
 
@@ -844,12 +839,10 @@ def serve(args):
 def main(argv=None):
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   commands = parser.add_subparsers(dest="command", required=True)
-  p = commands.add_parser("check", help="refuse a wrong route, key or task before anything is sent")
-  p.add_argument("--route", required=True)
+  p = commands.add_parser("check", help="refuse a wrong task before anything is sent")
   p.add_argument("--tasks", required=True)
   p.add_argument("--dev-set", required=True)
   p.add_argument("--judge", action="store_true")
-  p.add_argument("--live", action="store_true")
   p = commands.add_parser("serve", help="run the proxy for one task")
   p.add_argument("--task", required=True)
   p.add_argument("--campaign", required=True)
@@ -858,16 +851,14 @@ def main(argv=None):
   p.add_argument("--port", type=int, default=4000)
   p.add_argument("--max-requests", type=int, default=MAX_REQUESTS)
   p.add_argument("--max-tokens", type=int, default=MAX_TOKENS)
-  p.add_argument("--live", action="store_true", help="call Kaggle; without it the answers are a mock")
   p = commands.add_parser("summary", help="print a ledger's totals as JSON")
   p.add_argument("ledger")
   args = parser.parse_args(argv)
   try:
     if args.command == "check":
-      account_key(args.route, os.environ, args.live)
       with open(args.dev_set, encoding="utf-8") as f:
         check_tasks([t.strip() for t in args.tasks.split(",") if t.strip()], f.read(), args.judge)
-      print(f"{args.route}: ready for {args.tasks}")
+      print(f"ready for {args.tasks}")
     elif args.command == "serve":
       serve(args)
     else:

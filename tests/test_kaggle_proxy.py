@@ -1,5 +1,5 @@
 # Copyright 2026 Asomatic Forge contributors. Apache License 2.0.
-"""K01-K08: the Kaggle route with made-up data. No key, no model, loopback only.
+"""K01-K08: the proxy and its ledger with made-up data. No key, no model, loopback only.
 
 Run: python3 -m unittest discover -s tests -p 'test_kaggle_proxy*.py' -v
 """
@@ -40,22 +40,6 @@ DEV_SET = """tasks:
 WORKFLOW = os.path.join(rig.ROOT, ".github", "workflows", "ple-run.yml")
 
 
-class Watched(dict):
-  """An environment that remembers which variables were read."""
-
-  def __init__(self, *args):
-    super().__init__(*args)
-    self.read = set()
-
-  def get(self, key, default=None):
-    self.read.add(key)
-    return super().get(key, default)
-
-  def __getitem__(self, key):
-    self.read.add(key)
-    return super().__getitem__(key)
-
-
 def command(*args):
   """Runs the command line in this process: (exit status, output)."""
   out = io.StringIO()
@@ -88,46 +72,12 @@ class ProxyTest(unittest.TestCase):
 
 class K01Selection(ProxyTest):
 
-  def test_only_its_own_route_and_key(self):
-    env = Watched({"GEMINI_API_KEY": "g", "OPENROUTER_API_KEY": "o", "NVIDIA_API_KEY": "n"})
-    for route in ("auto", "aistudio", "gpt-oss", "nvidia", "", "kaggle"):
-      with self.assertRaises(kaggle_proxy.Refused):
-        kaggle_proxy.account_key(route, env, live=True)
-    self.assertEqual(env.read, set(), "a wrong route reads no variable")
-    for key in (None, "", "  ", "two words", "kéy"):
-      env = Watched({"GEMINI_API_KEY": "g", **({} if key is None else {"KAGGLE_API_TOKEN": key})})
-      with self.assertRaises(kaggle_proxy.Refused):
-        kaggle_proxy.account_key("kaggle-gpt-oss", env, live=True)
-      self.assertEqual(env.read, {"KAGGLE_API_TOKEN"})
-    env = Watched({"KAGGLE_API_TOKEN": "made-up"})
-    self.assertIsNone(kaggle_proxy.account_key("kaggle-gpt-oss", env, live=False))
-    self.assertEqual(env.read, set(), "a mock run reads no key")
-
-  def test_live_without_a_key_stops_before_sending(self):
-    with (mock.patch.dict(os.environ, {"MODEL_PROXY_KEY": KEY, "GEMINI_API_KEY": "g"}),
-          mock.patch.object(kaggle_proxy, "https_connect", side_effect=AssertionError("it tried to connect"))):
-      os.environ.pop("KAGGLE_API_TOKEN", None)
-      ledger = os.path.join(tempfile.mkdtemp(), "l.jsonl")
-      status, out = command("serve", "--live", "--task", "t", "--campaign", "c", "--ledger", ledger)
-    self.assertEqual(status, 1)
-    self.assertIn("KAGGLE_API_TOKEN is missing", out)
-    self.assertFalse(os.path.exists(ledger))
-
-  def test_the_workflow_job_stands_apart(self):
+  def test_there_is_no_way_to_kaggle(self):
+    """The competition's FAQ of 22 Dec 2026 does not allow its Model Proxy for dev runs."""
+    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+      command("serve", "--live", "--task", "t", "--campaign", "c", "--ledger", "l.jsonl")
     with open(WORKFLOW, encoding="utf-8") as f:
-      jobs = yaml.safe_load(f)["jobs"]
-    job = yaml.safe_dump(jobs["kaggle"])
-    self.assertEqual(set(re.findall(r"secrets\.(\w+)", job)), {"KAGGLE_API_TOKEN", "HF_TOKEN"})
-    self.assertNotRegex(job, r"(?i)gemini|openrouter|nvidia|typhoon|JUDGE_|MODEL_CHOICE")
-    self.assertIn("inputs.model != 'kaggle-gpt-oss'", jobs["run"]["if"])
-    self.assertNotIn("run-ple-kaggle", jobs["run"]["if"])
-    self.assertEqual(set(re.findall(r'"(run-ple[\w-]*)"', jobs["kaggle"]["if"])),
-                     {"run-ple-kaggle", "run-ple-kaggle-live"})
-    # every use of the key depends on the live label
-    for step in jobs["kaggle"]["steps"]:
-      if "KAGGLE_API_TOKEN" in (step.get("env") or {}):
-        self.assertIn("env.LIVE != ''", step["env"]["KAGGLE_API_TOKEN"])
-    self.assertIn("run-ple-kaggle-live", jobs["kaggle"]["env"]["LIVE"])
+      self.assertNotRegex(f.read(), "(?i)kaggle")
     with open(os.path.join(rig.ROOT, "submission.yaml"), encoding="utf-8") as f:
       self.assertEqual(yaml.safe_load(f)["model_api"], "google-cloud/gemini-3.8-flash", "the entry keeps its model")
 
@@ -512,7 +462,7 @@ class K07Judge(ProxyTest):
     path = os.path.join(tempfile.mkdtemp(), "dev_set.yaml")
     with open(path, "w", encoding="utf-8") as f:
       f.write(DEV_SET)
-    run = lambda tasks, *more: command("check", "--route", "kaggle-gpt-oss", "--tasks", tasks, "--dev-set", path, *more)
+    run = lambda tasks, *more: command("check", "--tasks", tasks, "--dev-set", path, *more)
     self.assertEqual(run("plain-task")[0], 0)
     for tasks in ("judged-task", "plain-task,mixed-task"):
       status, out = run(tasks)
@@ -553,7 +503,7 @@ sys.exit(kaggle_proxy.main())
 class K08Rehearsal(ProxyTest):
 
   def serve(self, ledger, *more):
-    """Starts the proxy the way the workflow does, without any provider's key."""
+    """Starts the proxy from the command line, without any provider's key."""
     env = {"PATH": os.environ["PATH"], "MODEL_PROXY_KEY": KEY}
     proc = subprocess.Popen(
         [sys.executable, "-c", GUARDED, os.path.join(rig.ROOT, "tools"), "serve", "--task", "plain-task",
@@ -571,7 +521,7 @@ class K08Rehearsal(ProxyTest):
     dev_set, ledger = os.path.join(folder, "dev_set.yaml"), os.path.join(folder, "ledger.jsonl")
     with open(dev_set, "w", encoding="utf-8") as f:
       f.write(DEV_SET)
-    self.assertEqual(command("check", "--route", "kaggle-gpt-oss", "--tasks", "plain-task", "--dev-set", dev_set)[0], 0)
+    self.assertEqual(command("check", "--tasks", "plain-task", "--dev-set", dev_set)[0], 0)
     proc, url = self.serve(ledger)
     s, work = rig.session("Write the beam memo and save it as /app/output/memo.md.")
 
@@ -621,6 +571,7 @@ class K08Rehearsal(ProxyTest):
     for campaign, task in (("another", "plain-task"), ("rehearsal", "another")):
       with self.assertRaises(kaggle_proxy.Refused):
         kaggle_proxy.Ledger(ledger, campaign, task)
+    self.assertEqual(kaggle_proxy.summarize(ledger)["mode"], "mock")
     with open(ledger, "ab") as f:
       f.write(b'{"ev": "open", "id"')
     with self.assertRaises(kaggle_proxy.Refused):

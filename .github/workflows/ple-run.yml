@@ -12,8 +12,8 @@ name: PLE run
 #   from Google AI Studio through tools/aistudio_proxy.yaml, with the key in the
 #   secret GEMINI_API_KEY_GEMMA (a paid project), else GEMINI_API_KEY.
 # - nvidia, gpt-oss: gpt-oss-120b, for local runs only (see the model input).
-# - kaggle-gpt-oss: gpt-oss-120b through Kaggle's Model Proxy, in a job of its
-#   own (kaggle) that reads none of the keys above.
+# The labels run-ple-budget, run-ple-budget-live and run-ple-budget-rest run dev
+# tasks on Gemini under one budget for all of them, in jobs of their own (budget).
 # Both need the secret HF_TOKEN. Results are uploaded as a workflow artifact;
 # nothing is committed to the repository.
 
@@ -31,7 +31,7 @@ on:
       model:
         description: "auto: aistudio when the GEMINI_API_KEY_GEMMA secret is set, else nvidia when NVIDIA_API_KEY is set, else gpt-oss. aistudio: the model in submission.yaml (Gemini 3.8 Flash) through Google AI Studio. nvidia: gpt-oss-120b on NVIDIA's free API catalog (retired there on 2026-09-03: use gpt-oss). gpt-oss: gpt-oss-120b through OpenRouter. typhoon: test only"
         type: choice
-        options: [auto, aistudio, nvidia, gpt-oss, typhoon, kaggle-gpt-oss]
+        options: [auto, aistudio, nvidia, gpt-oss, typhoon]
         default: auto
       judge:
         description: "model: the run's own model judges (gpt-oss runs: Claude Opus 5.5 on OpenRouter). opus: Claude Opus 5.5, the leaderboard's judge, on OpenRouter for aistudio runs too (needs OpenRouter credit)"
@@ -47,6 +47,13 @@ on:
 
 permissions:
   contents: read
+
+# Runs under the paid budget wait for each other: two that overlapped would both
+# start from the same account. The group is the run's and not its job's, where the
+# tasks of the matrix would cancel each other. Other runs keep to themselves.
+concurrency:
+  group: ple-${{ contains(github.event.label.name, 'run-ple-budget') && 'budget' || github.run_id }}
+  cancel-in-progress: false
 
 env:
   PLE_REV: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
@@ -461,7 +468,7 @@ jobs:
   run:
     name: PLE ${{ inputs.mode || (github.event.label.name == 'run-ple-preflight' && 'preflight' || github.event.label.name == 'run-ple-apiprobe' && 'probe' || github.event.label.name == 'run-ple-check' && 'check' || 'dev') }}${{ matrix.batch != '' && format(' all-batch {0}{1}', matrix.batch, github.event.label.name == 'run-ple-all-check' && ' (check)' || '') || '' }} (${{ inputs.model || 'auto' }})
     if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.model != 'kaggle-gpt-oss') ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
       contains(fromJSON('["run-ple-dev", "run-ple-preflight", "run-ple-smoke", "run-ple-apiprobe", "run-ple-check", "run-ple-all", "run-ple-all-check"]'), github.event.label.name) &&
       github.event.pull_request.head.repo.full_name == github.repository)
@@ -1460,20 +1467,97 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
-  # gpt-oss-120b through Kaggle's Model Proxy (plan of 21 Dec 2026, section 2.4),
-  # apart from the job above: it reads no other provider's key, runs none of
-  # their probes and has nothing to fall back to. The run-ple-kaggle label (and
-  # the kaggle-gpt-oss choice) rehearses the whole path on the proxy's mock, which
-  # calls no model: a score from it means nothing. Only run-ple-kaggle-live calls
-  # Kaggle, once the owner has approved it. One task per job, with its own proxy
-  # and ledger; its grader must be checks alone, as this route has no judge yet.
-  kaggle:
-    name: PLE Kaggle ${{ github.event.label.name == 'run-ple-kaggle-live' && 'live' || 'mock' }} (${{ matrix.task }})
+  # The dev run on Gemini under the plan's budget of 1,600 baht (plan of 21 Dec
+  # 2026, sections 4 and 5.2): one task per job, one after the other. Harness and
+  # judge both go through tools/dev_budget_gateway.py, which sets the most a
+  # request can cost aside before it leaves. The account goes from job to job as an
+  # artifact; without it, or with a task that left none, nothing starts. The entry
+  # runs as it is committed: its files are what the results stand for. The labels:
+  #   run-ple-budget       rehearses two tasks on a mock, without Google's key
+  #   run-ple-budget-live  the first task alone on Google
+  #   run-ple-budget-rest  the tasks that have not run, once the owner is content
+  #                        with the first; also to go on after a stop
+  budget-tasks:
+    name: PLE budget (what is to do)
     if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.model == 'kaggle-gpt-oss') ||
-      (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-      contains(fromJSON('["run-ple-kaggle", "run-ple-kaggle-live"]'), github.event.label.name) &&
-      github.event.pull_request.head.repo.full_name == github.repository)
+      github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      contains(fromJSON('["run-ple-budget", "run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tasks: ${{ steps.list.outputs.tasks }}
+    env:
+      LIVE: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) && '--live' || '' }}
+      # The name of the live campaign stays the same until all 29 tasks are done:
+      # a new name would be a new budget. Each rehearsal has an account of its own.
+      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) && 'main-01' || format('rehearsal-{0}', github.run_number) }}
+      # What must have run before. An account that does not know it is not the
+      # newest, and with none nothing starts: a deleted artifact gives no money back.
+      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'backfeed-energization-reply' || '' }}
+      RATE: "40.00"
+      SHARED: "150.00"
+    steps:
+      - &entry
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}  # not GitHub's merge of it, whose name the results would carry
+          path: entry
+          persist-credentials: false
+          fetch-depth: 0
+
+      - &kit
+        name: Fetch the pinned PLE kit
+        run: |
+          git init -q ple
+          git -C ple fetch -q --depth=1 https://github.com/google-research/ple.git "$PLE_REV"
+          git -C ple checkout -q --detach FETCH_HEAD
+          test "$(git -C ple rev-parse HEAD)" = "$PLE_REV"
+
+      - &account
+        name: Get the campaign's account
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1 || { echo "::error::A paid run is not re-run: what the first attempt used would be lost"; exit 1; }
+          for wait in 0 15 45; do  # what the job before this one left may take a moment to be listed
+            sleep "$wait"
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '.artifacts[]
+              | {id, name, created_at, expired, own: (.workflow_run.repository_id != null and .workflow_run.repository_id == .workflow_run.head_repository_id)}' \
+              > artifacts.jsonl
+            if python3 entry/tools/dev_campaign.py account artifacts.jsonl --campaign "$CAMPAIGN" > account.id; then break; fi
+            rm account.id
+          done
+          id=$(cat account.id)
+          if [ -n "$id" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > account.zip
+            unzip -p account.zip account.json | python3 entry/tools/dev_budget.py restore account.db --started "$STARTED"
+          else
+            python3 entry/tools/dev_budget.py open account.db --campaign "$CAMPAIGN" --dev-set ple/eval/dev_set.yaml \
+              --rate "$RATE" --shared "$SHARED" --started "$STARTED" $LIVE
+          fi
+
+      - name: List the tasks that have not run
+        id: list
+        env:
+          ONLY: >-
+            ${{ github.event.label.name == 'run-ple-budget' && 'backfeed-energization-reply roof-deck-design'
+            || github.event.label.name == 'run-ple-budget-live' && 'backfeed-energization-reply' || '' }}
+        run: |
+          python3 entry/tools/dev_budget.py todo account.db --only "$ONLY" > tasks.json || { cat tasks.json; exit 1; }
+          cat tasks.json
+          echo "tasks=$(cat tasks.json)" >> "$GITHUB_OUTPUT"
+
+  budget:
+    name: PLE budget ${{ github.event.label.name == 'run-ple-budget' && 'mock' || 'live' }} (${{ matrix.task }})
+    needs: budget-tasks
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      contains(fromJSON('["run-ple-budget", "run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) &&
+      github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
       actions: read
@@ -1481,53 +1565,26 @@ jobs:
       fail-fast: true
       max-parallel: 1
       matrix:
-        task: [seismic-diaphragm-shear, frame-extension-method, mv-conveyance-study]
-    concurrency:
-      # by task, as a group keeps one waiting job and cancels the others
-      group: ple-live-run-${{ matrix.task }}
-      cancel-in-progress: false
+        task: ${{ fromJSON(needs.budget-tasks.outputs.tasks) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      # A new campaign is a new allowance: change it only for a run the owner approved.
-      CAMPAIGN: kaggle-05
+    timeout-minutes: 180
+    env:  # as above, and the task
+      LIVE: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) && '--live' || '' }}
+      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) && 'main-01' || format('rehearsal-{0}', github.run_number) }}
+      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'backfeed-energization-reply' || '' }}
+      RATE: "40.00"
+      SHARED: "150.00"
       TASK: ${{ matrix.task }}
-      LIVE: ${{ github.event.label.name == 'run-ple-kaggle-live' && '--live' || '' }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          path: entry
-          persist-credentials: false
-          fetch-depth: 0
+      - *entry
+      - *kit
+      - *account
 
-      - name: Fetch the pinned PLE kit
-        run: |
-          git init -q ple
-          git -C ple fetch -q --depth=1 https://github.com/google-research/ple.git "$PLE_REV"
-          git -C ple checkout -q --detach FETCH_HEAD
-          test "$(git -C ple rev-parse HEAD)" = "$PLE_REV"
-
-      - name: Check the route, the task and the key
-        env:
-          KAGGLE_API_TOKEN: ${{ env.LIVE != '' && secrets.KAGGLE_API_TOKEN || '' }}
-        run: |
-          test "$GITHUB_RUN_ATTEMPT" = 1 || { echo "::error::A Kaggle run is not re-run: what the first attempt used would be lost"; exit 1; }
-          python3 entry/tools/kaggle_proxy.py check --route kaggle-gpt-oss --tasks "$TASK" \
-            --dev-set ple/eval/dev_set.yaml $LIVE
-
-      # The ledger lives on this runner, so a second live run of the same task
-      # could not know what the first one used.
-      - name: Refuse a task this campaign has started already
-        if: env.LIVE != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          count=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=claim-$CAMPAIGN-$TASK" --jq .total_count)
-          test "$count" = 0 || { echo "::error::$CAMPAIGN has started $TASK already"; exit 1; }
-          date -u +%FT%TZ > claim.txt
+      - name: Say that the task has started
+        run: date -u +%FT%TZ > claim.txt
 
       - name: Claim the task before any model call
-        if: env.LIVE != ''
+        id: claim
         uses: actions/upload-artifact@v4
         with:
           name: claim-${{ env.CAMPAIGN }}-${{ matrix.task }}
@@ -1552,96 +1609,127 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets
 
-      # The same caps as the run-ple-dev label, so that a result can be paired
-      # with the Gemini runs of the same harness. The tools go as text from the
-      # start, because Kaggle's gateway lost most of gpt-oss's tool calls (22 Dec).
-      # The thinking level is the model's highest, as in the benchmark's own runs.
-      - name: Switch the entry to gpt-oss-120b for this run
+      - name: Check the entry as it is committed
         run: |
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          path = Path("entry/submission.yaml")
-          text, count = re.subn(r"(?m)^model_api:.*$", "model_api: google-cloud/gpt-oss-120b", path.read_text())
-          if count != 1 or re.search(r"(?m)^env:", text):
-              raise SystemExit("::error::submission.yaml changed shape: update this step of the workflow")
-          path.write_text(text.rstrip("\n") + '\nenv:\n  TIME_CAP_SEC: "1200"\n  TRACE: "1"\n  PAUSE_MAX_SEC: "3600"\n  TOOL_FORM: "text"\n'
-                          '  EVIDENCE_MODE: "repair"\n  REASONING_EFFORT: "high"\n')
-          PY
-          git -C entry -c user.name="PLE run workflow" -c user.email="ple-run@users.noreply.github.com" \
-            commit -qam "LOCAL RUN (kaggle-gpt-oss): time-capped and traced"
+          test -z "$(git -C entry status --porcelain)"
+          git -C entry log -1 --format='entry %H'
           (cd ple && uv run python -m kit validate ../entry)
 
-      - name: Run the task through the Kaggle proxy
-        timeout-minutes: 90
+      # Google's key is in this step alone and goes to the gateway through a pipe:
+      # what stands in a process's environment, the processes next to it can read.
+      # LiteLLM, the kit and the containers get keys that were made for this run.
+      - name: Start the budget gateway
         env:
-          KAGGLE_API_TOKEN: ${{ env.LIVE != '' && secrets.KAGGLE_API_TOKEN || '' }}
+          PROVIDER_KEY: ${{ env.LIVE != '' && (secrets.GEMINI_API_KEY_GEMMA || secrets.GEMINI_API_KEY) || '' }}
+        run: |
+          provider=$PROVIDER_KEY
+          unset PROVIDER_KEY
+          umask 077
+          solver=$(openssl rand -hex 24) judge=$(openssl rand -hex 24) translator=$(openssl rand -hex 24) way_out=$(openssl rand -hex 24)
+          for key in "$solver" "$judge" "$translator" "$way_out"; do echo "::add-mask::$key"; done
+          printf '%s\n' "$solver" "$judge" "$translator" "$way_out" > "$RUNNER_TEMP/run_keys"
+          LITELLM_LOCAL_MODEL_COST_MAP=True LITELLM_KEY=$translator EXIT_KEY=$way_out \
+            uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config entry/tools/budget_proxy.yaml --host 127.0.0.1 --port 4100 > litellm.log 2>&1 < /dev/null &
+          echo $! > litellm.pid
+          printf '%s\n' "$provider" | MODEL_PROXY_KEY=$solver JUDGE_PROXY_KEY=$judge LITELLM_KEY=$translator EXIT_KEY=$way_out \
+            python3 entry/tools/dev_budget_gateway.py serve --account account.db --task "$TASK" --bound payload $LIVE > gateway.log 2>&1 &
+          echo $! > gateway.pid
+          for port in 4100 4000; do
+            for _ in $(seq 90); do
+              curl -sf "http://localhost:$port/health/liveliness" > /dev/null && break
+              kill -0 "$(cat litellm.pid)" && kill -0 "$(cat gateway.pid)" || break
+              sleep 2
+            done
+            curl -sf "http://localhost:$port/health/liveliness" > /dev/null || { cat gateway.log; tail -n 20 litellm.log; exit 1; }
+          done
+          cat gateway.log
+
+      - name: Run the task through the budget gateway
+        id: run
+        timeout-minutes: 150
+        env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          # Kaggle's key goes to the proxy alone; the kit and its containers get
-          # one made for this run.
-          account=$KAGGLE_API_TOKEN
-          unset KAGGLE_API_TOKEN
-          key=$(openssl rand -hex 24)
-          echo "::add-mask::$key"
-          echo "MODEL_PROXY_KEY=$key" >> "$GITHUB_ENV"
-          KAGGLE_API_TOKEN=$account MODEL_PROXY_KEY=$key python3 entry/tools/kaggle_proxy.py serve \
-            --task "$TASK" --campaign "$CAMPAIGN" --ledger ledger.jsonl $LIVE > kaggle_proxy.log 2>&1 &
-          proxy=$!
-          unset account
-          for _ in $(seq 30); do
-            curl -sf http://localhost:4000/health/liveliness > /dev/null && break
-            sleep 1
-          done
-          curl -sf http://localhost:4000/health/liveliness > /dev/null || { cat kaggle_proxy.log; exit 1; }
-          cat kaggle_proxy.log
+          { read -r solver; read -r judge; } < "$RUNNER_TEMP/run_keys"
           status=0
-          (cd ple && MODEL_PROXY_URL=http://localhost:4000 MODEL_PROXY_KEY=$key \
+          (cd ple && MODEL_PROXY_URL=http://localhost:4000 MODEL_PROXY_KEY=$solver \
+            JUDGE_BASE_URL=http://localhost:4000 JUDGE_API_KEY=$judge JUDGE_MODEL=gemini-3.8-flash \
             uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export) || status=$?
-          kill "$proxy"
-          wait "$proxy" || true
-          python3 entry/tools/kaggle_proxy.py summary ledger.jsonl
           python3 - "$(ls -td ple/runs/*/ | head -n 1)results.json" "$status" <<'PY'
           import json
+          import os
           import sys
 
           result = json.load(open(sys.argv[1]))
-          print(f"eval/run.py exit status {sys.argv[2]}; every task graded: {result['complete']};"
+          print(f"eval/run.py exit status {sys.argv[2]}; every task graded: {result['complete']}; judge: {result.get('judge_model')};"
                 f" dataset commit: {result.get('tasks_revision') or 'not recorded'}")
           if not result["complete"]:
-              raise SystemExit(f"::error::not graded: {', '.join(result['unmeasured'])}")
+              # one such task does not hold up the others: the last step says what
+              # does. The mock is no judge, so a rehearsal can end without a score.
+              print(f"::{'warning' if os.environ['LIVE'] else 'notice'}::not graded: {', '.join(result['unmeasured'])}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              print("graded=" + ("yes" if result["complete"] else "no"), file=f)
           PY
 
-      # A key in the results is a reason to stop, not to edit them.
+      # Whatever became of the run: without its account no other task may start.
+      - name: Write the account down
+        id: account
+        if: always() && steps.claim.outcome == 'success'
+        env:
+          GRADED: ${{ steps.run.outputs.graded || 'no' }}
+        run: |
+          for name in gateway litellm; do
+            pid=$(cat "$name.pid" 2> /dev/null) || continue
+            kill "$pid" 2> /dev/null || true
+            for _ in $(seq 40); do kill -0 "$pid" 2> /dev/null || break; sleep 0.5; done
+            kill -9 "$pid" 2> /dev/null || true
+          done
+          tail -n 1 gateway.log 2> /dev/null || true
+          python3 entry/tools/dev_budget.py close account.db --task "$TASK" --graded "$GRADED"
+          python3 entry/tools/dev_budget.py dump account.db --task "$TASK" > account.json
+
+      - name: Save the account
+        if: always() && steps.account.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: account-${{ env.CAMPAIGN }}-${{ matrix.task }}
+          path: account.json
+          if-no-files-found: error
+          retention-days: 90
+
+      # A key in the results is a reason to stop, not to edit them. The keys that
+      # were made for this run end with it, and the results leave encrypted.
       - name: Hold the results back if a key is in them
         id: clean
-        if: always() && !cancelled()
+        if: always()
         env:
-          KAGGLE_API_TOKEN: ${{ env.LIVE != '' && secrets.KAGGLE_API_TOKEN || '' }}
+          PROVIDER_KEY: ${{ env.LIVE != '' && (secrets.GEMINI_API_KEY_GEMMA || secrets.GEMINI_API_KEY) || '' }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           mkdir -p ple/runs
-          for name in KAGGLE_API_TOKEN HF_TOKEN MODEL_PROXY_KEY; do
-            if [ -n "${!name}" ] && grep -rqFf <(printf '%s\n' "${!name}") ple/runs $(ls ledger.jsonl kaggle_proxy.log 2>/dev/null); then
-              echo "::error::$name is in the results: nothing is exported"
-              exit 1
-            fi
-          done
+          printf '%s\n' "$PROVIDER_KEY" "$HF_TOKEN" | grep . > "$RUNNER_TEMP/all_keys" || true
+          if [ -s "$RUNNER_TEMP/all_keys" ] && grep -rqFf "$RUNNER_TEMP/all_keys" ple/runs $(ls account.json gateway.log litellm.log 2>/dev/null); then
+            echo "::error::a key is in the results: nothing is exported"
+            exit 1
+          fi
 
-      # Encrypted as in the job above, without the graders' files.
+      # Encrypted as in the jobs above, without the graders' files. What a task
+      # delivered is in artifacts/ once it is graded, and before that with its trial.
       - name: Export the results (encrypted)
-        if: always() && !cancelled() && steps.clean.outcome == 'success'
+        if: always() && steps.clean.outcome == 'success'
         run: |
           stage="$RUNNER_TEMP/stage" bundle="$RUNNER_TEMP/bundle"
           mkdir -p "$stage/run" "$bundle"
           run=$(ls -td ple/runs/*/ 2>/dev/null | head -n 1)
           if [ -n "$run" ]; then
-            (cd "$run" && find . -type f -not -path '*/verifier/*' \( \( -path './artifacts/*' -size -95M \) -o \( -size -5M \
+            files='./artifacts/*'
+            [ -d "$run/artifacts/$TASK" ] || files='*/deliverables/*'
+            (cd "$run" && find . -type f -not -path '*/verifier/*' \( \( -path "$files" -size -95M \) -o \( -size -5M \
               \( -name results.json -o -name export.json -o -name result.json -o -path '*/agent/*' \) \) \) -print0 \
               | xargs -0 -r cp --parents -t "$stage/run")
           fi
-          for f in ledger.jsonl kaggle_proxy.log; do if [ -f "$f" ]; then cp "$f" "$stage/"; fi; done
+          for f in account.json gateway.log litellm.log; do if [ -f "$f" ]; then cp "$f" "$stage/"; fi; done
           tar -czf "$RUNNER_TEMP/trace.tgz" -C "$stage" .
           TRACE_PASS=$(openssl rand -hex 32)
           export TRACE_PASS
@@ -1656,10 +1744,15 @@ jobs:
           echo "TRACE-BUNDLE-END"
 
       - name: Upload the encrypted results
-        if: always() && !cancelled() && steps.clean.outcome == 'success'
+        if: always() && steps.clean.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: ple-kaggle-${{ env.LIVE != '' && 'live' || 'mock' }}-${{ env.CAMPAIGN }}-${{ matrix.task }}-${{ github.run_number }}-encrypted
+          name: ple-budget-${{ env.LIVE != '' && 'live' || 'mock' }}-${{ env.CAMPAIGN }}-${{ matrix.task }}-encrypted
           path: ${{ runner.temp }}/bundle/
           if-no-files-found: ignore
           retention-days: 90
+
+      # The jobs that wait start only after one that passed.
+      - name: Say whether the next task may start
+        if: always() && steps.account.outcome == 'success'
+        run: python3 entry/tools/dev_budget.py trouble account.db --task "$TASK"
