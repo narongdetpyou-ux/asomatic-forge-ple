@@ -242,6 +242,39 @@ class K04Streaming(ProxyTest):
     self.assertEqual((sent["model"], sent["stream_options"], bool(sent["tools"])),
                      ("openai/gpt-oss-120b", {"include_usage": True}, True))
 
+  def test_a_piece_without_a_delta_ends_the_answer(self):
+    """The first live run (22 Dec 2026) failed on its first answer over such a piece."""
+    call = {"tool_calls": [{"index": 0, "id": "call_a", "type": "function", "function": {
+        "name": "bash", "arguments": '{"command": "ls"}'}}]}
+    for last in ({"delta": None}, {}):
+      with self.subTest(last):
+        end = kaggle_proxy.sse({"choices": [{"index": 0, **last, "finish_reason": "tool_calls"}], "usage": USAGE})
+        r = self.rig(lambda b, n, end=end: events(call, end, finish=None))
+        s, _ = rig.session()
+
+        async def turn(s=s):
+          agent = harness.Agent(s)
+          agent.messages = [{"role": "user", "content": "made-up"}]
+          return await agent.complete()
+
+        reply = r.drive(turn)
+        self.assertEqual([(c["name"], c["arguments"]) for c in reply.calls.values()], [("bash", '{"command": "ls"}')])
+        self.assertEqual((reply.finish, reply.usage.total_tokens), ("tool_calls", 107))
+
+  def test_the_ledger_notes_fields_but_not_what_they_say(self):
+    r = self.rig(lambda b, n: events({"content": "แรงลม"}, {"content": "1.6W"}, {"content": None, "a secret name": 1},
+                                     usage=USAGE))
+    for _ in r.ask(stream=True):
+      pass
+    head = "{choices[{delta{%s},finish_reason%s,index}],created,id,model,object%s}"
+    self.assertEqual(r.rows("close")[0]["shapes"], {
+        head % ("content", "=null", ""): 2,
+        head % ("?,content=null", "=null", ""): 1,
+        head % ("", "", ""): 1,
+        "{choices[],created,id,model,object,usage{completion_tokens,prompt_tokens,total_tokens}}": 1})
+    for word in ("แรงลม", "1.6W", "secret"):
+      self.assertNotIn(word, r.text())
+
   def test_text_arrives_while_the_model_writes(self):
     r = self.rig(lambda b, n: events({"content": "first"}, 1.0, {"content": " second"}, usage=USAGE))
     at = [time.monotonic() for _ in r.ask(stream=True)]
@@ -307,6 +340,13 @@ class K05Failures(ProxyTest):
     self.assertIn(text, str(caught.exception))
     self.assertEqual(r.rows("close")[0]["state"], "refused")
     self.assertEqual(r.ask().choices[0].message.content, "OK")
+
+  def test_a_refused_field_is_named_to_the_harness(self):
+    detail = [{"type": "extra_forbidden", "loc": ["body", "messages", 2, "reasoning_content"], "msg": "Extra inputs"}]
+    r = self.rig(lambda b, n: (422, "application/json", [json.dumps({"detail": detail}).encode()]))
+    self.assertIn("reasoning_content", self.refused(r.ask, 422))
+    r = self.rig(lambda b, n: (422, "application/json", [b'{"detail": "quota 9.87 USD used up"}']))
+    self.assertNotIn("9.87", self.refused(r.ask, 402))
 
   def test_unreachable_is_known_not_to_be_sent(self):
     r = self.rig()

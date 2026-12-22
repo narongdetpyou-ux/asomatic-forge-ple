@@ -382,6 +382,7 @@ class Meter:
   def __init__(self):
     self.usage, self.finished, self.done = None, False, False
     self.failed, self.bad = False, None  # an error in the stream: Kaggle's, or the request's
+    self.shapes = {}  # how many pieces had which fields, for a harness that fails on one
 
   def line(self, line):
     """Notes one line and returns it as it may go on to the harness. [DONE] and an
@@ -398,6 +399,9 @@ class Meter:
       return line
     if not isinstance(event, dict):
       return line
+    fields = shape(event)
+    if fields in self.shapes or len(self.shapes) < 12:
+      self.shapes[fields] = self.shapes.get(fields, 0) + 1
     if event.get("error"):
       self.done, self.bad = True, bad_request(event["error"])
       self.failed = self.bad is None
@@ -410,6 +414,16 @@ class Meter:
     return line
 
 
+def shape(value, depth=8):
+  """The field names of a piece and which are null, never what the fields say."""
+  if isinstance(value, dict) and depth:
+    names = [(k if re.fullmatch(r"[A-Za-z_]{1,40}", k) else "?") + shape(v, depth - 1) for k, v in value.items()]
+    return "{" + ",".join(sorted(names))[:400] + "}"
+  if isinstance(value, list) and depth:
+    return "[" + (shape(value[0], depth - 1) if value else "") + "]"
+  return "=null" if value is None else ""
+
+
 def bad_request(error, status=None):
   """The error to pass on when the request itself was at fault, else None.
 
@@ -420,7 +434,7 @@ def bad_request(error, status=None):
     error = error["error"]
   error = error if isinstance(error, dict) else {"message": str(error or "")}
   kind = {k: str(error[k])[:80] for k in ("type", "code") if error.get(k)}
-  text = str(error.get("message") or "bad request")[:1000]
+  text = str(error.get("message") or error.get("detail") or "bad request")[:1000]
   bad = status in BAD_REQUEST if status else (
       "invalid_request" in kind.get("type", "") or "context_length" in kind.get("code", ""))
   return {**kind, "message": text} if bad and not ACCOUNT_WORDS.search(f"{kind} {text}") else None
@@ -561,14 +575,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         started = True
         self.relay(resp, meter)
         if meter.bad:
-          close("refused", http=200, stream="native")
+          close("refused", http=200, stream="native", shapes=meter.shapes)
           return self.end_stream(sse({"error": meter.bad}))
         if meter.failed or not meter.finished:
-          close("unknown", failed=True, http=200, stream="native",
+          close("unknown", failed=True, http=200, stream="native", shapes=meter.shapes,
                 note="an error in the stream" if meter.failed else "no finish reason")
           self.close_connection = True  # the harness sees a cut stream, not an answer
           return None
-        close("answered", read_usage(meter.usage), http=200, stream="native")
+        close("answered", read_usage(meter.usage), http=200, stream="native", shapes=meter.shapes)
         self.end_stream(b"data: [DONE]\n\n")
         return None
       data = resp.read(MAX_ANSWER + 1)

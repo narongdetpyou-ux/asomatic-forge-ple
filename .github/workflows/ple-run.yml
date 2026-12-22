@@ -1489,7 +1489,7 @@ jobs:
     timeout-minutes: 120
     env:
       # A new campaign is a new allowance: change it only for a run the owner approved.
-      CAMPAIGN: kaggle-01
+      CAMPAIGN: kaggle-02
       TASK: ${{ matrix.task }}
       LIVE: ${{ github.event.label.name == 'run-ple-kaggle-live' && '--live' || '' }}
     steps:

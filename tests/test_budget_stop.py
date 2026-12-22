@@ -1,6 +1,7 @@
 # Copyright 2026 Asomatic Forge contributors. Apache License 2.0.
 """What the harness does when a model call is refused with HTTP 402, at each
-place that calls the model. Made-up data, a scripted model, loopback only."""
+place that calls the model, and when the model stops answering. Made-up data, a
+scripted model, loopback only."""
 
 import asyncio
 import json
@@ -136,6 +137,69 @@ class BudgetStopTest(unittest.TestCase):
 
     self.assertEqual(r.drive(turn), ("done", ""))
     self.assertEqual(len(r.mock.chats), 2)
+
+class NoAnswerTest(unittest.TestCase):
+
+  def play(self, script, task=TASK):
+    """Runs the harness against the scripted model with no proxy in between."""
+    s, work = rig.session(task)
+    path = os.path.join(work, "output/memo.md")
+    self.rig = r = Rig(lambda body, n: script(path, n))
+    self.addCleanup(r.close)
+    r.url = f"http://127.0.0.1:{r.mock.server_address[1]}/v1"
+    with mock.patch.object(harness, "RETRY_WAITS", (0, 0)):
+      try:
+        return r.drive(lambda: harness.Agent(s).run()), path
+      finally:
+        self.asked = len(r.mock.chats)
+
+  def test_in_mid_task_the_files_are_handed_in(self):
+    answer, path = self.play(lambda p, n: tool("write_file", path=p, content=MEMO) if n == 1
+                             else (503, "text/plain", [b"busy"]))
+    with open(path, encoding="utf-8") as f:
+      self.assertEqual(f.read(), MEMO)
+    self.assertIn(path, answer)
+    self.assertEqual(self.asked, 4, "one answer, then one call and its two retries")
+
+  def test_at_the_first_call_the_run_fails(self):
+    with self.assertRaises(harness.openai.InternalServerError):
+      self.play(lambda p, n: (503, "text/plain", [b"busy"]))
+    self.assertEqual(self.asked, 3)
+
+  def test_an_endpoint_that_refuses_the_reasoning_gets_none(self):
+    refusal = json.dumps({"error": {"message": "messages.2.reasoning_content: Extra inputs are not permitted"}}).encode()
+    sent = []
+
+    def script(path, n):
+      sent.append(sum("reasoning_content" in m for m in self.rig.mock.chats[-1]["body"]["messages"]))
+      if sent[-1]:
+        return 422, "application/json", [refusal]
+      if n == 1 or n == 3:
+        call = {"index": 0, "id": f"c{n}", "type": "function", "function": {
+            "name": "write_file", "arguments": json.dumps({"path": path, "content": MEMO})}}
+        return events({"reasoning_content": "thinking"}, {"tool_calls": [call]}, finish="tool_calls", usage=USAGE)
+      return says("The memo is written; B1 passes at 0.82.")
+
+    answer, _ = self.play(script)
+    self.assertIn("B1 passes at 0.82", answer)
+    self.assertEqual(sent[:2], [0, 1])
+    self.assertFalse(any(sent[2:]), "refused once, then never sent again")
+
+  def test_an_answer_that_cannot_be_read_is_asked_for_once_more(self):
+    for broken in (events({"content": "x"}, {"tool_calls": 5}), events({"content": "x"}, b"data: {oops\n\n")):
+      with self.subTest(broken):
+        answer, path = self.play(lambda p, n, b=broken: b if n == 1 else tool("write_file", path=p, content=MEMO)
+                                 if n == 2 else says("The memo is written; B1 passes at 0.82."))
+        self.assertIn("B1 passes at 0.82", answer)
+        self.assertTrue(os.path.exists(path))
+        answer, path = self.play(lambda p, n, b=broken: tool("write_file", path=p, content=MEMO) if n == 1 else b)
+        self.assertIn(path, answer)
+        self.assertEqual(self.asked, 3, "the same odd answer twice ends the run")
+
+  def test_with_nothing_to_hand_in_the_run_does_not_look_finished(self):
+    with self.assertRaises(harness.openai.InternalServerError):
+      self.play(lambda p, n: tool("bash", command="echo looked") if n == 1 else (503, "text/plain", [b"busy"]),
+                task="Say whether beam B1 passes.")
 
 
 if __name__ == "__main__":

@@ -1458,6 +1458,12 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """
 
 
+class Unreadable(StreamCut):  # pylint: disable=g-bad-exception-name
+  """Raised when an answer holds a piece that is not JSON or has a shape no
+  endpoint should send. It is asked for once more, not five times: the next
+  answer probably has the same shape."""
+
+
 class Agent:
   """Manages the conversation, tool execution, and context compaction loop."""
 
@@ -1480,6 +1486,8 @@ class Agent:
     self.token_limit = "max_completion_tokens"
     # empty once an endpoint refuses it
     self.effort = {"reasoning_effort": EFFORT}
+    # whether the model's reasoning goes back with its messages; no, once refused
+    self.keep_reasoning = True
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.t0 = time.monotonic()
@@ -1546,10 +1554,13 @@ class Agent:
       self.writer_task = asyncio.ensure_future(self.writers())
     try:
       return await self.loop()
-    except BudgetStop:
-      if len(self.messages) <= 2:
-        raise  # the model never answered: there is nothing to hand in
-      return await self.finish("The budget for model calls is used up.")
+    except (BudgetStop, openai.OpenAIError) as exc:
+      if len(self.messages) <= 2 or not (self.ledger.deliverables or self.session.final_message):
+        raise  # there is nothing to hand in, and the run must not look finished
+      await self.session.log(f"the run ends early: {type(exc).__name__}: {str(exc)[:300]}")
+      return await self.finish(
+          "The budget for model calls is used up." if isinstance(exc, BudgetStop)
+          else "The model does not answer any more.")
     finally:
       self.stop_writers()
 
@@ -1595,6 +1606,8 @@ class Agent:
         # filter stopped it) is not sent back: endpoints refuse an assistant
         # message with null content and no tool calls.
         self.messages.append(reply.message())
+        if not self.keep_reasoning:
+          self.messages[-1].pop("reasoning_content", None)
       text = visible(head + reply.text)
       if text:
         self.session.final_message = text
@@ -2039,7 +2052,7 @@ class Agent:
     if usage is not None and report is not None:
       await report(MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached)
     choice = response.choices[0] if response.choices else None
-    text = (choice.message.content or "") if choice else ""
+    text = (getattr(choice.message, "content", None) or "") if choice else ""
     trace("call", reviewer=True, dur_s=round(time.monotonic() - began, 2),
           prompt_tokens=getattr(usage, "prompt_tokens", None),
           completion_tokens=getattr(usage, "completion_tokens", None), cached_tokens=cached,
@@ -2324,7 +2337,7 @@ class Agent:
     if usage is not None and report is not None:
       await report(MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached)
     choice = response.choices[0] if response.choices else None
-    text = (choice.message.content or "") if choice else ""
+    text = (getattr(choice.message, "content", None) or "") if choice else ""
     trace("call", writer=True, dur_s=round(time.monotonic() - began, 2),
           prompt_tokens=getattr(usage, "prompt_tokens", None),
           completion_tokens=getattr(usage, "completion_tokens", None), cached_tokens=cached,
@@ -2564,7 +2577,7 @@ class Agent:
     """
     reserve = self.margin() if reserve is None else reserve
     start_reserve = reserve if start_reserve is None else start_reserve
-    waits = iter(RETRY_WAITS)
+    waits, unreadable = iter(RETRY_WAITS), 0
     while True:
       try:
         began = time.monotonic()
@@ -2585,7 +2598,7 @@ class Agent:
         return reply
       except openai.APIStatusError as exc:
         trace("error", status=exc.status_code, message=clipped(str(exc), 400))
-        if exc.status_code == 400 and await self.remedy(str(exc)):
+        if exc.status_code in (400, 422) and await self.remedy(str(exc)):
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
@@ -2597,7 +2610,8 @@ class Agent:
       # a connection error, a timeout, or a stream that errored or ended early
       except (openai.APIError, StreamCut) as exc:
         failure = exc
-      wait = next(waits, None)
+      unreadable += isinstance(failure, Unreadable)
+      wait = next(waits, None) if unreadable < 2 else None
       if wait is None:
         trace("gave_up")
         raise failure
@@ -2657,6 +2671,7 @@ class Agent:
         self.use_responses(error)
         or self.use_max_tokens(error)
         or self.drop_effort(error)
+        or self.drop_reasoning(error)
         or self.shrink_output(error)
     )
 
@@ -2709,6 +2724,16 @@ class Agent:
     trace("effort_dropped", effort=self.effort.get("reasoning_effort"))
     self.effort = {}
     return True
+
+  def drop_reasoning(self, error: str) -> bool:
+    """Stops sending the model's earlier reasoning back once an endpoint
+    refuses that field of a message. Returns True when some was dropped."""
+    if "reasoning_content" not in error:
+      return False
+    dropped = [m.pop("reasoning_content") for m in self.messages if "reasoning_content" in m]
+    self.keep_reasoning = False
+    trace("reasoning_dropped", messages=len(dropped))
+    return bool(dropped)
 
   def shrink_output(self, error: str) -> bool:
     """Lowers `output_ceiling` when `error` indicates a smaller output limit.
@@ -2850,9 +2875,12 @@ class Agent:
     reply = Reply()
 
     async def read():
-      if self.responses:
-        await self.respond(reply, messages, tool_choice)
-        return
+      try:
+        await (self.respond(reply, messages, tool_choice) if self.responses else chat())
+      except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise Unreadable(f"the answer could not be read: {type(exc).__name__}: {exc}") from exc
+
+    async def chat():
       stream = await client.chat.completions.create(
           model=MODEL,
           messages=marked(messages),
@@ -2869,6 +2897,8 @@ class Agent:
           continue
         delta = chunk.choices[0].delta
         reply.finish = chunk.choices[0].finish_reason or reply.finish
+        if delta is None:  # Kaggle's gateway ends an answer with such a piece
+          continue
         reply.text += delta.content or ""
         reply.reasoning += (
             getattr(delta, "reasoning_content", None)
