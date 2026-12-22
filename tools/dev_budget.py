@@ -327,7 +327,18 @@ class Account:
       elif db.execute("select 1 from request where task = ? and state = 'pending'", (task,)).fetchone():
         raise Refused("requests_out", "a request is still out")
       sent = db.execute("select 1 from request where task = ? and state != 'not_sent'", (task,)).fetchone()
+      self.give_back(db, task)
       db.execute("update task set phase = ? where id = ?", ("closed" if sent else "new", task))
+
+  def give_back(self, db: sqlite3.Connection, task: str) -> None:
+    """The pool gets back what it had set aside for the judge's requests and they
+    did not cost. An amount that is not known counts in full."""
+    row = self.task(db, task)
+    needed = max(0, satang(self.held(db, task), self.head(db)["rate"]) - row["solver"] - row["judge"])
+    for move in db.execute("select * from move where task = ? order by rowid desc", (task,)).fetchall():
+      over = min(self.moved(db, task) - needed, move["satang"])
+      if over > 0:
+        db.execute("update move set satang = satang - ? where request = ?", (over, move["request"]))
 
   def grade(self, task: str, graded: bool) -> None:
     """Puts down whether a task that has ended was graded."""

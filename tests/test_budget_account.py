@@ -209,6 +209,40 @@ class PriceTest(AccountCase):
     account.outcome("j2", "unknown", note="cut")
     self.refused("task_budget_exhausted", account.reserve, RUBRIC, "judge", "j3", *tokens(300_000_000))
 
+  def test_the_pool_gets_back_what_a_judge_did_not_cost(self):
+    for cost, pool in ((1_500_000, 1_193), (199_999_500, 1_193), (225_000_000, 1_093), (300_000_000, 793), (None, 793)):
+      with self.subTest(cost=cost):
+        self.path = os.path.join(self.folder.name, f"back-{cost}.db")
+        account = self.account()
+        account.begin(RUBRIC)
+        self.spend(account, RUBRIC, "solver", "r1", 1_050_000_000)
+        account.end_solver(RUBRIC)
+        account.reserve(RUBRIC, "judge", "j1", *tokens(300_000_000))  # 12 baht, and the judge has 8
+        if cost:
+          prompt, completion = tokens(cost)
+          account.outcome("j1", "settled", {"prompt": prompt, "cached": 0, "completion": completion})
+        else:
+          account.outcome("j1", "unknown", note="cut")
+        self.assertEqual(account.report()["pool"], 793, "the judge may ask again with it")
+        for _ in range(2):
+          account.end(RUBRIC)
+          self.assertEqual(account.report()["pool"], pool)
+        again = Account.restore(self.path + ".copy", account.dump())
+        self.assertEqual((again.report()["pool"], again.report()["stopped"]), (pool, None))
+
+  def test_the_pool_gets_back_the_sum_of_several_calls(self):
+    account = self.account()
+    account.begin(RUBRIC)
+    self.spend(account, RUBRIC, "solver", "r1", 1_050_000_000)
+    account.end_solver(RUBRIC)
+    self.spend(account, RUBRIC, "judge", "j1", 225_000_000)  # 9 baht: 1 from the pool
+    account.reserve(RUBRIC, "judge", "j2", *tokens(150_000_000))  # 6 more
+    self.assertEqual(account.report()["pool"], 493)
+    account.outcome("j2", "settled", {"prompt": 0, "cached": 0, "completion": 20_000})  # 3 of them
+    account.end(RUBRIC)
+    self.assertEqual((account.report()["pool"], account.report()["tasks"][RUBRIC]["satang_limit"]), (793, 5_400))
+    self.assertEqual(account.report()["tasks"][RUBRIC]["satang_held"], 5_400)
+
   def test_the_pool_does_not_pay_for_what_is_unknown(self):
     account = self.account()
     account.begin(RUBRIC)
