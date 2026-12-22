@@ -6,12 +6,17 @@ writes some calls into its hidden reasoning, and they are dropped there. The
 request then offers no tools. The model writes the command as a fenced block in
 its answer, and sees earlier calls and results the same way. The harness keeps
 the conversation in its usual form and converts it for each request only.
+
+Without tools such an endpoint passes on gpt-oss's own markup as text, so a call
+written in that markup is read here as well:
+<|channel|>commentary to=tool code<|message|>{"name": ...}<|call|>
 """
 
 from __future__ import annotations
 
 import json
 import re
+import shlex
 from typing import Any
 
 SHELL = ("bash", "sh", "shell")
@@ -20,6 +25,18 @@ MAX_BLOCKS = 5  # blocks run from one answer; the model has not seen a result in
 _OPEN = re.compile(r"^( {0,3})(`{3,}|~{3,})[ \t]*([\w+-]*)([^`\n]*)$")
 _HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(?:(['\"])([^'\"\n]+)\1|\\?([A-Za-z_][\w.-]*))")
 _THINK = re.compile(r"^\s*<think>.*?(?:</think>|$)", re.S)
+# gpt-oss's markup (harmony): <|start|>role<|channel|>name to=recipient <|constrain|>type<|message|>text<|end|>
+_MARK = re.compile(r"<\|(start|channel|constrain|message|end|call|return)\|>")
+# the same where a server dropped the marks: commentary to=functions.bash json{"command": ...}
+_BARE_CALL = re.compile(r"(?:assistant)?(?:commentary|analysis)\s*to=([\w.\-]+)\s*(?:(?:json|code)\s*)?(?=\{)")
+# what follows these marks where they are the markup's, and not text about it
+_ROLE = re.compile(r"\s*(?:assistant|user|system|developer|tool|python|browser|functions?\.)")
+_CHANNEL = re.compile(r"\s*(?:analysis|commentary|final)\b")
+_FIRST = re.compile(r"\s*(?:assistant)?((?:analysis|commentary|final)\b[^{\n]*)")
+_LATEX_N = re.compile(r"\\n(?:abla|u|eq?|ot|i|onumber|ewline|ewcommand|oindent|ormalsize|olimits)\b")
+_PREFIX = re.compile(r"^(?:functions?|tools?|default_api)\.(?=.)", re.I)
+_SHELL_NAMES = SHELL + ("terminal", "exec", "execute", "cmd", "command", "container.exec", "container.run", "local_shell", "zsh")
+_PYTHON_NAMES = PYTHON + ("ipython", "jupyter", "code_interpreter")
 
 OFFER = """
 
@@ -41,7 +58,8 @@ put four backticks around the block. These tools take a block with JSON:
 
 {tools}
 
-Write one block per answer and wait for its output. An answer without a block ends the task."""
+Write one block per answer, in the answer itself and not in your reasoning, and wait for its output. An answer without \
+a block ends the task."""
 
 
 def offer(tools: list[dict[str, Any]]) -> str:
@@ -140,6 +158,207 @@ def _blocks(text: str) -> list[tuple[int, int, str, str, str, bool, str]]:
   return out
 
 
+def native(text: str) -> tuple[list[tuple[str, str, bool]], str]:
+  """Reads an answer in gpt-oss's own markup.
+
+  Returns the calls, each as (recipient, body, whether its end came through),
+  and the text for the reader. The hidden reasoning is in neither.
+  """
+  calls, shown, seen = _messages(text)
+  return (calls, shown) if seen else _bare_calls(text)
+
+
+def marked(text: str) -> bool:
+  """Whether an answer came in gpt-oss's own markup."""
+  return _messages(text)[2]
+
+
+def plain(text: str) -> str:
+  """An answer without gpt-oss's markup, its hidden reasoning and its calls."""
+  _, shown, seen = _messages(text)
+  return shown if seen else text
+
+
+def _messages(text: str) -> tuple[list[tuple[str, str, bool]], str, bool]:
+  """The calls and the shown text of the messages, and whether there are any.
+
+  A mark that cannot be one where it stands is text: a command may name them.
+  """
+  parts = _MARK.split(text or "")  # text, mark, text, mark, text ...
+  calls, shown, seen = [], [parts[0]], False
+  header, body = None, None  # of the message being read: what its header says, the pieces of its text
+  if re.fullmatch(r"\s*(?:assistant\s*)?", parts[0]):
+    header, shown = {}, []
+  elif parts[1:2] == ["message"] and (first := _FIRST.fullmatch(parts[0])):
+    header, shown = _header({}, "channel", first[1]), []  # its first marks were taken off
+
+  def close(ended=False):  # the message that ends here
+    if body is None or header.get("role", "assistant") != "assistant":
+      return  # a header alone, or a tool's answer that the model made up
+    said, to = "".join(body), header.get("to", "")
+    if to not in ("", "assistant", "user", "all") or header.get("called"):
+      calls.append((to, said, ended))
+    elif header.get("channel") != "analysis":
+      shown.append(said)
+
+  for i in range(1, len(parts), 2):
+    mark, piece, later = parts[i], parts[i + 1], parts[i + 2:i + 3]
+    if mark in ("start", "channel"):
+      odd = (mark == "channel" and header is not None and body is None and piece.strip()
+             and later[:1] in (["message"], ["constrain"]))  # a channel by another name
+      if real := bool((_ROLE if mark == "start" else _CHANNEL).match(piece) or odd):
+        if mark == "start" or header is None or body is not None:
+          close()
+          header, body = {}, None
+        _header(header, mark, piece)
+    elif mark == "constrain":
+      if real := bool(header) and body is None:
+        _header(header, mark, piece)
+    elif mark == "message":
+      if real := header is not None and body is None:
+        body = [piece]
+    else:  # nothing but the next message follows an end; a command's own mark is followed by the rest of it
+      blank = re.fullmatch(r"\s*(?:assistant\s*)?", piece) is not None
+      if body is None:
+        real = blank and (seen or not later)  # one mark too many, or all that is left of the markup
+      elif real := blank and (not later or later[0] in ("start", "channel") or not header.get("to")):
+        header["called"] = mark == "call"
+        close(ended=True)
+        header, body = {}, None
+    seen = seen or real
+    if not real:
+      (shown if body is None else body).append(f"<|{mark}|>{piece}")
+  close()
+  return calls, "\n\n".join(part.strip() for part in shown if part.strip()), seen
+
+
+def _header(header: dict[str, Any], mark: str, piece: str) -> dict[str, Any]:
+  """Adds what a piece of a header says: the role, the channel, the recipient."""
+  if to := re.search(r"\bto=([^\s<]+)", piece):
+    header["to"] = to[1]
+  if mark in ("start", "channel"):
+    header["role" if mark == "start" else mark] = piece.split()[0]
+  return header
+
+
+def _value(text: str, at: int = 0) -> tuple[Any, int]:
+  """The JSON value at `at` and where it ends. Raises ValueError when there is none."""
+  try:
+    return json.JSONDecoder(strict=False).raw_decode(text, at)
+  except RecursionError:
+    raise ValueError("it is nested too deeply") from None
+
+
+def _bare_calls(text: str) -> tuple[list[tuple[str, str, bool]], str]:
+  """The same for an answer whose marks were taken off on the way."""
+  calls, rest, at = [], [], 0
+  for m in _BARE_CALL.finditer(text):
+    if m.start() < at:
+      continue
+    try:
+      _, end = _value(text, m.end())
+    except ValueError:
+      continue
+    calls.append((m[1], text[m.end():end], True))
+    rest.append(text[at:m.start()])
+    at = end
+  return calls, "".join(rest + [text[at:]]).strip() if calls else text
+
+
+def _values(text: str) -> list[Any]:
+  """The JSON values in the body of a call: one, or several behind each other."""
+  # A shell's \$ or a pattern's \d whose backslash was not doubled for JSON. Not where the body holds
+  # what may be another one (\b, \t, \nabla), nor for \', which could be meant either way.
+  single = re.findall(r"\\(.)", text, re.S)
+  if set(single) - set("\"\\/bfnrtu'") and not set(single) & set("bfrt") and not _LATEX_N.search(text):
+    text = re.sub(r"\\(?:([\"\\/nu'])|)", lambda m: m[0] if m[1] else r"\\", text)
+  out, at = [], 0
+  while at < len(text) and text[at] in "{[":
+    value, at = _value(text, at)
+    value = value.get("tool_uses", value) if isinstance(value, dict) else value
+    several = isinstance(value, list) and value and all(isinstance(v, dict) for v in value)
+    out += value if several else [value]
+    at = re.compile(r"[\s,;]*").match(text, at).end()
+  if re.search(r"\{\s*\"", text[at:]):
+    raise ValueError("there is more behind the first call")
+  return out
+
+
+def _shell(value: Any) -> dict[str, Any] | None:
+  """The arguments of the bash tool from what models give a shell."""
+  extra = value if isinstance(value, dict) else {}
+  for key in ("command", "cmd", "commands", "script", "code", "input"):
+    if isinstance(value, dict) and value.get(key):
+      value = value[key]
+      if key == "commands" and isinstance(value, list) and all(isinstance(v, str) for v in value):
+        value = "\n".join(value)
+  if isinstance(value, list) and value and all(isinstance(v, str) for v in value):
+    lead = value[0].rsplit("/", 1)[-1]
+    value = value[-1] if lead in SHELL and len(value) > 2 and re.fullmatch(r"-\w*c", value[-2]) else shlex.join(value)
+  if not isinstance(value, str) or not value.strip():
+    return None
+  if isinstance(extra.get("workdir"), str) and extra["workdir"]:
+    value = f"cd {shlex.quote(extra['workdir'])} && {{ {value}\n}}"
+  out: dict[str, Any] = {"command": value}
+  wait = next((extra[k] for k in ("timeout_sec", "timeout", "timeout_ms") if type(extra.get(k)) in (int, float)), 0)
+  if 0 < wait < 1e9:
+    out["timeout_sec"] = max(1, int(wait / 1000 if wait > 3600 else wait))  # some give milliseconds
+  return out
+
+
+def _python(code: str) -> dict[str, Any]:
+  return {"command": f"python3 - <<'FORGE_PYTHON'\n{code}\nFORGE_PYTHON"}
+
+
+def _native_calls(to: str, body: str, names: set[str], hint: str = "") -> list[tuple[str, dict[str, Any], str]]:
+  """What a call in gpt-oss's markup asks for: tools with their arguments, and
+  an error for the model where nothing can be run."""
+  text = re.sub(r"\A\s*```\w*\n|\n```\s*\Z", "", body).strip()
+  if not re.match(r"[{\[]\s*[\"{\[\]}]", text):  # plain code
+    return [_native_call(to, None, text, names)]
+  try:
+    return [_native_call(to, value, "", names) for value in _values(text)]
+  except ValueError as exc:
+    return [(_PREFIX.sub("", to), {}, f"error: nothing was run: the call is not valid JSON ({exc}). Send it again.{hint}")]
+
+
+def _native_call(to: str, value: Any, code: str, names: set[str]) -> tuple[str, dict[str, Any], str]:
+  """One call: `value` is its JSON, or None when the body is plain `code`."""
+  name = _PREFIX.sub("", to)
+  for _ in range(3):  # {"name": "bash", "arguments": {...}}, however deep
+    inner = value.get("name") or value.get("tool") or value.get("recipient_name") if isinstance(value, dict) else None
+    key = next((k for k in ("arguments", "args", "parameters", "input") if isinstance(value, dict) and k in value), "")
+    if not isinstance(inner, str) or name in names and not key:
+      break
+    name = _PREFIX.sub("", inner)
+    value = value[key] if key else {k: v for k, v in value.items() if v is not inner}
+    if isinstance(value, str) and value.strip()[:1] == "{":
+      try:
+        value, _ = _value(value.strip())
+      except ValueError as exc:
+        return name, {}, f"error: nothing was run: the arguments are not valid JSON ({exc}); send the call again"
+  low, given = name.lower(), value if isinstance(value, dict) else {}
+  if low in _SHELL_NAMES:
+    args = _shell(value if value is not None else code)
+    return ("bash", args, "") if args else (name, given, "error: nothing was run: the call holds no command")
+  if low in _PYTHON_NAMES and name not in names:
+    code = next((given[k] for k in ("code", "script", "input", "source") if isinstance(given.get(k), str)),
+                value if isinstance(value, str) else code)
+    return ("bash", _python(code), "") if code.strip() else (name, given, "error: nothing was run: the call holds no code")
+  if name in names:
+    if isinstance(value, dict) or value is None and not code:
+      return name, given, ""
+    return name, {}, "error: nothing was run: the arguments must be a JSON object; send the call again"
+  if given.get("command") or given.get("cmd"):  # an unknown name: the arguments say what it is
+    if args := _shell(given):
+      return "bash", args, ""
+  reads = re.search(r"open|read|view|cat|file|^(?:tool|function|call|code|json|)s?$", low)
+  for tool, keys in (("edit_file", {"path", "old_text", "new_text"}), ("write_file", {"path", "content"}), ("read_file", {"path"})):
+    if keys <= set(given) and tool in names and (tool != "read_file" or reads and given["path"]):
+      return tool, {k: given[k] for k in keys}, ""
+  return name, given, f"error: nothing was run: there is no tool named {name!r} here; use one of " + ", ".join(sorted(names))
+
+
 def _json_call(body: str, names: set[str]) -> tuple[str, dict[str, Any]] | None:
   """The tool and arguments a JSON body names, or None. Raises ValueError when it is not JSON."""
   value = json.loads(body, strict=False)
@@ -152,28 +371,39 @@ def _json_call(body: str, names: set[str]) -> tuple[str, dict[str, Any]] | None:
   return (name, args) if name in names and isinstance(args, dict) else None
 
 
-def take_calls(text: str, names: set[str], cut: bool = False) -> tuple[str, list[dict[str, Any]]]:
-  """The calls an answer writes as blocks, in order, and the text around them.
+def take_calls(text: str, names: set[str], cut: bool = False, blocks: bool = True) -> tuple[str, list[dict[str, Any]]]:
+  """The calls an answer writes as blocks or in gpt-oss's markup, in order, and
+  the text around them.
 
   Args:
     text: The answer.
     names: The tools there are.
     cut: The answer hit the output limit: an open block is not run.
+    blocks: Whether blocks are calls, and not only gpt-oss's markup.
 
   Returns:
     The rest of the text and the calls, each with a name and its arguments as
     JSON, or with an `error` for the model instead of being run.
   """
   text, calls, spans = _THINK.sub("", text.replace("\r\n", "\n"), count=1), [], []
-  blocks = _blocks(text)
-  shell = any(b[2] in SHELL + ("tool",) for b in blocks)
+  own, text = native(text)
+  # a block beside such a call only shows what the call does
+  fenced = _blocks(text) if blocks and not own else []
+  shell = any(b[2] in SHELL + ("tool",) for b in fenced)
   stopped = False
 
   def add(span, name, args=None, error=""):
     spans.append(span)
     calls.append({"name": name, "arguments": json.dumps(args or {}, ensure_ascii=False), **({"error": error} if error else {})})
 
-  for start, end, language, info, body, closed, lacks in blocks:
+  for to, body, ended in own:
+    if cut and not ended:
+      add((0, 0), "tool", error="error: the call was cut off at the output limit, so nothing was run. Write long files in parts")
+      continue
+    for name, args, error in _native_calls(to, body, names, " A ```bash block needs no escapes." if blocks else ""):
+      # an endpoint takes no other name back in the conversation
+      add((0, 0), re.sub(r"[^\w-]", "_", name, flags=re.A)[:64] or "tool", args, error)
+  for start, end, language, info, body, closed, lacks in fenced:
     span = (start, end)
     if language not in SHELL + PYTHON + ("tool", "json") or not body.strip():
       continue
@@ -193,11 +423,11 @@ def take_calls(text: str, names: set[str], cut: bool = False) -> tuple[str, list
       add(span, "bash", error="error: a python block beside a bash block is not run. Run it in a bash block"
                               " (python3 - <<'EOF')")
     elif language in PYTHON:
-      add(span, "bash", {"command": f"python3 - <<'FORGE_PYTHON'\n{body}\nFORGE_PYTHON"})
+      add(span, "bash", _python(body))
     elif language in ("tool", "json"):
       try:
         call = _json_call(body, names)
-      except ValueError as exc:
+      except (ValueError, RecursionError) as exc:
         if language == "tool":
           add(span, "tool", error=f"error: the block is not valid JSON ({exc}); send it again")
         continue
@@ -205,12 +435,12 @@ def take_calls(text: str, names: set[str], cut: bool = False) -> tuple[str, list
         add(span, *call)
       elif language == "tool":
         add(span, "tool", error="error: the block names no tool there is; use one of " + ", ".join(sorted(names)))
-  if not calls and text.lstrip().startswith("{"):
+  if blocks and not calls and text.lstrip().startswith("{"):
     try:  # the bare JSON of a call
       call = _json_call(text, names)
       if call:
         add((0, len(text)), *call)
-    except ValueError:
+    except (ValueError, RecursionError):
       pass
   if len(calls) > MAX_BLOCKS:
     for call in calls[MAX_BLOCKS:]:

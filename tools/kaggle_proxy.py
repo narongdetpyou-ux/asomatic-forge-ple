@@ -720,19 +720,27 @@ def watch(client, upstream, finished, gone):
 
 def rehearse(body, n):
   """The mock's answers: write a marked placeholder where the task names a path
-  the harness listed, then answer. No model is called."""
+  the harness listed, then answer. No model is called.
+
+  Without tools in the request the call comes as Kaggle passed it on in the live
+  run of 22 Dec 2026: gpt-oss's own markup as the text of the answer.
+  """
   del n
-  if body.get("tools") and not any(m.get("role") == "tool" for m in body["messages"]):
-    listed = re.search(r"asks? you to produce: (.+?)\. Confirm", " ".join(
-        str(m.get("content")) for m in body["messages"]), re.S)
+  said = [str(m.get("content")) for m in body["messages"] if m.get("role") != "system"]
+  if not any(m.get("role") == "tool" for m in body["messages"]) and not any("[output of " in text for text in said):
+    listed = re.search(r"asks? you to produce: (.+?)\. Confirm", " ".join(said), re.S)
     paths = [p.strip() for p in listed[1].split(",")] if listed else []
-    command = "; ".join(["pwd"] + [
+    arguments = {"command": "; ".join(["pwd"] + [
         f"mkdir -p \"$(dirname '{p}')\" && {{ [ -e '{p}' ] || echo 'MOCK rehearsal: no model wrote this' > '{p}'; }}"
-        for p in paths if "'" not in p])
-    message = {"role": "assistant", "content": None, "tool_calls": [{
-        "id": "call_mock_1", "type": "function",
-        "function": {"name": "bash", "arguments": json.dumps({"command": command})}}]}
-    finish = "tool_calls"
+        for p in paths if "'" not in p])}
+    if body.get("tools"):
+      message, finish = {"role": "assistant", "content": None, "tool_calls": [{
+          "id": "call_mock_1", "type": "function",
+          "function": {"name": "bash", "arguments": json.dumps(arguments)}}]}, "tool_calls"
+    else:
+      message, finish = {"role": "assistant", "content": (
+          "<|start|>assistant<|channel|>commentary to=tool code<|message|>"
+          + json.dumps({"name": "bash", "arguments": arguments}) + "\n<|call|>")}, "stop"
   else:
     message, finish = {"role": "assistant", "content": "MOCK rehearsal answer: no model was called."}, "stop"
   answer = {"id": "mock", "created": 0, "model": UPSTREAM_MODEL,

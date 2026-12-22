@@ -8,7 +8,7 @@ This is the primary competition repository for Physical-Engineering’s Last Exa
 
 Rebuilt in December 2026 on the official [`custom-openai`](https://github.com/google-research/ple/tree/main/sample_submissions/custom-openai) sample (streaming, deadline-aware retries, compaction, `mcp_find`/`mcp_call`). Plan: `designs/build_plan_v2.md` in the project library.
 
-- `serve.py` starts the server; `harness.py` is the agent loop; `forge.py` holds the parts that never call a model; `text_tools.py` writes tool calls as text for endpoints that lose them.
+- `serve.py` starts the server; `harness.py` is the agent loop; `forge.py` holds the parts that never call a model; `text_tools.py` writes tool calls as text for endpoints that lose them (`TOOL_FORM=text` does so from the first request) and reads calls that arrive in gpt-oss's own markup.
 - **One agent, one clock.** Phases Scope → Gather → Basis → Compute → Check → Issue share the task's time. Gates at 0.06T (deliverables registered), 0.30T (real draft of every deliverable), 0.50T (rescue), 0.65T (check) and 0.88T (issue).
 - **Ledger.** The model records deliverables, requirements, facts, input digests and text drafts with `ledger_update`. The ledger is re-injected after compaction and used to finish.
 - **Checker.** `check_deliverables` reads each deliverable and flags missing, empty, invalid zip/Office/PDF/JSON, placeholder text, or a copy of an input.

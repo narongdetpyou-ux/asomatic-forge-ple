@@ -150,7 +150,13 @@ RETRY_WAITS = (5, 15, 30, 60, 120)
 # How answers are asked for: name, as one piece rather than a stream, with the
 # tools as text. The next form is tried when answers arrive empty (Agent.blank).
 FORMS = (("stream", False, False), ("whole", True, False), ("text", False, True), ("text, whole", True, True))
+# The form to begin with, for an endpoint known to lose calls: a name from FORMS.
+FORM_FIRST = next((i for i, f in enumerate(FORMS) if f[0] == os.environ.get("TOOL_FORM")), 0)
 BLANKS_MAX = 8  # empty answers in a row before the run ends without the model
+UNFINISHED_MAX = 8  # answers sent back in a run because files that the task names are not there
+UNFINISHED_NOTE = ("[harness] You stopped, but these files are missing or empty: {paths}. About {minutes} minutes are left. Go"
+                   " on with the next step now: read what you still need, then write each file. If the task does not ask for"
+                   " one of them, or it cannot be made, say so in your summary. Answer without a call only when you are done.")
 BLANK_NOTE = ("[harness] Your last answer arrived empty: neither text nor a tool call came through. If it was a tool call,"
               " make it again. If the task is done, answer with your summary of the deliverables.")
 BLANK_LONG_NOTE = ("[harness] Your last answer reached the output limit while you were still thinking, so nothing came"
@@ -987,7 +993,7 @@ def unique_name(name: str, taken: Any) -> str:
 
 
 def visible(text: str) -> str:
-  """Strips `<think>...</think>` reasoning blocks from `text`.
+  """Strips `<think>...</think>` reasoning blocks and gpt-oss's markup from `text`.
 
   Args:
     text: Assistant response content string.
@@ -995,7 +1001,7 @@ def visible(text: str) -> str:
   Returns:
     The trimmed response text with inline `<think>` blocks removed.
   """
-  return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
+  return text_tools.plain(re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S)).strip()
 
 
 def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
@@ -1279,6 +1285,7 @@ class Reply:
     )
     self.extra = {}  # fields beyond DELTA_FIELDS, sent back with the message
     self.written = ""  # the text with its blocks, when calls were taken from it
+    self.marked = False  # it came in gpt-oss's own markup
     self._by_index, self._by_id, self._last = {}, {}, None
 
   def add_call(self, part: Any) -> None:
@@ -1524,11 +1531,14 @@ class Agent:
     self.prefix: dict[str, str] = {}  # deliverable -> its copy from before a fix round
     self.writer_task: asyncio.Future | None = None
     self.budget_stop = ""  # why no more model calls can be made (HTTP 402)
-    self.form = 0  # how answers are asked for: an index into FORMS
+    self.form = 0 if self.responses else FORM_FIRST  # how answers are asked for: an index into FORMS
     self.blanks = 0  # empty answers in a row
     self.recent: list[bool] = []  # which answers in this form were empty
     self.blocks: list[tuple[str, str]] = []  # what the last answer ran as text
     self.repeats = 0  # how often in a row it was the same
+    self.stops = 0  # answers sent back because files were not there
+    self.idle_stops = 0  # those in a row without a call in between
+    self.stop_text = ""  # the answer sent back last
     self.busy = 0  # the agent's commands in flight; a writer waits for none
     self.idle = asyncio.Event()
     self.idle.set()
@@ -1651,11 +1661,12 @@ class Agent:
               ),
           })
           continue
-        if self.recent[-1]:
-          note = await self.blank(reply)
-          if note:
-            self.messages.append({"role": "user", "content": note})
-            continue
+        empty = self.recent[-1]
+        note = await (self.blank(reply) if empty else self.unfinished(text))
+        if note:
+          head = head if empty else ""
+          self.messages.append({"role": "user", "content": note})
+          continue
         if text and await self.review():
           head, self.blanks, self.recent = "", 0, []
           continue
@@ -1664,7 +1675,7 @@ class Agent:
           return await self.finish("The model's answers arrive empty.",
                                    answered=bool(self.session.final_message) and not self.review_answer)
         return await self.finish("The model answered.", answered=True)
-      head = ""
+      head, self.idle_stops = "", 0
       for call, args in zip(reply.calls.values(), arguments):
         forge.stop_if_cancelled(self.session)
         if late and time.monotonic() >= self.tools_until:
@@ -1727,6 +1738,31 @@ class Agent:
       self.next_form()
       await self.session.log(f"answers arrive empty: asking in the form {FORMS[self.form][0]!r}")
     return BLANK_TEXT_NOTE if FORMS[self.form][2] else BLANK_NOTE
+
+  async def unfinished(self, text: str) -> str:
+    """When the model stops early while files that the task names are not there:
+    the message that sends it back to work, or "" when its answer may stand."""
+    if self.idle_stops and text not in self.stop_text:
+      # it did nothing since, so what it said before still holds as well
+      text += "" if self.stop_text in text else "\n\n" + self.stop_text
+      self.session.final_message = text
+    elif self.idle_stops:
+      self.session.final_message = self.stop_text
+    left = self.session.time_left()
+    if (self.stops >= UNFINISHED_MAX or self.idle_stops >= 2 or self.budget_stop or not self.ledger.deliverables
+        or left is not None and left < REVIEW_FIX_MIN_SEC + self.margin()):
+      return ""
+    report = await self.checked("stop")
+    gone = [p for p, v in report.items() if v and v[0] in ("missing", "empty")]
+    guessed = [p for p in gone if self.ledger.deliverables[p].source in ("bare", "path")]
+    if guessed:  # a name without its folder: it may be saved elsewhere, rightly
+      there = await self.named(guessed)
+      gone = [p for p in gone if p not in guessed or posixpath.basename(p) not in there]
+    if not gone:
+      return ""
+    self.stops, self.idle_stops, self.stop_text = self.stops + 1, self.idle_stops + 1, self.session.final_message or ""
+    trace("unfinished", n=self.stops, idle=self.idle_stops, paths=gone)
+    return UNFINISHED_NOTE.format(paths=", ".join(gone), minutes="many" if left is None else max(1, int(left // 60)))
 
   async def in_order(self, at: str) -> bool:
     """Whether there are registered deliverables and none has a problem."""
@@ -2123,6 +2159,7 @@ class Agent:
       await report(MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached)
     choice = response.choices[0] if response.choices else None
     text = (getattr(choice.message, "content", None) or "") if choice else ""
+    text = text_tools.plain(text) or text  # also what it wraps as a call
     trace("call", reviewer=True, dur_s=round(time.monotonic() - began, 2),
           prompt_tokens=getattr(usage, "prompt_tokens", None),
           completion_tokens=getattr(usage, "completion_tokens", None), cached_tokens=cached,
@@ -2251,17 +2288,21 @@ class Agent:
     bare = [p for p, d in self.ledger.deliverables.items() if d.source == "bare"]
     if bare:
       # the same name anywhere in the work folder at the start: an input
-      q = shlex.quote
-      names = " -o ".join("-name " + q(re.sub(r"([*?\[\\])", r"\\\1", posixpath.basename(p))) for p in bare)
-      result = await forge.run(self.session, f"find {q(self.session.workdir)} -maxdepth 4 \\( {names} \\)"
-                               " -print 2>/dev/null | head -100", 15)
-      seen = {posixpath.basename(x.strip()) for x in ((result or {}).get("output") or "").splitlines()}
+      seen = await self.named(bare)
       for path in bare:
         if posixpath.basename(path) in seen:
           del self.ledger.deliverables[path]
           trace("bare_dropped", path=path, exists=True, elsewhere=True)
     trace("recorder", stat_ok=self.ledger.stat_ok,
           deliverables={p: d.state for p, d in self.ledger.deliverables.items()})
+
+  async def named(self, paths: list[str]) -> set[str]:
+    """Which of these file names there are anywhere in the work folder."""
+    q = shlex.quote
+    names = " -o ".join("-name " + q(re.sub(r"([*?\[\\])", r"\\\1", posixpath.basename(p))) for p in paths)
+    result = await forge.run(self.session, f"find {q(self.session.workdir)} -maxdepth 4 \\( {names} \\)"
+                             " -print 2>/dev/null | head -100", 15)
+    return {posixpath.basename(x.strip()) for x in ((result or {}).get("output") or "").splitlines()}
 
   def seen_trace(self, path: str, by: str, record: dict[str, Any]) -> None:
     share = round(self.elapsed() / self.total_time, 3) if self.total_time else None
@@ -2408,6 +2449,7 @@ class Agent:
       await report(MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached)
     choice = response.choices[0] if response.choices else None
     text = (getattr(choice.message, "content", None) or "") if choice else ""
+    text = text_tools.plain(text) or text
     trace("call", writer=True, dur_s=round(time.monotonic() - began, 2),
           prompt_tokens=getattr(usage, "prompt_tokens", None),
           completion_tokens=getattr(usage, "completion_tokens", None), cached_tokens=cached,
@@ -2662,6 +2704,7 @@ class Agent:
               completion_tokens=getattr(usage, "completion_tokens", None),
               cached_tokens=getattr(details, "cached_tokens", None),
               finish=reply.finish, wrap_up=tool_choice == "none", **({"form": FORMS[self.form][0]} if self.form else {}),
+              **({"markup": True} if reply.marked else {}),
               content=clipped(reply.text or ""),
               tool_calls=[{"name": c.get("name"), "args": clipped(c.get("arguments") or "", 400)}
                           for c in reply.calls.values()])
@@ -3036,12 +3079,14 @@ class Agent:
       ):
         raise
       raise StreamBadRequest(said["message"]) from exc
-    if as_text and tool_choice != "none":
+    reply.marked = text_tools.marked(reply.text)
+    if tool_choice != "none" and (as_text or reply.marked and not reply.calls):
       rest, calls = text_tools.take_calls(
-          reply.text, {t["function"]["name"] for t in self.tools}, cut=reply.finish == "length")
+          reply.text, {t["function"]["name"] for t in self.tools}, cut=reply.finish == "length", blocks=as_text)
       if calls:
-        reply.written, reply.text = reply.text, rest
+        reply.written, reply.text = text_tools.plain(reply.text), rest
         reply.calls = {n: {"id": "", "extra": {}, "function_extra": {}, **call} for n, call in enumerate(calls)}
+    reply.text = text_tools.plain(reply.text)  # the markup never goes back to the model
     for n, call in reply.calls.items():
       call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
       # some open models leak chat-template tokens into it
