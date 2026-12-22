@@ -194,6 +194,22 @@ def read_usage(usage):
   return {"prompt": p, "cached": c, "completion": o, "reasoning": r}
 
 
+def stated_cost(usage):
+  """What an answer says it cost, in nano-USD, or None. It is Kaggle's figure for
+  one request, not what the quota lost, so a run's cost stays NOT EVALUATED."""
+  cost = usage.get("cost") if isinstance(usage, dict) else None
+  try:
+    parts = [decimal.Decimal(str(cost[f"{k}_tokens_cost_nanodollars"])) for k in ("input", "output")]
+  except (KeyError, TypeError, decimal.InvalidOperation):
+    return None
+  return int(sum(parts)) if all(p.is_finite() and p >= 0 for p in parts) else None
+
+
+def speaks(part):
+  """Whether a delta or a message holds text or a tool call, not only hidden thinking."""
+  return isinstance(part, dict) and bool(part.get("content") or part.get("tool_calls"))
+
+
 class Ledger:
   """One task's requests in an append-only file.
 
@@ -320,9 +336,10 @@ def summarize(path):
     end = closed.get(rid, {"state": "unknown", "usage": None})
     role = roles.setdefault(row["role"], {
         "requests": 0, "states": {}, "prompt": 0, "cached": 0, "completion": 0, "reasoning": 0,
-        "without_usage": 0, "tokens_kept_aside": 0})
+        "without_usage": 0, "tokens_kept_aside": 0, "empty_answers": 0})
     role["requests"] += 1
     role["states"][end["state"]] = role["states"].get(end["state"], 0) + 1
+    role["empty_answers"] += end.get("empty") is True
     if end["usage"]:
       for k, v in end["usage"].items():
         role[k] += v
@@ -382,6 +399,7 @@ class Meter:
   def __init__(self):
     self.usage, self.finished, self.done = None, False, False
     self.failed, self.bad = False, None  # an error in the stream: Kaggle's, or the request's
+    self.empty = True  # until a piece holds text or a tool call
     self.shapes = {}  # how many pieces had which fields, for a harness that fails on one
 
   def line(self, line):
@@ -409,8 +427,9 @@ class Meter:
     # the last usage is the request's total: earlier ones are running counts
     self.usage = event.get("usage") or self.usage
     for choice in event.get("choices") or []:
-      if isinstance(choice, dict) and choice.get("finish_reason"):
-        self.finished = True
+      if isinstance(choice, dict):
+        self.finished = self.finished or bool(choice.get("finish_reason"))
+        self.empty = self.empty and not speaks(choice.get("delta"))
     return line
 
 
@@ -582,7 +601,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 note="an error in the stream" if meter.failed else "no finish reason")
           self.close_connection = True  # the harness sees a cut stream, not an answer
           return None
-        close("answered", read_usage(meter.usage), http=200, stream="native", shapes=meter.shapes)
+        close("answered", read_usage(meter.usage), http=200, stream="native", empty=meter.empty,
+              cost_nano=stated_cost(meter.usage), shapes=meter.shapes)
         self.end_stream(b"data: [DONE]\n\n")
         return None
       data = resp.read(MAX_ANSWER + 1)
@@ -590,14 +610,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
       if len(data) > MAX_ANSWER or not answer.get("choices"):
         raise ValueError("no answer in it")
       usage = read_usage(answer.get("usage"))
+      info = {"http": 200, "empty": not any(speaks(c.get("message")) for c in answer["choices"]),
+              "cost_nano": stated_cost(answer.get("usage")), "shapes": {shape(answer): 1}}
       if stream:  # Kaggle did not stream: the harness gets the whole answer as one event
         data = as_events(answer) + b"data: [DONE]\n\n"
-        close("answered", usage, http=200, stream="whole")
+        close("answered", usage, stream="whole", **info)
         self.start_stream()
         started = True
         self.end_stream(data)
       else:
-        close("answered", usage, http=200, stream="none")
+        close("answered", usage, stream="none", **info)
         self.answer(200, answer)
     except Exception as exc:  # pylint: disable=broad-except
       # Kaggle's failure, unless the harness has left; a no-op when the outcome

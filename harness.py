@@ -44,6 +44,7 @@ from typing import Any
 import openai
 import forge
 import taskbridge
+import text_tools
 
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
@@ -146,6 +147,17 @@ for .xlsx one table row per line with cells separated by |: the harness converts
 <the script>
 === END SCRIPT ==="""
 RETRY_WAITS = (5, 15, 30, 60, 120)
+# How answers are asked for: name, as one piece rather than a stream, with the
+# tools as text. The next form is tried when answers arrive empty (Agent.blank).
+FORMS = (("stream", False, False), ("whole", True, False), ("text", False, True), ("text, whole", True, True))
+BLANKS_MAX = 8  # empty answers in a row before the run ends without the model
+BLANK_NOTE = ("[harness] Your last answer arrived empty: neither text nor a tool call came through. If it was a tool call,"
+              " make it again. If the task is done, answer with your summary of the deliverables.")
+BLANK_LONG_NOTE = ("[harness] Your last answer reached the output limit while you were still thinking, so nothing came"
+                   " through. Think less and take one small step: make one tool call now.")
+BLANK_TEXT_NOTE = ("[harness] Your last answer arrived empty: this connection loses tool calls. From now on write each command"
+                   " in your answer as a ```bash block, as the system message says at its end. Go on with the task where you"
+                   " were. When it is done, answer with your summary of the deliverables and no block.")
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -937,6 +949,8 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
   def reject(constant):
     raise ValueError(f"{constant} is not valid JSON")
 
+  if call.get("error"):  # a call written as text that cannot be run
+    return call["error"]
   try:
     args = json.loads(call["arguments"] or "{}", parse_constant=reject)
     if not isinstance(args, dict):
@@ -1264,6 +1278,7 @@ class Reply:
         None,
     )
     self.extra = {}  # fields beyond DELTA_FIELDS, sent back with the message
+    self.written = ""  # the text with its blocks, when calls were taken from it
     self._by_index, self._by_id, self._last = {}, {}, None
 
   def add_call(self, part: Any) -> None:
@@ -1509,6 +1524,11 @@ class Agent:
     self.prefix: dict[str, str] = {}  # deliverable -> its copy from before a fix round
     self.writer_task: asyncio.Future | None = None
     self.budget_stop = ""  # why no more model calls can be made (HTTP 402)
+    self.form = 0  # how answers are asked for: an index into FORMS
+    self.blanks = 0  # empty answers in a row
+    self.recent: list[bool] = []  # which answers in this form were empty
+    self.blocks: list[tuple[str, str]] = []  # what the last answer ran as text
+    self.repeats = 0  # how often in a row it was the same
     self.busy = 0  # the agent's commands in flight; a writer waits for none
     self.idle = asyncio.Event()
     self.idle.set()
@@ -1566,8 +1586,7 @@ class Agent:
 
   async def loop(self) -> str:
     """The tool-calling loop. Returns the final answer."""
-    # head: the text of an answer cut off at the output limit
-    nudges, head = 0, ""
+    head = ""  # the text of an answer cut off at the output limit
     while True:
       forge.stop_if_cancelled(self.session)
       to_cut, to_grace = self.lines()
@@ -1600,6 +1619,8 @@ class Agent:
       late = to_cut is not None and time.monotonic() >= asked + to_cut
       if late:
         self.late_tools(time.monotonic() - asked - to_cut, reply)
+      if FORMS[self.form][2] and reply.calls and await self.repeated(reply):
+        reply.calls, reply.text = {}, reply.written
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
@@ -1612,13 +1633,15 @@ class Agent:
       if text:
         self.session.final_message = text
         self.ledger.note_text(text)
+      self.recent.append(not reply.calls and not visible(reply.text))
+      if not self.recent[-1]:
+        self.blanks = 0
       if not reply.calls:
         if late:
           return await self.finish("Time is almost up.", answered=bool(visible(reply.text)))
         if visible(reply.text) and reply.finish == "length":
-          # cut off at the output limit: ask for the rest, and reset the
-          # empty-turn count
-          nudges, head = 0, head + reply.text
+          # cut off at the output limit: ask for the rest
+          head += reply.text
           self.messages.append({
               "role": "user",
               "content": (
@@ -1628,21 +1651,20 @@ class Agent:
               ),
           })
           continue
-        if visible(reply.text) or nudges >= 2:
-          if text and await self.review():
-            nudges, head = 0, ""
+        if self.recent[-1]:
+          note = await self.blank(reply)
+          if note:
+            self.messages.append({"role": "user", "content": note})
             continue
-          return await self.finish("The model answered.", answered=True)
-        nudges += 1  # only consecutive empty turns end the run
-        self.messages.append({
-            "role": "user",
-            "content": (
-                "Continue the task; when it is done, answer with "
-                "your summary of the deliverables."
-            ),
-        })
-        continue
-      nudges, head = 0, ""
+        if text and await self.review():
+          head, self.blanks, self.recent = "", 0, []
+          continue
+        if self.recent[-1]:
+          # its last words stand; after a fix round finish() takes the summary from before it
+          return await self.finish("The model's answers arrive empty.",
+                                   answered=bool(self.session.final_message) and not self.review_answer)
+        return await self.finish("The model answered.", answered=True)
+      head = ""
       for call, args in zip(reply.calls.values(), arguments):
         forge.stop_if_cancelled(self.session)
         if late and time.monotonic() >= self.tools_until:
@@ -1679,6 +1701,54 @@ class Agent:
       self.send_user_notes()
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+
+  async def blank(self, reply: Reply) -> str:
+    """After an answer with neither text nor a call: the message that asks again,
+    or "" when the run may end.
+
+    The model may be done. More often its call was lost on the way: some
+    endpoints drop a call that gpt-oss writes into its hidden reasoning. So the
+    form of the request changes step by step (FORMS): the same again, then not
+    streamed, then with the tools as text in the answer, which nothing drops.
+    """
+    self.blanks += 1
+    tokens = getattr(reply.usage, "completion_tokens", None)
+    trace("blank", n=self.blanks, form=FORMS[self.form][0], finish=reply.finish, completion_tokens=tokens)
+    # Once nothing can drop a call any more, and the files are in order, it is done.
+    if (self.blanks > BLANKS_MAX or self.blanks > 2 and (FORMS[self.form][2] or self.responses)
+        and await self.in_order("blank")):
+      return ""
+    if not tokens:  # the model wrote nothing: give the endpoint a moment
+      to_cut, _ = self.lines()
+      await self.pause(max(0.0, min(30, 2 ** self.blanks, 30 if to_cut is None else to_cut - 5)))
+    if reply.finish == "length":
+      return BLANK_LONG_NOTE
+    if (self.blanks % 2 == 0 or sum(self.recent[-8:]) >= 3) and not self.responses:
+      self.next_form()
+      await self.session.log(f"answers arrive empty: asking in the form {FORMS[self.form][0]!r}")
+    return BLANK_TEXT_NOTE if FORMS[self.form][2] else BLANK_NOTE
+
+  async def in_order(self, at: str) -> bool:
+    """Whether there are registered deliverables and none has a problem."""
+    report = await self.checked(at)
+    return bool(report) and not any(report.values())
+
+  async def repeated(self, reply: Reply) -> bool:
+    """Whether an answer with blocks is the final one: a summary that shows a
+    command comes back the same each time the harness runs that command."""
+    blocks = [(c["name"], c["arguments"]) for c in reply.calls.values()]
+    self.repeats, self.blocks = self.repeats + 1 if blocks == self.blocks else 0, blocks
+    if self.repeats:
+      self.harness_notes.append("[harness] That was the same block as in your last answer. If the task is done, answer with"
+                                " your summary and no block.")
+    words = len(visible(reply.text))
+    return self.repeats >= 5 and words >= 80 or self.repeats >= 2 and words > 0 and await self.in_order("repeat")
+
+  def next_form(self) -> None:
+    """Asks for the next answers in another way, one step along FORMS."""
+    if self.form + 1 < len(FORMS):
+      self.form, self.recent = self.form + 1, []
+      trace("form", to=FORMS[self.form][0])
 
   async def checked(self, at: str) -> dict[str, list[str]]:
     report = await forge.check(self.session, self.ledger)
@@ -2591,7 +2661,7 @@ class Agent:
               prompt_tokens=getattr(usage, "prompt_tokens", None),
               completion_tokens=getattr(usage, "completion_tokens", None),
               cached_tokens=getattr(details, "cached_tokens", None),
-              finish=reply.finish, wrap_up=tool_choice == "none",
+              finish=reply.finish, wrap_up=tool_choice == "none", **({"form": FORMS[self.form][0]} if self.form else {}),
               content=clipped(reply.text or ""),
               tool_calls=[{"name": c.get("name"), "args": clipped(c.get("arguments") or "", 400)}
                           for c in reply.calls.values()])
@@ -2615,6 +2685,9 @@ class Agent:
       if wait is None:
         trace("gave_up")
         raise failure
+      if FORMS[self.form][0] == "whole" and (isinstance(failure, openai.APIConnectionError)
+                                             or getattr(failure, "status_code", 0) in (408, 504, 524)):
+        self.next_form()  # a gateway may not wait for a long answer in one piece
       trace("retry", wait_s=wait)
       left = self.session.time_left()
       if left is not None and left - wait < start_reserve:
@@ -2877,37 +2950,47 @@ class Agent:
     async def read():
       try:
         await (self.respond(reply, messages, tool_choice) if self.responses else chat())
-      except (AttributeError, KeyError, TypeError, ValueError) as exc:
+      except (AttributeError, LookupError, TypeError, ValueError) as exc:
         raise Unreadable(f"the answer could not be read: {type(exc).__name__}: {exc}") from exc
 
+    _, in_one_piece, as_text = FORMS[self.form]
+
+    def take(part):
+      """Adds a streamed delta, or the message of an answer in one piece."""
+      reply.text += part.content or ""
+      reply.reasoning += (
+          getattr(part, "reasoning_content", None)
+          or getattr(part, "reasoning", None)
+          or ""
+      )
+      reply.extra = merged(reply.extra, extra_fields(part, DELTA_FIELDS))
+      for call in part.tool_calls or []:
+        reply.add_call(call)
+
     async def chat():
-      stream = await client.chat.completions.create(
+      sent = text_tools.as_text(messages, self.tools) if as_text else messages
+      asked = client.chat.completions.create(
           model=MODEL,
-          messages=marked(messages),
-          tools=self.tools,
-          tool_choice=tool_choice,
-          stream=True,
-          stream_options={"include_usage": True},
+          messages=marked(sent),
+          stream=not in_one_piece,
+          **({} if as_text else {"tools": self.tools, "tool_choice": tool_choice}),
+          **({} if in_one_piece else {"stream_options": {"include_usage": True}}),
           **self.effort,
           **{self.token_limit: self.max_output},
       )
-      async for chunk in stream:
+      if in_one_piece:
+        answer = await asked
+        take(answer.choices[0].message)
+        reply.usage, reply.finish = answer.usage, answer.choices[0].finish_reason or "stop"
+        return
+      async for chunk in await asked:
         reply.usage = chunk.usage or reply.usage
         if not chunk.choices:
           continue
-        delta = chunk.choices[0].delta
         reply.finish = chunk.choices[0].finish_reason or reply.finish
-        if delta is None:  # Kaggle's gateway ends an answer with such a piece
-          continue
-        reply.text += delta.content or ""
-        reply.reasoning += (
-            getattr(delta, "reasoning_content", None)
-            or getattr(delta, "reasoning", None)
-            or ""
-        )
-        reply.extra = merged(reply.extra, extra_fields(delta, DELTA_FIELDS))
-        for part in delta.tool_calls or []:
-          reply.add_call(part)
+        # Kaggle's gateway sends a piece without a delta for each hidden token
+        if chunk.choices[0].delta is not None:
+          take(chunk.choices[0].delta)
 
     task = asyncio.ensure_future(read())
     flag = getattr(self.session, "cancelled", None)
@@ -2953,6 +3036,12 @@ class Agent:
       ):
         raise
       raise StreamBadRequest(said["message"]) from exc
+    if as_text and tool_choice != "none":
+      rest, calls = text_tools.take_calls(
+          reply.text, {t["function"]["name"] for t in self.tools}, cut=reply.finish == "length")
+      if calls:
+        reply.written, reply.text = reply.text, rest
+        reply.calls = {n: {"id": "", "extra": {}, "function_extra": {}, **call} for n, call in enumerate(calls)}
     for n, call in reply.calls.items():
       call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
       # some open models leak chat-template tokens into it
