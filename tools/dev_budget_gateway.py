@@ -59,7 +59,7 @@ MAX_PROMPT, MAX_OUTPUT = 1_048_576, 65_536  # https://aistudio.google.com/docs/m
 IMAGE_TOKENS = 2_500  # for a picture, whatever its size: 2,240 at the finest, https://ai.google.dev/gemini-api/docs/media-resolution
 WAIT_SEC = 10  # for the solver's last calls to end once the judge asks
 NUMBER = "x-budget-id"
-SPENT = "x-budget-spent"  # a share: at 1 the money covers no other request like the one that is answered
+SPENT = "x-budget-spent"  # a share: at 1 the money covers no other request like the last one
 
 # What a call may hold. Anything else could cost something that has no price here:
 # Google's own tools, stored context, files elsewhere, other kinds of output.
@@ -172,6 +172,7 @@ class Desk:
     self.account, self.name, self.lock = account, task, threading.Lock()
     self.tickets: dict[str, Ticket] = {}
     self.counted: collections.deque[tuple[Outline, int]] = collections.deque(maxlen=KNOWN)
+    self.last = 0  # what Google counted for the newest prompt
     self.steady = True  # so far no prompt had more tokens than its bound
     self.over: tuple[str, str] | None = None  # why Google takes no more calls
 
@@ -222,8 +223,8 @@ class Desk:
     """Sets the most a call can cost aside. A call that finds too little waits for
     the task's other calls, which give back what they did not need, unless its
     asker has `left`."""
-    if ticket.role == "solver":
-      ticket.gone = self.account.gone(self.name, ticket.prompt, output)
+    if ticket.role == "solver":  # by the last prompt: the bound of one that begins anew may be three times its tokens
+      ticket.gone = self.account.gone(self.name, min(ticket.prompt, self.last or ticket.prompt), output)
     while True:
       try:
         self.account.reserve(self.name, ticket.role, ticket.number, ticket.prompt, output)
@@ -240,6 +241,7 @@ class Desk:
         self.steady = False
         print(f"a prompt of {tokens} tokens was bounded at {ticket.prompt}: from here on every byte counts", flush=True)
       self.counted.append((ticket.outline, tokens))
+      self.last = tokens
       if not self.steady:
         self.counted.clear()
 

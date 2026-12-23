@@ -110,6 +110,15 @@ class ViewTest(unittest.TestCase):
         self.view(data, page, region)
       self.assertIn(why, str(caught.exception))
 
+  def test_more_than_8_bits_a_pixel(self):
+    for mode in ("I;16", "I;16B", "I", "F"):
+      with self.subTest(mode):
+        deep, out = Image.new("I" if mode != "F" else "F", (40, 40), 1_000), io.BytesIO()
+        deep.paste(5_000, (20, 20, 40, 40))
+        deep.convert(mode).save(out, "TIFF")
+        self.alike(looked(self.view(out.getvalue(), region=[0, 0, 40, 100]))[1], (0, 0, 0))
+        self.alike(looked(self.view(out.getvalue(), region=[25, 25, 100, 100]))[1], WHITE)
+
   def test_a_file_that_ends_early_shows_what_is_there(self):
     whole = sheet(1000, 800, "JPEG")
     self.alike(looked(self.view(whole[:-20], region=[0, 0, 40, 40]))[1], RED)

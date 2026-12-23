@@ -4,7 +4,6 @@ time: in the dev runs of 22 Dec 2026 a task's money was gone after 500 to 640 of
 its 1,200 seconds, and two of five tasks ended without a finished file. Made-up
 data, a scripted model, loopback only."""
 
-import json
 import re
 import unittest
 from unittest import mock
@@ -15,6 +14,7 @@ from test_evidence_run import DONE, MEMO, TABLE, RunTest, save
 
 import harness  # pylint: disable=g-bad-import-order
 
+httpx, openai = rig.rescue_check.httpx, harness.openai
 BOTH = [save("output/memo.md", MEMO), save("output/table.csv", TABLE.format("0.057"))]
 LOOK = ["cat inputs/soil_report.txt"]
 
@@ -93,6 +93,67 @@ class PaceTest(RunTest):
     self.spend([None], LOOK, LOOK, BOTH, DONE, TOKENS_CAP=1080)
     self.assertEqual(self.told(r"\n\[.* left\]"), {
         f"\n[19 minutes and {n}% of the budget for model calls left]": k for k, n in ((1, 90), (2, 80), (3, 70))})
+
+
+  def test_a_share_that_falls_again_is_believed(self):
+    self.spend([0.10, 0.80, 0.40, 0.41], LOOK, LOOK, LOOK, BOTH, DONE)
+    self.assertEqual(list(self.told(r"\d+% of the budget for model calls left")), [
+        f"{n}% of the budget for model calls left" for n in (90, 20, 60, 59)])
+
+  def test_nothing_leaves_the_conversation_in_the_last_quarter_of_the_money(self):
+    long = ["head -c 3000 /dev/zero | tr '\\0' x"]
+    for share, cut in ((0.60, True), (0.76, False)):
+      with self.subTest(share):
+        self.spend([0.10, share], *[long] * 12, BOTH, DONE, COMPACT_AT_TOKENS=60, NOTES_AT=1e6, KEEP_RECENT_RESULTS=4)
+        self.assertEqual("removed to save context" in self.said(self.model.bodies[-1]), cut)
+
+
+def refusal(share=None):
+  request = httpx.Request("POST", "http://127.0.0.1/v1/chat/completions")
+  headers = {} if share is None else {harness.SPENT_HEADER: str(share)}
+  return openai.APIStatusError("refused", response=httpx.Response(402, request=request, headers=headers), body=None)
+
+
+class RefusedTest(unittest.TestCase):
+  """What HTTP 402 says of the calls that follow."""
+
+  def setUp(self):
+    self.agent = harness.Agent(rig.session("made-up task")[0])
+    self.agent.money = 0.55
+
+  def state(self):
+    return self.agent.spent, self.agent.output_ceiling, self.agent.output_limit(), bool(self.agent.budget_stop)
+
+  def test_one_dear_call_gets_less_to_answer_and_the_next_one_does_not(self):
+    self.agent.no_money(refusal(0.70))
+    self.assertEqual(self.state(), (0.70, 32_000, 10_000, False))
+    self.agent.max_output = 10_000
+    self.agent.no_money(refusal(0.70))
+    self.assertEqual(self.state(), (0.70, 32_000, 4_000, False))
+
+  def test_without_money_for_others_it_holds_from_then_on(self):
+    for share in (1.0, None):
+      with self.subTest(share):
+        self.setUp()
+        self.agent.no_money(refusal(share))
+        self.agent.output_once = None  # after an answer
+        self.assertEqual(self.state(), (1.0, 10_000, 10_000, False))
+
+  def test_the_end(self):
+    self.agent.max_output = 4_000
+    with self.assertRaises(harness.BudgetStop):
+      self.agent.no_money(refusal(1.0))
+    self.assertTrue(self.agent.budget_stop)
+
+  def test_a_refused_writer_leaves_the_agent_its_calls(self):
+    for share, spent in ((0.60, 0.60), (None, 1.0)):
+      with self.subTest(share), self.assertRaises(harness.BudgetStop):
+        self.agent.no_money(refusal(share), aside=True)
+      self.assertEqual(self.state(), (spent, 32_000, 32_000, False))
+
+  def test_other_errors_are_not_its_business(self):
+    self.agent.no_money(openai.APIStatusError("busy", response=httpx.Response(503, request=httpx.Request("POST", "http://x")), body=None))
+    self.assertEqual(self.state(), (0.55, 32_000, 32_000, False))
 
 
 class LessOutputTest(RunTest):

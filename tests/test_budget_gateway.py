@@ -558,12 +558,24 @@ class SpentTest(GatewayCase):
     self.start(whole(answer(1_000, 0, 39_000, 0)))
     told = [self.ask_for_head(stream=n % 2 == 1, max_completion_tokens=40_000) for n in range(8)]
     self.assertEqual([status for status, _ in told], [200] * 7 + [402])
-    room = 42 - 40e-6 * (0.75 * 4_300 + 3.75 * 40_000)  # what such calls can use up
+    room = 42 - 40e-6 * (0.75 * 1_000 + 3.75 * 40_000)  # what such calls can use up
     for n, (_, share) in enumerate(told):
       self.assertAlmostEqual(share, min(1, n * 5.88 / room), delta=0.002)
     self.assertEqual((told[0][1], told[-1][1]), (0, 1), "at 1 no other one like it fits")
     status, share = self.ask_for_head(max_completion_tokens=100)
     self.assertEqual((status, 0.9 < share < 1), (200, True), "but one with less to answer does")
+
+  def test_a_prompt_that_begins_anew_does_not_look_like_the_end(self):
+    self.start(whole(answer(1_000, 0, 39_000, 0)))
+    anew = [{"role": "user", "content": "x" * 300_000}]  # bounded by its bytes: 9 baht more than its tokens cost
+    shares = [self.ask_for_head(max_completion_tokens=40_000, **more)[1] for more in ({}, {}, {}, {"messages": anew}, {})]
+    for n, share in enumerate(shares):
+      self.assertAlmostEqual(share, n * 5.88 / 36, delta=0.003)
+    self.ask_for_head(max_completion_tokens=40_000)
+    other = [{"role": "user", "content": "y" * 300_000}]
+    self.assertEqual(self.ask_for_head(max_completion_tokens=40_000, messages=other)[0], 402, "6 calls cost 35 of 42 baht")
+    status, share = self.ask_for_head(max_completion_tokens=100)
+    self.assertEqual((status, share < 0.9), (200, True))
 
   def test_the_judge_hears_nothing(self):
     self.start(whole(answer()))

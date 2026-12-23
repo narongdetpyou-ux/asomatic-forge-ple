@@ -176,8 +176,9 @@ class NotesTest(unittest.TestCase):
     def script(body, n):
       self.bodies.append(body)
       answer = answers[n - 1] if n <= len(answers) else None
-      if isinstance(answer, dict):
-        return gateway(body, {"tool_calls": [{"id": "c0", "type": "function", "function": answer}]}, finish="tool_calls")
+      if isinstance(answer, tuple):  # a tool's name and arguments, and what the model says beside the call
+        call = {"id": "c0", "type": "function", "function": {"name": answer[0], "arguments": answer[1]}}
+        return gateway(body, {"tool_calls": [call], "content": answer[2]}, finish="tool_calls")
       return (200, "text/event-stream", [answer]) if isinstance(answer, bytes) else gateway(body, {"content": answer})
 
     async def run():
@@ -218,12 +219,22 @@ class NotesTest(unittest.TestCase):
                      [(False, 72, "stop"), (True, 72, "stop"), (True, 72, "stop")], "what they cost is on record")
 
   def test_a_call_of_a_tool_is_no_note_and_is_not_run(self):
-    agent, done = self.run_with([{"name": "bash", "arguments": '{"command": "touch ran"}'}, "Beam B1 holds."], [90_001])
-    self.assertEqual((done, self.forms()), ([True], ["with tools", "apart"]))
-    self.assertIn("Beam B1 holds.", agent.messages[2]["content"])
-    self.assertNotIn("touch ran", json.dumps(agent.messages))
+    for said in (None, "Let me look at the files first."):
+      with self.subTest(said):
+        agent, done = self.run_with([("bash", '{"command": "touch ran"}', said), "Beam B1 holds."], [90_001])
+        self.assertEqual((done, self.forms()), ([True], ["with tools", "apart"]))
+        self.assertIn("Beam B1 holds.", agent.messages[2]["content"])
+        self.assertNotIn("touch ran", json.dumps(agent.messages))
+        self.assertNotIn("Let me look", json.dumps(agent.messages))
+        self.assertFalse(os.path.exists(os.path.join(agent.session.workdir, "ran")))
+        self.assertEqual([e["calls"] for e in rig.rescue_check.events("call") if e.get("notes")], [1, 0])
+
+  def test_whole_notes_count_with_a_call_behind_them(self):
+    notes = "Beam B1 holds with 42 kPa. " * 40
+    agent, done = self.run_with([("bash", '{"command": "touch ran"}', notes)], [90_001])
+    self.assertEqual((done, self.forms()), ([True], ["with tools"]))
+    self.assertIn(notes.strip(), agent.messages[2]["content"])
     self.assertFalse(os.path.exists(os.path.join(agent.session.workdir, "ran")))
-    self.assertEqual([e["calls"] for e in rig.rescue_check.events("call") if e.get("notes")], [1, 0])
 
   def test_without_notes_the_turns_stay_and_the_next_call_waits(self):
     agent, done = self.run_with([], [90_001, 90_001, 112_501, 112_502])

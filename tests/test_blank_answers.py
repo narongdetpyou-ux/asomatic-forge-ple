@@ -45,10 +45,9 @@ def gateway(body, message=None, finish="stop", hidden=6, usage=USAGE):
     return kaggle_proxy.sse({"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "openai/gpt-oss-120b",
                              "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]})
   parts = [piece({"role": "assistant"})] + [piece(None) for _ in range(hidden)]
+  parts += [piece({"content": word}) for word in (message["content"] or "").splitlines(keepends=True)]
   if message.get("tool_calls"):
     parts.append(piece({"role": "assistant", "tool_calls": [{"index": i, **c} for i, c in enumerate(message["tool_calls"])]}))
-  elif message["content"]:
-    parts += [piece({"content": word}) for word in message["content"].splitlines(keepends=True)]
   parts += [piece(None, finish), kaggle_proxy.sse({"id": "x", "object": "chat.completion.chunk", "created": 0,
                                                    "model": "openai/gpt-oss-120b", "choices": [], "usage": usage})]
   return 200, "text/event-stream", parts + [b"data: [DONE]\n\n"]

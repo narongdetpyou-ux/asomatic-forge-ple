@@ -166,6 +166,11 @@ COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "60000"))
 INPUT_POLICY = (os.environ.get("INPUT_POLICY") or "compact").strip().lower()
 CUT_GAIN = 1 / 3
 NOTES_AT = 1.5  # times the limit: from there notes replace the older turns when a cut would not pay
+# From this share of the money on nothing leaves the conversation: the full price of
+# what stays is no longer earned back, and a dev gateway that sets aside the most a
+# call can cost may refuse it.
+CUT_UNTIL = 0.75
+NOTES_LEAST = 800  # characters: a shorter text beside a tool call is no note, only its announcement
 NOTES_AGAIN = 1.25  # times the prompt: after a call for notes that gave none, the next one waits until then
 NOTES_SEC = 120
 NOTES_TOKENS = 16_000  # for notes that are asked for in a message of their own
@@ -1749,6 +1754,7 @@ class Agent:
     self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
     self.context_window: int | None = None  # learned from a context-full error
     self.max_output = self.output_ceiling  # the limit the last call asked for
+    self.output_once: int | None = None  # a lower limit for the next call alone
     # max_tokens once an endpoint refuses this one
     self.token_limit = "max_completion_tokens"
     # empty once an endpoint refuses it
@@ -1759,7 +1765,7 @@ class Agent:
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.t0 = time.monotonic()
     self.tokens = 0  # that all model calls took
-    self.spent = 0.0  # the share of the budget for model calls that is gone
+    self.money = 0.0  # the share of the money for them that is gone, where the endpoint says so
     self.ask_at = RESCUE_AT  # the share of the run from which on missing deliverables are asked for
     # D2: reminders waiting to go out as their own user message, notes for the
     # next tool result, and where a sent reminder sits (merged into the tool
@@ -2781,6 +2787,11 @@ class Agent:
   def elapsed(self) -> float:
     return time.monotonic() - self.t0
 
+  @property
+  def spent(self) -> float:
+    """The share of the budget for model calls that is gone: of the tokens or the money."""
+    return max(self.money, min(1.0, self.tokens / TOKENS_CAP))
+
   def used(self) -> float:
     """The share of the run that is gone: of its time, or of the budget for its
     model calls when that goes faster."""
@@ -2805,14 +2816,15 @@ class Agent:
       said.append(f"{max(1, round(100 * (1 - self.spent)))}% of the budget for model calls")
     return " and ".join(said)
 
-  def hear(self, answer: Any) -> None:
+  def hear(self, answer: Any) -> bool:
     """Notes how much of the money for model calls is gone, where the endpoint
-    says so with an answer or an error."""
+    says so with an answer or an error. Returns whether it does; most do not."""
     headers = getattr(getattr(answer, "response", None), "headers", None)
     try:
-      self.spent = max(self.spent, min(1.0, float(headers[SPENT_HEADER])))
+      self.money = min(1.0, float(headers[SPENT_HEADER]))
     except (KeyError, TypeError, ValueError):
-      pass  # most endpoints say nothing of it
+      return False
+    return True
 
   def margin(self) -> float:
     """Seconds kept for the finish: 20 s plus the rescue stages with work now."""
@@ -3286,22 +3298,28 @@ class Agent:
     """After an HTTP 402; returns at once for other errors.
 
     What is left may still cover the call with a lower output limit: then the
-    next one is set (LESS_OUTPUT) for the call to be made again. Otherwise the
-    run gets no more calls: raises BudgetStop. So does a call `aside`, of a backup
-    writer or the reviewer, but the agent may still try its own.
+    next one is set (LESS_OUTPUT) for the call to be made again. It holds for this
+    call alone when the endpoint says that there is money for others like the last
+    ones: a prompt whose beginning has changed costs more than they did. Otherwise
+    it holds from now on. With no lower limit left the run gets no more calls:
+    raises BudgetStop. So does a refused call `aside`, of a backup writer or the
+    reviewer, but the agent may still try its own.
     """
     if exc.status_code != 402:
       return
-    self.spent = 1.0
-    less = [] if aside else [n for n in LESS_OUTPUT if n < self.max_output]
-    if less:
-      self.output_ceiling = less[0]
-      trace("less_output", limit=less[0], message=clipped(str(exc), 300))
+    if not self.hear(exc):
+      self.money = 1.0
+    if aside:
+      raise BudgetStop(clipped(str(exc), 300)) from exc
+    if less := [n for n in LESS_OUTPUT if n < self.max_output]:
+      self.output_once = less[0]
+      if self.spent >= 1:
+        self.output_ceiling = less[0]
+      trace("less_output", limit=less[0], spent=round(self.spent, 3), message=clipped(str(exc), 300))
       return
-    if not aside:
-      self.budget_stop = clipped(str(exc), 300)
-      trace("budget_stop", message=self.budget_stop)
-    raise BudgetStop(clipped(str(exc), 300)) from exc
+    self.budget_stop = clipped(str(exc), 300)
+    trace("budget_stop", message=self.budget_stop)
+    raise BudgetStop(self.budget_stop) from exc
 
   def last_calls(self) -> None:
     """Tells the model, once, that its budget is nearly gone."""
@@ -3354,7 +3372,7 @@ class Agent:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
-        self.pictures_taken = self.pictures_taken or bool(self.album)
+        self.pictures_taken, self.output_once = self.pictures_taken or bool(self.album), None
         await self.record(reply)
         usage = reply.usage
         details = getattr(usage, "prompt_tokens_details", None)
@@ -3372,7 +3390,7 @@ class Agent:
       except openai.APIStatusError as exc:
         trace("error", status=exc.status_code, message=clipped(str(exc), 400))
         if exc.status_code == 402:  # stream() lets one through when less output may fit
-          if tool_choice != "none":
+          if tool_choice != "none" and self.spent >= 1:
             self.last_calls()
             self.send_user_notes()
           continue
@@ -3621,15 +3639,11 @@ class Agent:
     """Computes the max output tokens to request on the next completion call.
 
     Returns:
-      `output_ceiling`, clamped down to `room()` when known (never below
-      `MIN_OUTPUT`).
+      `output_ceiling`, or `output_once` when that is lower, clamped down to
+      `room()` when known (never below `MIN_OUTPUT`).
     """
-    room = self.room()
-    return (
-        self.output_ceiling
-        if room is None
-        else max(MIN_OUTPUT, min(self.output_ceiling, room))
-    )
+    room, most = self.room(), min(self.output_ceiling, self.output_once or self.output_ceiling)
+    return most if room is None else max(MIN_OUTPUT, min(most, room))
 
   def compact_at(self) -> int:
     """Returns the prompt token threshold at which to trigger compaction.
@@ -3911,7 +3925,6 @@ class Agent:
     prompt, completion = getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None)
     cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None)
     self.tokens += (prompt or 0) + (completion or 0)
-    self.spent = max(self.spent, min(1.0, self.tokens / TOKENS_CAP))
     report = getattr(self.session, "usage", None)
     if usage is not None and report is not None:
       await report(MODEL, prompt or 0, completion or 0, cached or 0)
@@ -4267,10 +4280,11 @@ class Agent:
     seen = [m for m in self.messages[:last + 2] if m.get("pictures")]
     if not force and INPUT_POLICY != "baseline":
       gain = sum(len(m["content"]) - 400 for _, m in old) // 4 + PICTURE_TOKENS * sum(len(m["pictures"]) for m in seen)
-      plan = "cut" if gain >= CUT_GAIN * size else "notes" if self.prompt_tokens > max(self.notes_at(), self.notes_after) else "wait"
+      plan = ("late" if self.money >= CUT_UNTIL else "cut" if gain >= CUT_GAIN * size
+              else "notes" if self.prompt_tokens > max(self.notes_at(), self.notes_after) else "wait")
       trace("input", plan=plan, prompt_tokens=self.prompt_tokens, estimate=size, gain=gain, results=len(old))
       if INPUT_POLICY != "observe":
-        if plan == "wait":
+        if plan in ("wait", "late"):
           return False
         old, seen = (old, seen) if plan == "cut" else ([], [])
     size -= PICTURE_TOKENS * self.put_away(seen)
@@ -4354,9 +4368,9 @@ class Agent:
       if reply.finish is None:
         await self.session.log("context: the notes were cut short")
         return ""
-      if text := visible(reply.text):
+      if (text := visible(reply.text)) and (not reply.calls or len(text) >= NOTES_LEAST):
         return text + ("\n[the notes were cut off at the output limit]" if reply.finish == "length" else "")
-      await self.session.log("context: the notes came back empty")
+      await self.session.log("context: the notes came back empty" if not text else "context: a tool call came back, not the notes")
       if apart:
         return ""
       self.notes_apart = True

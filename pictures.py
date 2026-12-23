@@ -33,7 +33,7 @@ GROWN, TIMES = 1200, 4.0  # a small region is enlarged up to this many pixels, a
 DPI = 600  # the finest a PDF page is drawn
 MOST_PIXELS = 250_000_000  # of a picture that is opened
 MEMORY, SECONDS = 3 << 30, 40  # of the process that opens it
-_turns = asyncio.Semaphore(2)  # such processes at a time
+_turns = asyncio.Semaphore(1)  # one at a time: the container of the second stage has 4 GB
 
 
 class Unshown(Exception):  # pylint: disable=g-bad-exception-name
@@ -183,6 +183,8 @@ def picture(source: Any, page: int, box: list[float]) -> tuple[Any, dict[str, An
   if scale > 1:
     scale = max(1.0, min(scale, TIMES, GROWN / max(w, h)))
   if image.mode.startswith(("I", "F")):  # more than 8 bits a pixel: the range that is used becomes 0 to 255
+    if image.mode.startswith("I;"):
+      image = image.convert("I")  # Pillow has no range for each byte order of 16 bits
     low, high = image.getextrema()
     image = image.convert("F").point(lambda v: v * (255 / ((high - low) or 1)) + (-low * 255 / ((high - low) or 1))).convert("L")
   elif image.mode == "1":
