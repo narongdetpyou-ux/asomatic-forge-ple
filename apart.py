@@ -16,7 +16,7 @@ _turns = asyncio.Semaphore(1)
 
 async def run(module: str, args: list[str], folder: str, seconds: float, least: float = 0.0) -> tuple[bytes | None, float]:
   """(what `main(args, until)` of one of our modules prints in a process that works
-  in `folder`, or None when it had not ended in time; the seconds that it ran).
+  in `folder`, or None when it had not ended in time; the seconds that it had).
   The time includes the wait for the turn, and with less than `least` of it none
   begins. `until` is the end of it on the clock time.monotonic, which all
   processes share. The process needs no key, so it gets none."""
@@ -29,7 +29,7 @@ async def run(module: str, args: list[str], folder: str, seconds: float, least: 
   except TimeoutError:
     return None, 0.0
   try:
-    began = time.monotonic()
+    had = until - time.monotonic()
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-I", os.path.abspath(__file__), module, str(until), *args,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
@@ -43,7 +43,7 @@ async def run(module: str, args: list[str], folder: str, seconds: float, least: 
       if process.returncode is None:
         process.kill()
         await process.wait()
-    return said, time.monotonic() - began
+    return said, had
   finally:
     _turns.release()
 

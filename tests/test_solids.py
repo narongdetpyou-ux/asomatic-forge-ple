@@ -6,6 +6,7 @@ import importlib.util
 import math
 import os
 import time
+import tracemalloc
 import unittest
 
 import rig  # pylint: disable=unused-import
@@ -97,7 +98,32 @@ class MeetTest(unittest.TestCase):
       with self.subTest(name):
         width, place = self.meet(one, other)
         near = place + np.random.default_rng(1).uniform(-0.003, 0.003, (2000, 3))
-        self.assertEqual((width, bool((one.holds(near) & other.holds(near)).any())), (0.0, True))
+        held = one.holds(near, math.inf) & other.holds(near, math.inf)
+        self.assertEqual((width, bool(held.any())), (0.0, True))
+
+  def test_an_end_that_is_turned_the_wrong_way(self):
+    for name, shape in (("rod", rod(0.05, 3)), ("pipe", pipe(0.1, 0.09, 3)), ("walls", ell(4, 3, 0.2, 3)), ("all of it", box(1, 1, 1))):
+      flat = np.ptp(shape.points[shape.faces][:, :, 2], axis=1) == 0
+      faces = np.where((flat if name != "all of it" else flat | True)[:, None] & (shape.points[shape.faces[:, 0], 2:] == 0) | (name == "all of it"),
+                       shape.faces[:, ::-1], shape.faces)
+      with self.subTest(name):
+        odd = solids.Solid(shape.points, faces)
+        self.assertFalse(np.array_equal(faces, shape.faces))
+        self.assertTrue(odd.closed)
+        np.testing.assert_allclose(odd.inner, shape.inner, atol=1e-9)
+        self.assertEqual(self.meet(odd, box(1, 1, 1, at=(-0.5, -0.5, 0.5))) is None, self.meet(shape, box(1, 1, 1, at=(-0.5, -0.5, 0.5))) is None)
+
+  def test_a_surface_with_a_hole_is_not_closed(self):
+    self.assertTrue(box(1, 1, 1).closed)
+    self.assertFalse(solids.Solid(box(1, 1, 1).points, box(1, 1, 1).faces[1:]).closed)
+
+  def test_large_meshes_take_little_room(self):
+    one, other = rod(1, 3, sides=2500), rod(1, 3, sides=2500, at=(1.5, 1.5, 0))
+    tracemalloc.start()
+    self.assertIsNone(solids.meet(one, other, time.monotonic() + 20))
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    self.assertLess(peak, 200e6)
 
   def test_many_triangles_end_with_the_time(self):
     one, other = pipe(1, 0.9, 3, sides=1200), pipe(1, 0.9, 3, sides=1200, at=(0.5, 0, 0))

@@ -46,6 +46,7 @@ class Report:
   overlaps: list[str] = dataclasses.field(default_factory=list)  # solids that run into each other
   error: str = ""  # why it was not looked at, or not to the end
   begun: int = 0  # 1 when a program has begun with it
+  cut: int = 0  # more than 0 when it had no time for a part of it
 
   def words(self, name: str) -> str:
     """The report for the agent, "" when there is none."""
@@ -78,20 +79,20 @@ async def look(data: bytes, seconds: float = SECONDS) -> Report:
     source, target = os.path.join(folder, "model.ifc"), os.path.join(folder, "out")
     with open(source, "wb") as f:
       f.write(data)
-    said, ran = await apart.run("bim", [source, target], folder, min(seconds, SECONDS), LEAST_SECONDS)
+    said, had = await apart.run("bim", [source, target], folder, min(seconds, SECONDS), LEAST_SECONDS)
     if os.path.exists(target):  # line by line, so that what was found before the time was up counts
       with open(target, encoding="utf-8") as f:
         for line in f:
           if line.endswith("\n"):
             for name, found in json.loads(line).items():
               setattr(report, name, getattr(report, name) + found)
-  if not ran:
+  if not had:
     report.error = "there was no time to look at it"
   elif said is None:
-    report.error += ("; " if report.error else "") + f"it took longer than {ran:.0f} s"
+    report.error += ("; " if report.error else "") + f"it took longer than {had:.0f} s"
   elif not said:
     report.faults.append("the program that opens it crashes on it, or needs more than 3 GB")
-  if said is not None or ran > 0.9 * SECONDS:  # with more time, another look would find more
+  if said is not None and not report.cut or had > 0.9 * SECONDS:  # otherwise a look with more time would find more
     while len(_known) >= 64:
       del _known[next(iter(_known))]
     _known[key] = report
@@ -276,7 +277,7 @@ def build(model: Any, shapes: dict[int, Any], until: float, say: Callable[..., N
     low, high = np.min([s.low for s in shapes.values()], axis=0), np.max([s.high for s in shapes.values()], axis=0)
     about += (f" ({several([f'{n} {kind}' for kind, n in counts], 5)}), together " + " x ".join(f"{x:.4g}" for x in high - low)
               + f" m, from z = {low[2]:.4g} to {high[2]:.4g} m")
-  say(about=about + ("; there was no time to build the others" if more else ""))
+  say(about=about + ("; there was no time to build the others" if more else ""), cut=int(bool(more)))
   points = unbuilt(ifcopenshell.get_log(), {str(p.GlobalId): f"{p.is_a()} {name_of(p)}" for p in wanted.values()})
   gone = [p for i, p in wanted.items() if i not in shapes]
   if gone and not more:
@@ -321,21 +322,23 @@ class Family:
         a[i].is_a("IfcElement") and not a[i].is_a("IfcElementAssembly") for i in a.keys() & b.keys())
 
 
-def overlaps(model: Any, shapes: dict[int, Any], until: float) -> tuple[list[str], bool]:
+def overlaps(model: Any, shapes: dict[int, Any], until: float) -> tuple[list[str], list[str], bool]:
   """(the solids that share more than a rounding error, by the classes of the two;
-  whether there was time to compare them all)."""
+  those that cannot be compared, because their surface has a hole; whether there
+  was time and room for all the others)."""
   import numpy as np  # pylint: disable=g-import-not-at-top
   import solids  # pylint: disable=g-import-not-at-top
   things = [(model.by_id(i), solid) for i, solid in shapes.items()]
   things = [(e, solid) for e, solid in things if not any(e.is_a(x) for x in NO_THING)]
   if len(things) < 2:
-    return [], True
+    return [], [], True
   family = Family(model)
   room = [e.is_a("IfcSpatialElement") or e.is_a("IfcSpatialStructureElement") for e, _ in things]
   low, high = np.array([solid.low for _, solid in things]), np.array([solid.high for _, solid in things])
   order = np.argsort(low[:, 0])
   starts = low[order, 0]
   found: dict[tuple[str, str], list[tuple[float, str]]] = {}
+  leaky, every = {}, True
   try:
     for n, k in enumerate(order):
       near = order[n + 1:np.searchsorted(starts, high[k, 0] - solids.TOLERANCE)]
@@ -344,13 +347,19 @@ def overlaps(model: Any, shapes: dict[int, Any], until: float) -> tuple[list[str
         if time.monotonic() > until:
           raise TimeoutError
         (one, a), (other, b) = things[k], things[j]
-        if j == k or room[k] != room[j] or not (a.closed and b.closed) or family.may_share(one, other):
+        if j == k or room[k] != room[j] or family.may_share(one, other):
           continue
-        if met := solids.meet(a, b, until):
+        if gaps := {e.id(): f"{e.is_a()} {name_of(e)}" for e, solid in (things[k], things[j]) if not solid.closed}:
+          leaky.update(gaps)
+          continue
+        try:
+          met = solids.meet(a, b, until)
+        except MemoryError:
+          met, every = None, False
+        if met:
           one, other = sorted((one, other), key=lambda e: (e.is_a(), name_of(e)))
           where = f"by {1000 * met[0]:.0f} mm" if met[0] else "near ({:.2f}, {:.2f}, {:.2f}) m".format(*met[1])
           found.setdefault((one.is_a(), other.is_a()), []).append((met[0], f"{name_of(one)} and {name_of(other)} {where}"))
-    every = True
   except TimeoutError:
     every = False
   lines = []
@@ -358,7 +367,7 @@ def overlaps(model: Any, shapes: dict[int, Any], until: float) -> tuple[list[str
     pairs.sort(key=lambda p: (-round(p[0], 3), p[1]))
     lines.append(f"{len(pairs)} pair{'s' if len(pairs) > 1 else ''} of {one if one == other else f'{one} and {other}'}: "
                  + several([names for _, names in pairs]))
-  return lines[:LINES] + ([f"{len(lines) - LINES} other pairs of classes"] if len(lines) > LINES else []), every
+  return lines[:LINES] + ([f"{len(lines) - LINES} other pairs of classes"] if len(lines) > LINES else []), list(leaky.values()), every
 
 
 def examine(source: str, until: float, say: Callable[..., None]) -> None:
@@ -376,8 +385,10 @@ def examine(source: str, until: float, say: Callable[..., None]) -> None:
   shapes: dict[int, Any] = {}
 
   def compare() -> None:
-    lines, every = overlaps(model, shapes, began + 0.7 * (until - began))
-    say(overlaps=lines, about="" if every else "; there was no time to compare every solid with those next to it")
+    lines, leaky, every = overlaps(model, shapes, began + 0.7 * (until - began))
+    say(overlaps=lines, cut=int(not every), about=(
+        f"; the surface of {several(leaky)} is not closed, so it was not compared with what is next to it" if leaky else "")
+        + ("" if every else "; there was no time to compare every solid with those next to it"))
 
   failed: list[str] = []
   for what, work in (("its shapes", lambda: build(model, shapes, began + 0.5 * (until - began), say)),

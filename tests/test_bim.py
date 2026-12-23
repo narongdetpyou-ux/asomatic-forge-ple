@@ -6,6 +6,7 @@ each other were handed in as finished. Made-up walls, a scripted model, loopback
 
 import asyncio
 import importlib.util
+import itertools
 import os
 import random
 import tempfile
@@ -66,6 +67,13 @@ def walls(*boxes, schema="IFC4", more=""):
 def extended(text, *lines):
   """The model with more instances at its end."""
   return text.replace("ENDSEC;\nEND-", "\n".join(lines) + "\nENDSEC;\nEND-")
+
+
+def swept(n, *points, hole="$"):
+  """The instances of a pipe of 100 mm that runs through these points."""
+  return (f"#{n}=IFCCARTESIANPOINTLIST3D(({','.join('(%.1f,%.1f,%.1f)' % p for p in points)}));", f"#{n + 1}=IFCINDEXEDPOLYCURVE(#{n},$,.F.);",
+          f"#{n + 2}=IFCSWEPTDISKSOLID(#{n + 1},50.0,{hole},$,$);", f"#{n + 3}=IFCSHAPEREPRESENTATION(#6,'Body','AdvancedSweptSolid',(#{n + 2}));",
+          f"#{n + 4}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{n + 3}));", f"#{n + 5}=IFCPIPESEGMENT('{guid(n)}',$,'P{n}',$,$,#10,#{n + 4},$,$);")
 
 
 APART = walls(("A", (0, 0, 0), WALL), ("B", (2000, 0, 0), WALL))
@@ -181,6 +189,25 @@ class LookTest(unittest.TestCase):
     self.assertEqual(len(self.look(window).overlaps), 1)
     self.assertEqual(self.look(extended(window, *more)).overlaps, [])
 
+  def test_pipes_are_compared_too(self):
+    wall = walls(("A", (0, 0, 0), WALL))
+    report = self.look(extended(wall, *swept(900, (500, -1000, 1000), (500, 1000, 1000)),
+                                *swept(910, (500, -1000, 1800), (500, 1000, 2800), (3000, 1000, 2800)),
+                                *swept(920, (500, 300, 1500), (500, 1000, 1500), (3000, 1000, 1500), hole=40.0)))
+    self.assertEqual((report.error, report.cut, len(report.overlaps)), ("", 0, 1), report)
+    self.assertRegex(report.overlaps[0], r"^2 pairs of IfcPipeSegment and IfcWall: P900 and A by \d+ mm, P910 and A near \(0\.\d+, 0\.\d+, 2\.\d+\) m$")
+
+  def test_a_surface_with_a_hole_is_said_to_be_left_out(self):
+    corners = "".join(f"#{901 + i}=IFCCARTESIANPOINT(({x}.,{y}.,{z}.));" for i, (z, y, x) in enumerate(itertools.product((0, 900), repeat=3)))
+    sides = ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2))  # one is missing
+    loops = "".join(f"#{910 + i}=IFCPOLYLOOP(({','.join(f'#{901 + p}' for p in side)}));#{920 + i}=IFCFACEOUTERBOUND(#{910 + i},.T.);#{930 + i}=IFCFACE((#{920 + i}));"
+                    for i, side in enumerate(sides))
+    shell = f"#940=IFCOPENSHELL(({','.join(f'#{930 + i}' for i in range(5))}));#941=IFCSHELLBASEDSURFACEMODEL((#940));"
+    body = f"#942=IFCSHAPEREPRESENTATION(#6,'Body','SurfaceModel',(#941));#943=IFCPRODUCTDEFINITIONSHAPE($,$,(#942));#944=IFCWALL('{guid(944)}',$,'O',$,$,#10,#943,$,$);"
+    report = self.look(extended(walls(("A", (0, 0, 0), WALL)), corners, loops, shell, body))
+    self.assertEqual(report.overlaps, [])
+    self.assertIn("; the surface of IfcWall O is not closed, so it was not compared with what is next to it", report.about)
+
   def test_the_parts_of_a_curtain_wall_may_share_space_and_those_of_a_group_may_not(self):
     parts = walls(("A", (0, 0, 0), WALL), ("B", (400, 0, 0), WALL))
     for kind, pairs in (("IFCCURTAINWALL('%s',$,'W',$,$,#10,$,$,$);", 0), ("IFCELEMENTASSEMBLY('%s',$,'G',$,$,#10,$,$,$,$);", 1)):
@@ -213,9 +240,11 @@ class LookTest(unittest.TestCase):
     import ifcopenshell  # pylint: disable=g-import-not-at-top
     model, shapes, said = ifcopenshell.file.from_string(walls(("A", (0, 0, 0), WALL), ("B", (400, 0, 0), WALL))), {}, []
     bim.build(model, shapes, time.monotonic() + 20, lambda **found: said.append(found))
-    self.assertEqual((len(bim.overlaps(model, shapes, time.monotonic() + 20)[0]), bim.overlaps(model, shapes, 0.0)), (1, ([], False)))
+    self.assertEqual((len(bim.overlaps(model, shapes, time.monotonic() + 20)[0]), bim.overlaps(model, shapes, 0.0)), (1, ([], [], False)))
+    with mock.patch("solids.meet", side_effect=MemoryError):
+      self.assertEqual(bim.overlaps(model, shapes, time.monotonic() + 20), ([], [], False))
     bim.build(model, {}, 0.0, lambda **found: said.append(found))
-    self.assertEqual(said[-2]["about"], "0 of 2 elements with a body have a shape; there was no time to build the others")
+    self.assertEqual(said[-2], {"about": "0 of 2 elements with a body have a shape; there was no time to build the others", "cut": 1})
 
   def test_a_file_that_is_no_model(self):
     report = self.look("hello")
@@ -241,14 +270,18 @@ class LookTest(unittest.TestCase):
       full = self.look(text)
       self.assertIn("nothing could be found out about it.", full.words("m.ifc"))
     self.assertIs(self.look(text), full, "a look that had all the time is not made again, one that had little is")
+    text = APART.replace("'A'", "'cut short'")
+    with self.ended('{"begun": 1}\n{"about": "1 element", "cut": 1}\n', b"done\n", 6.0):
+      self.assertEqual(self.look(text, seconds=6).about, "1 element")
+    self.assertIn("2 elements with a shape", self.look(text).about, "nor does it count as known when it ended by itself without a part")
 
-  def ended(self, wrote, said, ran):
-    """As if the process that opens a model had written and printed this in so many seconds."""
+  def ended(self, wrote, said, had):
+    """As if the process that opens a model had had so many seconds and written and printed this."""
     async def run(module, args, *rest):
       del module, rest
       with open(args[1], "w", encoding="utf-8") as f:
         f.write(wrote)
-      return said, ran
+      return said, had
     return mock.patch.object(apart, "run", run)
 
   def test_a_file_that_crashes_the_program_is_told(self):
