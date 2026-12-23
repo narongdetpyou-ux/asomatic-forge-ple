@@ -107,6 +107,27 @@ async def view(file: bytes, name: str, page: Any = 1, region: Any = None) -> Pic
   return Picture(data, told["mime"], tuple(told["size"]), words(name, told, page, box))
 
 
+# A picture and a PDF page of a few dots, to see whether this container can open any.
+PROOFS = {
+    "png": base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="),
+    "pdf": b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+           b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 72 72]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n",
+}
+_proved: dict[str, str] = {}
+
+
+async def proved() -> dict[str, str]:
+  """What opening one of each kind says here: "ok", or what is wrong. Tried once."""
+  for kind, file in PROOFS.items():
+    if kind not in _proved:
+      try:
+        await view(file, kind)
+        _proved[kind] = "ok"
+      except (Unshown, OSError) as exc:
+        _proved[kind] = str(exc)
+  return _proved
+
+
 def words(name: str, told: dict[str, Any], page: int, box: list[float]) -> str:
   """What a picture shows: the file, its size, the region and the scale."""
   text = name

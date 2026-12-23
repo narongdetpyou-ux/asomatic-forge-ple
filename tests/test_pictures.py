@@ -123,6 +123,14 @@ class ViewTest(unittest.TestCase):
     whole = sheet(1000, 800, "JPEG")
     self.alike(looked(self.view(whole[:-20], region=[0, 0, 40, 40]))[1], RED)
 
+  def test_it_is_known_beforehand_whether_any_can_be_opened(self):
+    with mock.patch.dict(pictures._proved, clear=True):
+      self.assertEqual(asyncio.run(pictures.proved()), {"png": "ok", "pdf": "ok"})
+      with mock.patch.object(asyncio, "create_subprocess_exec", side_effect=AssertionError("asked again")):
+        self.assertEqual(asyncio.run(pictures.proved()), {"png": "ok", "pdf": "ok"})
+    with mock.patch.dict(pictures._proved, clear=True), mock.patch.object(pictures.sys, "executable", "/no/such/python"):
+      self.assertIn("No such file", asyncio.run(pictures.proved())["png"])
+
   def test_the_process_that_opens_it_gets_no_key(self):
     given, start = [], asyncio.create_subprocess_exec
 
@@ -237,7 +245,14 @@ class ConversationTest(RunTest):
     self.play(look("inputs/plan.png"), WORK, DONE, VIEW_IMAGES=False)
     self.assertNotIn("view_image", self.names(0))
     self.assertNotIn("view_image", str(self.model.bodies[0]["messages"]))
-    self.assertIn("takes no pictures", self.results(1)[0])
+    self.assertIn("no pictures can be shown here", self.results(1)[0])
+
+  def test_where_none_can_be_opened_there_is_no_tool(self):
+    with mock.patch.dict(pictures._proved, {"png": "no module named PIL", "pdf": "ok"}):
+      self.play(look("inputs/plan.png"), WORK, DONE)
+    self.assertNotIn("view_image", self.names(0))
+    self.assertNotIn("view_image", str(self.model.bodies[0]["messages"]))
+    self.assertEqual([e["png"] for e in rig.rescue_check.events("pictures")], ["no module named PIL"])
 
   def test_looking_at_a_page_counts_as_reading_it(self):
     out = io.BytesIO()

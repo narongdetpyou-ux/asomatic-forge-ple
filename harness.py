@@ -1817,6 +1817,11 @@ class Agent:
       The final summary message produced by the agent.
     """
     mcp = await self.connect_mcp()
+    if self.sees:
+      can = await pictures.proved()
+      trace("pictures", **can)
+      if can["png"] != "ok":
+        self.stop_pictures()
     left = self.session.time_left()
     system = SYSTEM.format(
         workdir=self.session.workdir,
@@ -3508,9 +3513,12 @@ class Agent:
       return False
     if self.pictures_taken or newest:
       return bool(self.put_away(holders[-1:], f"the model's endpoint refused it: {clipped(error, 120)}"))
+    self.stop_pictures()
+    return bool(self.put_away(holders, "this model's endpoint takes no pictures; read the file with a script instead"))
+
+  def stop_pictures(self) -> None:
     self.sees = False
     self.tools = [t for t in self.tools if t is not VIEW_TOOL]
-    return bool(self.put_away(holders, "this model's endpoint takes no pictures; read the file with a script instead"))
 
   def use_responses(self, error: str) -> bool:
     """Switches to the Responses API if a Chat Completions 400 points there.
@@ -4115,7 +4123,7 @@ class Agent:
       goes out after the results of all calls (send_pictures).
     """
     if not self.sees:
-      return "error: this model's endpoint takes no pictures; read the file with a script"
+      return "error: no pictures can be shown here; read the file with a script"
     if len(self.fresh) >= PICTURES_TURN:
       return f"error: {PICTURES_TURN} pictures come after this turn already; look at them first, then ask for more"
     began = time.monotonic()
