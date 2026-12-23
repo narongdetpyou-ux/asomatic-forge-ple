@@ -285,7 +285,8 @@ def dxf_fault(data: bytes) -> str:
 
 
 STEP_TYPES = (".ifc", ".stp", ".step")
-_STEP_ASIDE = re.compile(rb"'(?:[^']|'')*'|/\*.*?\*/", re.S)  # a string, a comment
+_STEP_ASIDE = re.compile(rb"'[^']*'|/\*.*?\*/", re.S)  # a string (one with '' in it counts as two), a comment
+_STEP_BLANK = {kind: bytes(c if c == 10 else ord(b) for c in range(256)) for kind, b in ((b"'", "_"), (b"/", " "))}  # keeps the lines
 _STEP_INSTANCE = re.compile(rb"\s*#(\d+)\s*=\s*!?\w*\s*\(")
 
 
@@ -294,7 +295,7 @@ def step_faults(data: bytes) -> list[str]:
   list of instances, #1=NAME(...);, between two marks. A program that reads one
   leaves out what it cannot follow, often without a word."""
   text = data.removeprefix(b"\xef\xbb\xbf")
-  bare = _STEP_ASIDE.sub(lambda m: re.sub(rb"[^\n]", b"_" if m[0][:1] == b"'" else b" ", m[0]), text)
+  bare = _STEP_ASIDE.sub(lambda m: m[0].translate(_STEP_BLANK[m[0][:1]]), text)
   begin = re.search(rb"\bDATA\s*(?:\([^;]*\)\s*)?;", bare)
   if re.match(rb"\s*ISO-10303-21\s*;", bare) and b"'" in bare:  # what follows it is misread
     odd = [n for n, row in enumerate(text.splitlines(), 1) if row.count(b"'") % 2]
@@ -303,10 +304,12 @@ def step_faults(data: bytes) -> list[str]:
     return ["not a valid STEP file", "it does not begin with ISO-10303-21; and a header, and then DATA;"]
   kinds: dict[str, list[tuple[int, str]]] = {}
   told = lambda kind, at, what="": kinds.setdefault(kind, []).append((at, what))
-  at, known, used = begin.end(), set(), []
-  for piece in bare[at:].split(b";"):
+  outside = re.search(rb"\bREFERENCE\s*;(.*?)\bENDSEC\s*;", bare[: begin.start()], re.S)  # instances that are in other files
+  end = re.search(rb"\bEND-ISO-10303-21\s*;", bare)
+  at, known, used = begin.end(), set(re.findall(rb"#(\d+)\s*=", outside[1]) if outside else ()), []
+  for piece in bare[at : end.start() if end else None].split(b";"):
     began, at = at + len(piece) - len(piece.lstrip()), at + len(piece) + 1
-    if not (said := piece.strip()) or re.fullmatch(rb"ENDSEC|END-ISO-10303-21|DATA\s*(?:\(.*\))?", said, re.S):
+    if not (said := piece.strip()) or re.fullmatch(rb"ENDSEC|DATA\s*(?:\(.*\))?", said, re.S):
       continue
     if not (head := _STEP_INSTANCE.match(piece)):
       told("no instance of the form #1=NAME(...);", began)
@@ -327,8 +330,10 @@ def step_faults(data: bytes) -> list[str]:
   line = lambda at: text.count(b"\n", 0, at) + 1
   faults = [f"{kind}: " + ", ".join(f"line {line(at)}{what}" for at, what in places[:3])
             + (f" and {len(places) - 3} more" if len(places) > 3 else "") for kind, places in kinds.items()]
-  if not re.search(rb"END-ISO-10303-21\s*;\s*\Z", bare):
+  if not end:
     faults.append("the file does not end with END-ISO-10303-21;, so it is cut off or not finished")
+  elif (more := bare[end.end() :].lstrip()) and not more.startswith(b"SIGNATURE"):
+    faults.append(f"something follows END-ISO-10303-21; in line {line(len(bare) - len(more))}")
   return faults
 
 

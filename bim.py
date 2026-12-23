@@ -9,8 +9,9 @@ and a tray ran through a column. IfcOpenShell, the open library for such files,
 shows either in seconds.
 
 `look` runs in the harness and leaves the file to `main` in a process of its own
-(apart.py). The agent reads the report after each command that changed a model,
-and what is still wrong at the end goes into the check of the deliverables.
+(apart.py); solids.py compares the shapes there. The agent reads the report after
+each command that changed a model, and what is still wrong at the end goes into
+the check of the deliverables.
 """
 
 import collections
@@ -27,7 +28,6 @@ import apart
 
 TYPES = (".ifc",)
 SECONDS, LEAST_SECONDS = 25, 5  # for one look: at most, and below that none begins
-TOLERANCE = 0.001  # metres that two solids may share, for rounding
 LINES, NAMED = 6, 3  # points of one sort that are told, and examples in each
 # How a task says that no solid may run into another.
 NO_CLASH = re.compile(r"\b(?:clash|overlap|interfer|collision|collid|intersect)\w*", re.I)
@@ -45,12 +45,16 @@ class Report:
   faults: list[str] = dataclasses.field(default_factory=list)  # what cannot be read or built, or breaks the schema
   overlaps: list[str] = dataclasses.field(default_factory=list)  # solids that run into each other
   error: str = ""  # why it was not looked at, or not to the end
+  begun: int = 0  # 1 when a program has begun with it
 
   def words(self, name: str) -> str:
     """The report for the agent, "" when there is none."""
-    if not self.about and not self.faults:
+    if not self.about and not self.faults and not self.begun:
       return ""
-    lines = [f"{name}, opened with IfcOpenShell: {self.about or 'no element of it can be shown'}."]
+    lines = [f"{name}, opened with IfcOpenShell: "
+             + (self.about or ("no element of it can be shown" if self.faults else "nothing could be found out about it")) + "."]
+    if self.error:
+      lines.append(f"Not all of it was checked: {self.error}. That can be a limit of the harness and no fault of the file.")
     if self.faults:
       lines += ["Not right in it:"] + [f"- {x}" for x in self.faults]
     if self.overlaps:
@@ -69,27 +73,28 @@ async def look(data: bytes, seconds: float = SECONDS) -> Report:
   key = hashlib.sha256(data).hexdigest()
   if key in _known:
     return _known[key]
-  if seconds < LEAST_SECONDS:
-    return Report(error="there was no time to look at it")
-  report, seconds = Report(), min(seconds, SECONDS)
+  report = Report()
   with tempfile.TemporaryDirectory(prefix="model_") as folder:
     source, target = os.path.join(folder, "model.ifc"), os.path.join(folder, "out")
     with open(source, "wb") as f:
       f.write(data)
-    said = await apart.run("bim", [source, target, f"{seconds:.1f}"], folder, seconds)
+    said, ran = await apart.run("bim", [source, target], folder, min(seconds, SECONDS), LEAST_SECONDS)
     if os.path.exists(target):  # line by line, so that what was found before the time was up counts
       with open(target, encoding="utf-8") as f:
         for line in f:
           if line.endswith("\n"):
             for name, found in json.loads(line).items():
               setattr(report, name, getattr(report, name) + found)
-  if said is None:
-    report.error = report.error or f"it took longer than {seconds:.0f} s"
-  elif not said and not report.error:
-    report.error = "it could not be opened to the end"
-  while len(_known) >= 64:
-    del _known[next(iter(_known))]
-  _known[key] = report
+  if not ran:
+    report.error = "there was no time to look at it"
+  elif said is None:
+    report.error += ("; " if report.error else "") + f"it took longer than {ran:.0f} s"
+  elif not said:
+    report.faults.append("the program that opens it crashes on it, or needs more than 3 GB")
+  if said is not None or ran > 0.9 * SECONDS:  # with more time, another look would find more
+    while len(_known) >= 64:
+      del _known[next(iter(_known))]
+    _known[key] = report
   return report
 
 
@@ -136,15 +141,18 @@ def several(names: list[str], limit: int = NAMED) -> str:
   return ", ".join(names[:limit]) + (f" and {len(names) - limit} more" if len(names) > limit else "")
 
 
-def by_kind(points: list[tuple[str, str]]) -> list[str]:
+def by_kind(points: list[tuple[str, Any]], tell: Callable[[str, Any], tuple[str, str]] = lambda what, where: (what, where)) -> list[str]:
   """Points as (what is wrong, where) in one line for each kind, with the first
-  place and how many there are. Names and numbers make no kind of their own."""
-  kinds: dict[str, list[tuple[str, str]]] = {}
+  place and how many there are. Names and numbers make no kind of their own.
+  `tell` finds the words for the first of a kind, where that takes time."""
+  kinds: dict[str, list[Any]] = {}
   for what, where in points:
-    kinds.setdefault(re.sub(r"'[^']*'|\d+", "*", what), []).append((what, where))
-  lines = [what + (f": {where}" if where else "") + (f" ({len(same)} such places)" if len(same) > 1 else "")
-           for same in kinds.values() for what, where in same[:1]]
-  return lines[:LINES] + ([f"{len(lines) - LINES} other kinds of faults"] if len(lines) > LINES else [])
+    kinds.setdefault(re.sub(r"'[^']*'|\d+", "*", what), [what, where, 0])[2] += 1
+  lines = []
+  for what, where, times in list(kinds.values())[:LINES]:
+    what, where = tell(what, where)
+    lines.append(what + (f": {where}" if where else "") + (f" ({times} such places)" if times > 1 else ""))
+  return lines + ([f"{len(kinds) - LINES} other kinds of faults"] if len(kinds) > LINES else [])
 
 
 def unread(log: str, text: bytes) -> list[str]:
@@ -155,9 +163,9 @@ def unread(log: str, text: bytes) -> list[str]:
       continue  # forge.step_faults says so already
     if said.startswith("Aggregates of"):
       said = "a list is nested deeper than its attribute allows, or holds other values, so it was left out"
-    said = re.sub(r" at offset (\d+)", lambda m: f", in line {text.count(b'\n', 0, int(m[1])) + 1}", said)
-    points.append((short(said, 200), ""))
-  return by_kind(points)
+    points.append((said, ""))
+  line = lambda m: f", in line {text.count(b'\n', 0, int(m[1])) + 1}"
+  return by_kind(points, lambda said, where: (short(re.sub(r" at offset (\d+)", line, said), 200), where))
 
 
 def unbuilt(log: str, names: dict[str, str]) -> list[tuple[str, str]]:
@@ -194,6 +202,14 @@ def invalid(model: Any, text: bytes) -> list[str]:
   """Where the model breaks its schema: a value of another type, one that is
   missing, a GlobalId that is none. Not its where-rules, which working models break too."""
   import ifcopenshell.validate  # pylint: disable=g-import-not-at-top
+
+  def tell(said: str, where: tuple[str, str]) -> tuple[str, str]:
+    number, attribute = where
+    if "." in attribute and attribute in said and (kind := schema_type(model, attribute)):
+      said += f" (the schema wants {kind})"
+    line = re.search(rb"(?<!\w)#%s\s*=[^;]*" % number.encode(), text) if number else None
+    return short(said, 330), short(line[0].decode("utf-8", "replace"), 110) if line else ""
+
   logger = ifcopenshell.validate.json_logger()
   ifcopenshell.validate.validate(model, logger)
   points = []
@@ -215,11 +231,8 @@ def invalid(model: Any, text: bytes) -> list[str]:
       said = f"{attribute} is not valid" + (f" with the value {short(value[1], 60)}" if value else "")
     else:
       said = f"{entity}: {message}"
-    if "." in attribute and attribute in said and (kind := schema_type(model, attribute)):
-      said += f" (the schema wants {kind})"
-    line = re.search(rb"(?m)^\s*(#%s\s*=[^;]*)" % at[1].encode(), text) if at else None
-    points.append((short(said, 330), short(line[1].decode("utf-8", "replace"), 110) if line else ""))
-  return by_kind(points)
+    points.append((said, (at[1] if at else "", attribute)))
+  return by_kind(points, tell)
 
 
 def has_body(product: Any) -> bool:
@@ -234,17 +247,17 @@ def name_of(element: Any) -> str:
   return short(str(getattr(element, "Name", None) or f"#{element.id()}"), 40)
 
 
-def build(model: Any, until: float, say: Callable[..., None]) -> dict[int, Any]:
-  """The triangles of each element with a body, in metres, by the element's id.
-  Tells what there is, how large it is, and what no shape can be built of."""
+def build(model: Any, shapes: dict[int, Any], until: float, say: Callable[..., None]) -> None:
+  """Puts the solid of each element that has a body into `shapes`, by the element's
+  id. Tells what there is, how large it is, and what no shape can be built of."""
   import ifcopenshell  # pylint: disable=g-import-not-at-top
   import ifcopenshell.geom  # pylint: disable=g-import-not-at-top
   import numpy as np  # pylint: disable=g-import-not-at-top
+  import solids  # pylint: disable=g-import-not-at-top
   wanted = {p.id(): p for p in model.by_type("IfcProduct") if has_body(p)}
-  solids: dict[int, Any] = {}
   if not wanted:
     say(about="no element in it has a body")
-    return solids
+    return
   ifcopenshell.get_log()  # what it holds is told already
   settings = ifcopenshell.geom.settings()
   settings.set("use-world-coords", True)
@@ -253,107 +266,104 @@ def build(model: Any, until: float, say: Callable[..., None]) -> dict[int, Any]:
   while more and time.monotonic() < until:
     shape = iterator.get()
     points, faces = np.array(shape.geometry.verts).reshape(-1, 3), np.array(shape.geometry.faces, dtype=int).reshape(-1, 3)
-    if len(faces) and len(faces) > len(solids.get(shape.id, ())):
-      solids[shape.id] = points[faces]
+    if len(faces) and (shape.id not in shapes or len(faces) > len(shapes[shape.id].faces)):
+      shapes[shape.id] = solids.Solid(points, faces)
     more = iterator.next()
-  counts = collections.Counter(wanted[i].is_a() for i in solids).most_common()
-  about = f"{len(solids)} of {len(wanted)} elements with a body have a shape" if len(solids) < len(wanted) else (
-      f"{len(solids)} element{'s' if len(solids) > 1 else ''} with a shape")
-  if solids:
-    low, high = (f([f(t.reshape(-1, 3), axis=0) for t in solids.values()], axis=0) for f in (np.min, np.max))
+  counts = collections.Counter(wanted[i].is_a() for i in shapes).most_common()
+  about = f"{len(shapes)} of {len(wanted)} elements with a body have a shape" if len(shapes) < len(wanted) else (
+      f"{len(shapes)} element{'s' if len(shapes) > 1 else ''} with a shape")
+  if shapes:
+    low, high = np.min([s.low for s in shapes.values()], axis=0), np.max([s.high for s in shapes.values()], axis=0)
     about += (f" ({several([f'{n} {kind}' for kind, n in counts], 5)}), together " + " x ".join(f"{x:.4g}" for x in high - low)
               + f" m, from z = {low[2]:.4g} to {high[2]:.4g} m")
-  say(about=about + (", as far as the time allowed" if more else ""))
+  say(about=about + ("; there was no time to build the others" if more else ""))
   points = unbuilt(ifcopenshell.get_log(), {str(p.GlobalId): f"{p.is_a()} {name_of(p)}" for p in wanted.values()})
-  gone = [p for i, p in wanted.items() if i not in solids]
+  gone = [p for i, p in wanted.items() if i not in shapes]
   if gone and not more:
     say(faults=[f"no shape can be built for {len(gone)} of {len(wanted)} elements with a body, so a program shows nothing there: "
                 + several([f"{p.is_a()} {name_of(p)}" for p in gone], 5)])
   say(faults=by_kind(points))
-  return solids
 
 
-def inside(points: Any, triangles: Any) -> Any:
-  """Which points lie in the solid that these triangles close: a ray upwards
-  from there leaves it an odd number of times."""
+def value(instance: Any, *names: str) -> Any:
+  """instance.A.B, or None where one of them is empty or could not be read."""
+  for name in names:
+    instance = getattr(instance, name, None)
+  return instance
+
+
+class Family:
+  """Which elements are parts of others."""
+
+  def __init__(self, model: Any):
+    self._whole: dict[int, Any] = {}  # what an element is a part of or fills, by its id
+    for r in model.by_type("IfcRelAggregates") + model.by_type("IfcRelNests"):
+      if whole := value(r, "RelatingObject"):
+        self._whole.update({part.id(): whole for part in value(r, "RelatedObjects") or ()})
+    for r in model.by_type("IfcRelFillsElement"):  # a window lies in its wall
+      for void in value(r, "RelatingOpeningElement", "VoidsElements") or ():
+        if (window := value(r, "RelatedBuildingElement")) and (wall := value(void, "RelatingBuildingElement")):
+          self._whole[window.id()] = wall
+
+  def _wholes(self, element: Any) -> dict[int, Any]:
+    line: dict[int, Any] = {}
+    while element and element.id() not in line:
+      line[element.id()] = element
+      element = self._whole.get(element.id())
+    return line
+
+  def may_share(self, one: Any, other: Any) -> bool:
+    """Whether the two are made to lie in each other: one is a part of the other, or
+    both are parts of one stair, roof or curtain wall. In an assembly that is no
+    more than a group, such as a row of cabinets, each part keeps to itself."""
+    a, b = self._wholes(one), self._wholes(other)
+    return one.id() in b or other.id() in a or any(
+        a[i].is_a("IfcElement") and not a[i].is_a("IfcElementAssembly") for i in a.keys() & b.keys())
+
+
+def overlaps(model: Any, shapes: dict[int, Any], until: float) -> tuple[list[str], bool]:
+  """(the solids that share more than a rounding error, by the classes of the two;
+  whether there was time to compare them all)."""
   import numpy as np  # pylint: disable=g-import-not-at-top
-  a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
-  area = (b[:, 1] - c[:, 1]) * (a[:, 0] - c[:, 0]) + (c[:, 0] - b[:, 0]) * (a[:, 1] - c[:, 1])
-  a, b, c, area = (x[np.abs(area) > 1e-12] for x in (a, b, c, area))
-  dx, dy = points[:, :1] - c[:, 0], points[:, 1:2] - c[:, 1]
-  u = ((b[:, 1] - c[:, 1]) * dx + (c[:, 0] - b[:, 0]) * dy) / area
-  v = ((c[:, 1] - a[:, 1]) * dx + (a[:, 0] - c[:, 0]) * dy) / area
-  above = u * a[:, 2] + v * b[:, 2] + (1 - u - v) * c[:, 2] > points[:, 2:]
-  return ((u >= 0) & (v >= 0) & (u + v <= 1) & above).sum(1) % 2 == 1
-
-
-def overlaps(model: Any, solids: dict[int, Any], until: float) -> list[str]:
-  """Solids that share more than a rounding error, by the classes of the two."""
-  import numpy as np  # pylint: disable=g-import-not-at-top
-  whole = {}  # the element that another one is a part of, fills or covers
-  for kind, one, many in (("IfcRelAggregates", "RelatingObject", "RelatedObjects"), ("IfcRelNests", "RelatingObject", "RelatedObjects")):
-    for r in model.by_type(kind):
-      whole.update({x.id(): getattr(r, one).id() for x in getattr(r, many) or ()})
-  for r in model.by_type("IfcRelFillsElement"):  # a window lies in its wall
-    for v in r.RelatingOpeningElement.VoidsElements if r.RelatingOpeningElement else ():
-      whole[r.RelatedBuildingElement.id()] = v.RelatingBuildingElement.id()
-
-  def part_of(one: int, other: int) -> bool:
-    for _ in range(30):
-      one = whole.get(one, other if one == other else 0)
-      if one in (0, other):
-        return one == other
-    return False
-
-  ids, full, room = [], [], []
-  for i, t in solids.items():
-    element = model.by_id(i)
-    cross = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
-    if any(element.is_a(x) for x in NO_THING) or np.linalg.norm(cross.sum(0)) > 1e-4 * np.linalg.norm(cross, axis=1).sum():
-      continue  # the second: its surface is not closed
-    size = np.ptp(t.reshape(-1, 3), axis=0).prod()
-    ids.append(i)
-    full.append(abs(np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() / 6) > 0.999 * size)  # it fills its box
-    room.append(element.is_a("IfcSpatialElement") or element.is_a("IfcSpatialStructureElement"))
-  if len(ids) < 2:
-    return []
-  low, high = (np.array([f(solids[i].reshape(-1, 3), axis=0) for i in ids]) for f in (np.min, np.max))
+  import solids  # pylint: disable=g-import-not-at-top
+  things = [(model.by_id(i), solid) for i, solid in shapes.items()]
+  things = [(e, solid) for e, solid in things if not any(e.is_a(x) for x in NO_THING)]
+  if len(things) < 2:
+    return [], True
+  family = Family(model)
+  room = [e.is_a("IfcSpatialElement") or e.is_a("IfcSpatialStructureElement") for e, _ in things]
+  low, high = np.array([solid.low for _, solid in things]), np.array([solid.high for _, solid in things])
   order = np.argsort(low[:, 0])
   starts = low[order, 0]
-  steps = (np.arange(5) + 0.5) / 5
-  grid = np.stack(np.meshgrid(steps + 0.0137, steps + 0.0291, steps + 0.0073, indexing="ij"), -1).reshape(-1, 3)
   found: dict[tuple[str, str], list[tuple[float, str]]] = {}
-  for n, k in enumerate(order):
-    if time.monotonic() > until:
-      break
-    near = order[n + 1:np.searchsorted(starts, high[k, 0] - TOLERANCE)]
-    shared = np.minimum(high[k], high[near]) - np.maximum(low[k], low[near])
-    for j, size in zip(near, shared):
-      if size.min() <= TOLERANCE or room[k] != room[j] or part_of(ids[k], ids[j]) or part_of(ids[j], ids[k]):
-        continue
-      if not (full[k] and full[j]):
-        points = np.maximum(low[k], low[j]) + grid * size
-        both = np.ones(len(points), bool)
-        for x in (k, j):
-          if not full[x]:
-            both &= inside(points, solids[ids[x]])
-        if not both.any():
+  try:
+    for n, k in enumerate(order):
+      near = order[n + 1:np.searchsorted(starts, high[k, 0] - solids.TOLERANCE)]
+      near = near[(np.minimum(high[k], high[near]) - np.maximum(low[k], low[near]) > solids.TOLERANCE).all(1)]
+      for j in near if len(near) else (k,):
+        if time.monotonic() > until:
+          raise TimeoutError
+        (one, a), (other, b) = things[k], things[j]
+        if j == k or room[k] != room[j] or not (a.closed and b.closed) or family.may_share(one, other):
           continue
-        size = np.ptp(points[both], axis=0) + size / 5
-        if size.min() <= TOLERANCE:
-          continue
-      one, other = sorted((model.by_id(ids[k]), model.by_id(ids[j])), key=lambda e: (e.is_a(), name_of(e)))
-      found.setdefault((one.is_a(), other.is_a()), []).append((size.min(), f"{name_of(one)} and {name_of(other)}"))
+        if met := solids.meet(a, b, until):
+          one, other = sorted((one, other), key=lambda e: (e.is_a(), name_of(e)))
+          where = f"by {1000 * met[0]:.0f} mm" if met[0] else "near ({:.2f}, {:.2f}, {:.2f}) m".format(*met[1])
+          found.setdefault((one.is_a(), other.is_a()), []).append((met[0], f"{name_of(one)} and {name_of(other)} {where}"))
+    every = True
+  except TimeoutError:
+    every = False
   lines = []
   for (one, other), pairs in sorted(found.items(), key=lambda x: -len(x[1])):
     pairs.sort(key=lambda p: (-round(p[0], 3), p[1]))
     lines.append(f"{len(pairs)} pair{'s' if len(pairs) > 1 else ''} of {one if one == other else f'{one} and {other}'}: "
-                 + several([f"{names} by {1000 * deep:.0f} mm" for deep, names in pairs]))
-  return lines[:LINES] + ([f"{len(lines) - LINES} other pairs of classes"] if len(lines) > LINES else [])
+                 + several([names for _, names in pairs]))
+  return lines[:LINES] + ([f"{len(lines) - LINES} other pairs of classes"] if len(lines) > LINES else []), every
 
 
-def examine(source: str, seconds: float, say: Callable[..., None]) -> None:
+def examine(source: str, until: float, say: Callable[..., None]) -> None:
   import ifcopenshell  # pylint: disable=g-import-not-at-top
+  say(begun=1)
   began = time.monotonic()
   with open(source, "rb") as f:
     text = f.read()
@@ -363,13 +373,24 @@ def examine(source: str, seconds: float, say: Callable[..., None]) -> None:
     say(faults=[f"IfcOpenShell cannot open it: {short(str(exc).replace(source, 'the file'), 200)}"])
     return
   say(faults=unread(ifcopenshell.get_log(), text))
-  solids = build(model, began + 0.5 * seconds, say)
-  say(overlaps=overlaps(model, solids, began + 0.7 * seconds))
-  say(faults=invalid(model, text))
+  shapes: dict[int, Any] = {}
+
+  def compare() -> None:
+    lines, every = overlaps(model, shapes, began + 0.7 * (until - began))
+    say(overlaps=lines, about="" if every else "; there was no time to compare every solid with those next to it")
+
+  failed: list[str] = []
+  for what, work in (("its shapes", lambda: build(model, shapes, began + 0.5 * (until - began), say)),
+                     ("whether solids run into each other", compare), ("its schema", lambda: say(faults=invalid(model, text)))):
+    try:  # what one of them stumbles over leaves the others as they are
+      work()
+    except Exception as exc:  # pylint: disable=broad-except
+      say(error=("; " if failed else "") + short(f"{what} ({type(exc).__name__}: {exc})", 200))
+      failed.append(what)
 
 
-def main(args: list[str]) -> None:
-  source, target, seconds = args
+def main(args: list[str], until: float) -> None:
+  source, target = args
   with open(target, "w", encoding="utf-8") as out:
 
     def say(**found: Any) -> None:
@@ -377,11 +398,9 @@ def main(args: list[str]) -> None:
       out.flush()
 
     try:
-      examine(source, float(seconds), say)
+      examine(source, until, say)
     except ImportError as exc:
       say(error=f"this harness cannot open models here ({exc})")
     except MemoryError:
       say(error="it is too large")
-    except Exception as exc:  # pylint: disable=broad-except
-      say(error=short(f"{type(exc).__name__}: {exc}", 200))
   print("done")

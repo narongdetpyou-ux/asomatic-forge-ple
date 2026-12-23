@@ -8,7 +8,9 @@ import asyncio
 import importlib.util
 import os
 import random
+import tempfile
 import time
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -28,6 +30,7 @@ needs_library = unittest.skipUnless(INSTALLED, "not installed: ifcopenshell")
 WALL = (1000, 200, 3000)  # length, width, height in millimetres
 TASK = "Build the model of the two walls and save it as /app/output/model.ifc."
 OUTLINE = "((0.,0.),(1000.0,0.),(1000.0,200.0),(0.,200.0),(0.,0.))"
+RISES, FALLS = (0.70710678, 0.70710678), (0.70710678, -0.70710678)  # the length of a wall points to the upper or the lower right
 
 
 def guid(n):
@@ -60,6 +63,11 @@ def walls(*boxes, schema="IFC4", more=""):
           f"FILE_SCHEMA(('{schema}'));\nENDSEC;\nDATA;\n" + "\n".join(lines) + f"\n{more}ENDSEC;\nEND-ISO-10303-21;\n")
 
 
+def extended(text, *lines):
+  """The model with more instances at its end."""
+  return text.replace("ENDSEC;\nEND-", "\n".join(lines) + "\nENDSEC;\nEND-")
+
+
 APART = walls(("A", (0, 0, 0), WALL), ("B", (2000, 0, 0), WALL))
 NESTED = APART.replace(OUTLINE, f"({OUTLINE})")  # each list of points one level too deep
 
@@ -73,7 +81,8 @@ class FormTest(unittest.TestCase):
   def test_a_right_file_has_no_fault(self):
     for text in (APART, APART.replace("'A'", "'It''s wall #999 (a; b)'"), APART.replace("DATA;\n", "DATA;\n/* it's #5=X( */\n"), "\ufeff" + APART,
                  APART.replace("DATA;\n", "DATA;\n#900=(NAMED_UNIT(*)SI_UNIT($,.METRE.)LENGTH_UNIT());\n"), APART.replace("\n", "\r\n"),
-                 APART.replace("'A'", "'a name that goes on\nin the next line'")):
+                 APART.replace("'A'", "'a name that goes on\nin the next line'"), APART + "SIGNATURE;\nMIIB+a/b==\nENDSEC;\n",
+                 APART.replace("ENDSEC;\nDATA;", "ENDSEC;\nREFERENCE;\n#990=<other.ifc#wall>;\nENDSEC;\nDATA;").replace("(#30,", "(#990,#30,")):
       self.assertEqual(self.faults(text), [])
       self.assertEqual(self.faults(text, "/app/part.STEP"), [])
 
@@ -86,7 +95,8 @@ class FormTest(unittest.TestCase):
         (("'A'", "'A"), "in line 29 a quote is not closed"),
         (("DATA;\n", "DATA;\nfoo;\n"), "no instance of the form #1=NAME(...);: line 8"),
         (("$,$);\n#40", "$,$)\n#40"), "no ; between two instances: line 29"),
-        (("END-ISO-10303-21;", ""), "the file does not end with END-ISO-10303-21;, so it is cut off or not finished")):
+        (("END-ISO-10303-21;", ""), "the file does not end with END-ISO-10303-21;, so it is cut off or not finished"),
+        (("END-ISO-10303-21;\n", "END-ISO-10303-21;\n#7=X();\n"), "something follows END-ISO-10303-21; in line 44")):
       faults = self.faults(APART.replace(*change))
       self.assertIn(said, faults, change)
       self.assertFalse(forge.broken(faults), "some programs open it all the same, so nothing may write over it")
@@ -100,6 +110,14 @@ class FormTest(unittest.TestCase):
     faults = self.faults(walls(*((f"W{i}", (2000 * i, 0, 0), WALL) for i in range(4000))).replace("3000.0);", "3000.0));"))
     self.assertIn("and 3997 more", faults[0])
     self.assertLess(time.monotonic() - began, 5)
+
+  def test_a_long_text_in_the_file_takes_no_room(self):
+    text = APART.replace("'A'", "'" + "a" * 2_000_000 + "'")
+    tracemalloc.start()
+    self.assertEqual(self.faults(text), [])
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    self.assertLess(peak, 20 * len(text))
 
 
 @needs_library
@@ -138,15 +156,15 @@ class LookTest(unittest.TestCase):
       self.assertIn(said, "\n".join(self.look(APART.replace(*change)).faults), change)
 
   def test_solids_that_run_into_each_other(self):
-    corner = (0.70710678, 0.70710678)  # its length points to the upper right
     for boxes, said in (
         ([("A", (0, 0, 0), WALL), ("B", (1000, 0, 0), WALL)], []),  # they touch
         ([("A", (0, 0, 0), WALL), ("B", (999.5, 0, 0), WALL)], []),  # half a millimetre is rounding
         ([("A", (0, 0, 0), WALL), ("B", (900, 0, 0), WALL)], ["1 pair of IfcWall: A and B by 100 mm"]),
         ([("A", (0, 0, 0), WALL), ("B", (900, 0, 0), WALL), ("C", (0, 0, -300), (2000, 200, 310), (1.0, 0.0), "IFCSLAB")],
          ["2 pairs of IfcSlab and IfcWall: C and A by 10 mm, C and B by 10 mm", "1 pair of IfcWall: A and B by 100 mm"]),
-        ([("A", (0, 0, 0), (1000, 1000, 100)), ("B", (1400, 693, 0), (1000, 1000, 100), corner)], []),  # only their boxes meet
-        ([("A", (0, 0, 0), (1000, 1000, 100)), ("B", (1200, 493, 0), (1000, 1000, 100), corner)], ["1 pair of IfcWall: A and B by 100 mm"]),
+        ([("A", (0, 0, 0), (1000, 1000, 100)), ("B", (1400, 693, 0), (1000, 1000, 100), RISES)], []),  # only their boxes meet
+        ([("A", (0, 0, 0), (1000, 1000, 100)), ("B", (1200, 493, 0), (1000, 1000, 100), RISES)], ["1 pair of IfcWall: A and B by 100 mm"]),
+        ([("A", (0, 0, 0), (10000, 100, 3000), RISES), ("B", (0, 7070, 0), (10000, 100, 3000), FALLS)], ["1 pair of IfcWall: A and B by 100 mm"]),
     ):
       got = self.look(walls(*boxes)).overlaps
       self.assertEqual(len(got), len(said), (boxes, got))
@@ -156,12 +174,48 @@ class LookTest(unittest.TestCase):
   def test_a_part_may_lie_in_its_whole_and_a_window_in_its_wall(self):
     two = walls(("A", (0, 0, 0), WALL), ("B", (100, 0, 500), (500, 200, 500)))
     self.assertEqual(len(self.look(two).overlaps), 1)
-    self.assertEqual(self.look(two.replace("ENDSEC;\nEND-", f"#900=IFCRELAGGREGATES('{guid(900)}',$,$,$,#30,(#50));\nENDSEC;\nEND-")).overlaps, [])
+    self.assertEqual(self.look(extended(two, f"#900=IFCRELAGGREGATES('{guid(900)}',$,$,$,#30,(#50));")).overlaps, [])
     window = two.replace("IFCWALL('" + guid(1040), "IFCWINDOW('" + guid(1040)).replace("#49,$,$);", "#49,$,$,$,$,$,$);")
-    more = (f"#901=IFCOPENINGELEMENT('{guid(901)}',$,'O',$,$,#43,#49,$,$);\n#902=IFCRELVOIDSELEMENT('{guid(902)}',$,$,$,#30,#901);\n"
-            f"#903=IFCRELFILLSELEMENT('{guid(903)}',$,$,$,#901,#50);\n")
+    more = (f"#901=IFCOPENINGELEMENT('{guid(901)}',$,'O',$,$,#43,#49,$,$);", f"#902=IFCRELVOIDSELEMENT('{guid(902)}',$,$,$,#30,#901);",
+            f"#903=IFCRELFILLSELEMENT('{guid(903)}',$,$,$,#901,#50);")
     self.assertEqual(len(self.look(window).overlaps), 1)
-    self.assertEqual(self.look(window.replace("ENDSEC;\nEND-", more + "ENDSEC;\nEND-")).overlaps, [])
+    self.assertEqual(self.look(extended(window, *more)).overlaps, [])
+
+  def test_the_parts_of_a_curtain_wall_may_share_space_and_those_of_a_group_may_not(self):
+    parts = walls(("A", (0, 0, 0), WALL), ("B", (400, 0, 0), WALL))
+    for kind, pairs in (("IFCCURTAINWALL('%s',$,'W',$,$,#10,$,$,$);", 0), ("IFCELEMENTASSEMBLY('%s',$,'G',$,$,#10,$,$,$,$);", 1)):
+      whole = extended(parts, "#900=" + kind % guid(900), f"#901=IFCRELAGGREGATES('{guid(901)}',$,$,$,#900,(#30,#50));")
+      self.assertEqual(len(self.look(whole).overlaps), pairs, kind)
+
+  def test_an_empty_relation_hides_nothing(self):
+    into = walls(("A", (0, 0, 0), WALL), ("B", (400, 0, 0), WALL))
+    report = self.look(extended(into, f"#900=IFCRELNESTS('{guid(900)}',$,$,$,$,(#30));", f"#901=IFCRELFILLSELEMENT('{guid(901)}',$,$,$,$,$);"))
+    self.assertEqual((report.overlaps, report.error), (["1 pair of IfcWall: A and B by 200 mm"], ""))
+    self.assertIn("IfcRelNests.RelatingObject is required, and it is empty", "\n".join(report.faults))
+
+  def test_a_step_that_fails_leaves_the_others(self):
+    said = {"about": "", "faults": [], "error": ""}
+    say = lambda **found: said.update({k: said[k] + v for k, v in found.items() if k in said})
+    with tempfile.TemporaryDirectory() as folder, mock.patch.object(bim, "overlaps", side_effect=ValueError("odd")):
+      with open(os.path.join(folder, "m.ifc"), "w", encoding="utf-8") as f:
+        f.write(APART.replace(guid(1020), "_" + guid(1020)[1:]))
+      bim.examine(f.name, time.monotonic() + 20, say)
+    self.assertIn("2 elements with a shape", said["about"])
+    self.assertIn("GlobalId is not valid", said["faults"][0])
+    self.assertEqual(said["error"], "whether solids run into each other (ValueError: odd)")
+
+  def test_a_large_file_with_faults_is_read_to_the_end(self):
+    report = self.look(APART.replace("3000.0)", "3000)").replace("DATA;\n", "DATA;\n" + "\n" * 80_000))
+    self.assertIn("IfcExtrudedAreaSolid.Depth is not valid with the value 3000", "\n".join(report.faults))
+    self.assertEqual(report.error, "")
+
+  def test_what_there_was_no_time_for_is_said(self):
+    import ifcopenshell  # pylint: disable=g-import-not-at-top
+    model, shapes, said = ifcopenshell.file.from_string(walls(("A", (0, 0, 0), WALL), ("B", (400, 0, 0), WALL))), {}, []
+    bim.build(model, shapes, time.monotonic() + 20, lambda **found: said.append(found))
+    self.assertEqual((len(bim.overlaps(model, shapes, time.monotonic() + 20)[0]), bim.overlaps(model, shapes, 0.0)), (1, ([], False)))
+    bim.build(model, {}, 0.0, lambda **found: said.append(found))
+    self.assertEqual(said[-2]["about"], "0 of 2 elements with a body have a shape; there was no time to build the others")
 
   def test_a_file_that_is_no_model(self):
     report = self.look("hello")
@@ -178,13 +232,40 @@ class LookTest(unittest.TestCase):
     self.assertFalse(self.look(APART.replace("'A'", "'too late'")).error, "the look that had no time is made up for")
 
   def test_what_was_found_before_the_time_was_up_counts(self):
-    async def late(module, args, folder, seconds):
+    text = APART.replace("'A'", "'late'")
+    with self.ended('{"begun": 1}\n{"about": "9 elements"}\n{"faults": ["one"]}\n{"faults": ["cut o', None, 6.0):
+      report = self.look(text, seconds=6)
+    self.assertEqual((report.about, report.faults, report.error), ("9 elements", ["one"], "it took longer than 6 s"))
+    self.assertIn("Not all of it was checked: it took longer than 6 s. That can be a limit of the harness", report.words("m.ifc"))
+    with self.ended('{"begun": 1}\n', None, bim.SECONDS):
+      full = self.look(text)
+      self.assertIn("nothing could be found out about it.", full.words("m.ifc"))
+    self.assertIs(self.look(text), full, "a look that had all the time is not made again, one that had little is")
+
+  def ended(self, wrote, said, ran):
+    """As if the process that opens a model had written and printed this in so many seconds."""
+    async def run(module, args, *rest):
+      del module, rest
       with open(args[1], "w", encoding="utf-8") as f:
-        f.write('{"about": "9 elements"}\n{"faults": ["one"]}\n{"faults": ["cut o')
-    with mock.patch.object(apart, "run", late):
-      report = self.look(APART.replace("'A'", "'late'"))
-    self.assertEqual((report.about, report.faults), ("9 elements", ["one"]))
-    self.assertIn("took longer", report.error)
+        f.write(wrote)
+      return said, ran
+    return mock.patch.object(apart, "run", run)
+
+  def test_a_file_that_crashes_the_program_is_told(self):
+    with self.ended('{"begun": 1}\n', b"", 1.0):
+      report = self.look(APART.replace("'A'", "'crash'"))
+    self.assertIn("- the program that opens it crashes on it", report.words("m.ifc"))
+    with self.ended('{"error": "this harness cannot open models here (no library)"}\n', b"done\n", 1.0):
+      self.assertEqual(self.look(APART.replace("'A'", "'none'")).words("m.ifc"), "", "the agent can do nothing about it")
+
+  def test_the_wait_for_a_turn_is_part_of_the_time(self):
+    async def wait():
+      async with apart._turns:
+        began = time.monotonic()
+        return await apart.run("bim", [], ".", 0.5, 0.2), time.monotonic() - began
+    result, took = asyncio.run(wait())
+    self.assertEqual(result, (None, 0.0))
+    self.assertLess(took, 0.5)
 
   def test_the_library_is_proved_at_the_start(self):
     self.assertEqual(asyncio.run(bim.proved()), "ok")

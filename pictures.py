@@ -80,9 +80,9 @@ async def view(file: bytes, name: str, page: Any = 1, region: Any = None) -> Pic
     source, target = os.path.join(folder, "in"), os.path.join(folder, "out")
     with open(source, "wb") as f:
       f.write(file)
-    said = await apart.run("pictures", [source, target, str(page), *map(str, box)], folder, SECONDS)
+    said, ran = await apart.run("pictures", [source, target, str(page), *map(str, box)], folder, SECONDS)
     if said is None:
-      raise Unshown(f"opening it took longer than {SECONDS} s")
+      raise Unshown(f"opening it took longer than {ran:.0f} s" if ran else "other files were being opened all the time, so ask for it again")
     try:
       told = json.loads(said)
     except ValueError:
@@ -244,7 +244,8 @@ def show(source: str, target: str, page: int, box: list[float]) -> dict[str, Any
   return {**told, "size": list(image.size), "mime": mime}
 
 
-def main(args: list[str]) -> None:
+def main(args: list[str], until: float) -> None:
+  del until  # the process is ended then
   source, target, page, *box = args
   try:
     told = show(source, target, int(page), [float(x) for x in box])

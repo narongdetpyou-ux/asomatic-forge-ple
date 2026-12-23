@@ -48,6 +48,7 @@ class PaceTest(RunTest):
     self.assertEqual(self.told(r"\n\[.* left\]"), {
         "\n[19 minutes left]": 1, "\n[19 minutes and 88% of the budget for model calls left]": 2,
         "\n[19 minutes and 69% of the budget for model calls left]": 3})
+    self.assertEqual([e["spent"] for e in rig.rescue_check.events("call")][:4], [0.0, 0.12, 0.31, 0.31])
 
   def test_without_a_word_of_money_only_the_clock_counts(self):
     self.spend([None], LOOK, LOOK, BOTH, DONE)
