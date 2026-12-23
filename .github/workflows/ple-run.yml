@@ -1567,7 +1567,7 @@ jobs:
       matrix:
         task: ${{ fromJSON(needs.budget-tasks.outputs.tasks) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 210
     env:  # as above, and the task
       LIVE: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) && '--live' || '' }}
       CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) && 'main-01' || format('rehearsal-{0}', github.run_number) }}
@@ -1645,6 +1645,13 @@ jobs:
           done
           cat gateway.log
 
+      # Beside the run, never in it: copies of what the task's container holds of the
+      # deliverables, for the plot of the score against the budget. It may fail, and
+      # it ends when the harness has ended.
+      - name: Watch the deliverables grow
+        run: |
+          (cd ple && exec uv run python ../entry/tools/dev_curve.py watch --task "$TASK" --out ../curve) > watch.log 2>&1 < /dev/null &
+
       - name: Run the task through the budget gateway
         id: run
         timeout-minutes: 150
@@ -1709,7 +1716,7 @@ jobs:
         run: |
           mkdir -p ple/runs
           printf '%s\n' "$PROVIDER_KEY" "$HF_TOKEN" | grep . > "$RUNNER_TEMP/all_keys" || true
-          if [ -s "$RUNNER_TEMP/all_keys" ] && grep -rqFf "$RUNNER_TEMP/all_keys" ple/runs $(ls account.json gateway.log litellm.log 2>/dev/null); then
+          if [ -s "$RUNNER_TEMP/all_keys" ] && grep -rqFf "$RUNNER_TEMP/all_keys" ple/runs $(ls -d account.json gateway.log litellm.log watch.log curve 2>/dev/null); then
             echo "::error::a key is in the results: nothing is exported"
             exit 1
           fi
@@ -1729,7 +1736,7 @@ jobs:
               \( -name results.json -o -name export.json -o -name result.json -o -path '*/agent/*' \) \) \) -print0 \
               | xargs -0 -r cp --parents -t "$stage/run")
           fi
-          for f in account.json gateway.log litellm.log; do if [ -f "$f" ]; then cp "$f" "$stage/"; fi; done
+          for f in account.json gateway.log litellm.log watch.log curve/versions.json; do if [ -f "$f" ]; then cp "$f" "$stage/"; fi; done
           tar -czf "$RUNNER_TEMP/trace.tgz" -C "$stage" .
           TRACE_PASS=$(openssl rand -hex 32)
           export TRACE_PASS
@@ -1751,6 +1758,17 @@ jobs:
           path: ${{ runner.temp }}/bundle/
           if-no-files-found: ignore
           retention-days: 90
+
+      # Those copies, graded by the kit as it grades an entry's artifacts/. No model
+      # is asked: the gateway is gone, and with it the keys. The log gets the numbers,
+      # and the kit's last lines for a copy that it did not grade.
+      - name: Grade the copies where a program grades
+        if: steps.run.outputs.graded == 'yes'
+        continue-on-error: true
+        timeout-minutes: 30
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: cd ple && uv run python ../entry/tools/dev_curve.py grade --task "$TASK" --entry ../entry --account ../account.json --out ../curve
 
       # The jobs that wait start only after one that passed.
       - name: Say whether the next task may start

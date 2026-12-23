@@ -43,6 +43,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import signal
 import sys
 import threading
@@ -436,9 +437,19 @@ class ExitHandler(kaggle_proxy.Handler):
 
 
 def rehearse(body: dict[str, Any], n: int) -> tuple[int, list[Any]]:
-  """The mock's answer to the n-th call, in Google's form."""
+  """The mock's answer to the n-th call, in Google's form. Where a command can be
+  run, the first two answers write the file that the task asks for (a zip file with
+  nothing in it, or a line of text): a rehearsal is to deliver something too."""
   del n
-  return 200, [{"candidates": [{"content": {"role": "model", "parts": [{"text": "MOCK rehearsal answer: no model was called."}]}, "finishReason": "STOP"}],
+  parts = [p for m in body.get("contents") or [] for p in m.get("parts") or []]
+  asked = " ".join(str(p.get("text") or "") for p in parts[:4])
+  file = re.search(r"`(/[^`\s'\"$\\\\]+/(?:output|submission)/[^`\s/'\"$\\\\]+\.\w+)`", asked)
+  ran = sum("functionResponse" in p or "function_response" in p for p in parts)
+  part = {"text": "MOCK rehearsal answer: no model was called."}
+  if file and ran < 2 and '"bash"' in json.dumps(body.get("tools") or []):
+    text = "PK\\005\\006" + "\\000" * 18 if file[1].endswith(".zip") else f"# MOCK rehearsal, version {ran + 1}: no model was called."
+    part = {"functionCall": {"name": "bash", "args": {"command": f"sleep {10 * ran}; mkdir -p {shlex.quote(os.path.dirname(file[1]))} && printf '{text}' > {shlex.quote(file[1])}"}}}
+  return 200, [{"candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
                 "usageMetadata": {"promptTokenCount": len(json.dumps(body)) // 4, "candidatesTokenCount": 10, "thoughtsTokenCount": 5,
                                   "totalTokenCount": len(json.dumps(body)) // 4 + 15}}]
 

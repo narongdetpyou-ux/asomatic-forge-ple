@@ -19,6 +19,7 @@ import threading
 import time
 import unittest
 import unittest.mock
+import zipfile
 
 import rig  # skips on a bare Python
 import yaml
@@ -680,6 +681,40 @@ class ServeTest(GatewayCase):
     self.assertEqual((process.returncode, json.loads(told)["phase"]), (0, "new"), "nobody asked, so it may start again")
 
 
+class MockTest(unittest.TestCase):
+  """What stands in for Google in a rehearsal."""
+
+  TOOLS = [{"functionDeclarations": [{"name": "bash"}]}]
+
+  def answer(self, text, ran=0, tools=None):
+    contents = [{"role": "user", "parts": [{"text": text}]}] + [{"role": "user", "parts": [{"functionResponse": {"name": "bash"}}]}] * ran
+    status, (piece,) = gateway.rehearse({"contents": contents, "tools": self.TOOLS if tools is None else tools}, 1)
+    self.assertEqual(status, 200)
+    part, = piece["candidates"][0]["content"]["parts"]
+    return part.get("text") or part["functionCall"]["args"]["command"]
+
+  def test_it_hands_in_the_file_that_is_asked_for(self):
+    with tempfile.TemporaryDirectory() as folder:
+      for name, opens in (("output/submission.zip", True), ("submission/model.txt", False)):
+        path = f"{folder}/work/{name}"
+        seen = []
+        for ran in (0, 1):
+          command = self.answer(f"Write it to `{path}`.", ran)
+          self.assertIn(f"sleep {10 * ran};", command)
+          subprocess.run(["sh", "-c", command.replace("sleep 10", "sleep 0")], check=True)
+          with open(path, "rb") as f:
+            seen.append(f.read())
+        self.assertEqual(zipfile.is_zipfile(path), opens)
+        self.assertEqual(seen[0] == seen[1], opens, "a new version, or the same empty file written again")
+        self.assertIn("no model was called", self.answer(f"Write it to `{path}`.", 2))
+
+  def test_or_it_only_answers(self):
+    self.assertIn(" '/a;id>x;/output/a.zip'", self.answer("Write it to `/a;id>x;/output/a.zip`."))
+    for text, tools in (("Write a memo.", None), ("Write it to `output/a.zip`.", None), ("Write it to `/app/$(id)/output/a.zip`.", None), ("Write it to `/app/output/a.zip`.", [])):
+      with self.subTest(text=text, tools=tools):
+        self.assertEqual(self.answer(text, tools=tools), "MOCK rehearsal answer: no model was called.")
+
+
 class WorkflowTest(unittest.TestCase):
   """The jobs `budget-tasks` and `budget` in ple-run.yml: what starts them, for
   which tasks, and who gets which key."""
@@ -747,8 +782,9 @@ class WorkflowTest(unittest.TestCase):
 
   def test_the_account_is_there_before_and_saved_after(self):
     names = [step.get("name") for step in self.job["steps"]]
-    order = ["Get the campaign's account", "Claim the task before any model call", "Start the budget gateway", "Run the task through the budget gateway", "Write the account down",
-             "Save the account", "Hold the results back if a key is in them", "Export the results (encrypted)", "Upload the encrypted results"]
+    order = ["Get the campaign's account", "Claim the task before any model call", "Start the budget gateway", "Watch the deliverables grow", "Run the task through the budget gateway",
+             "Write the account down", "Save the account", "Hold the results back if a key is in them", "Export the results (encrypted)", "Upload the encrypted results",
+             "Grade the copies where a program grades"]
     self.assertEqual([n for n in names if n in order], order)
     for name in ("Write the account down", "Save the account"):
       self.assertTrue(self.steps[name]["if"].startswith("always()"), name)
@@ -775,6 +811,22 @@ class WorkflowTest(unittest.TestCase):
                          sorted(["gateway.log"] + ["run/" + name for name in common + extra]))
     self.assertEqual(names[-1], "Say whether the next task may start", "after everything is saved")
     self.assertIn("steps.account.outcome == 'success'", self.steps[names[-1]]["if"])
+
+  def test_the_curve_costs_the_run_nothing(self):
+    watch, grade = self.steps["Watch the deliverables grow"], self.steps["Grade the copies where a program grades"]
+    self.assertTrue(watch["run"].rstrip().endswith("&"), "beside the run")
+    self.assertNotIn("env", watch)
+    self.assertEqual((grade["if"], grade["continue-on-error"], set(grade["env"])), ("steps.run.outputs.graded == 'yes'", True, {"HF_TOKEN"}), "no key, and no way to fail the job")
+    minutes = self.steps["Run the task through the budget gateway"]["timeout-minutes"] + grade["timeout-minutes"]
+    self.assertLessEqual(minutes + 30, self.job["timeout-minutes"], "a job that is cut says nothing about the next task")
+    folder = self.folder({"results.json": "{}"})
+    for name in ("curve/versions.json", "curve/1/deliverables/files/app/a.zip", "watch.log"):
+      os.makedirs(os.path.dirname(os.path.join(folder, name)), exist_ok=True)
+      with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+        f.write("a copy")
+    self.shell(self.steps["Export the results (encrypted)"], folder, TASK="made-up")
+    self.assertEqual(sorted(os.listdir(os.path.join(folder, "temp", "stage"))), ["gateway.log", "run", "versions.json", "watch.log"])
+    self.assertEqual(self.shell(self.steps["Hold the results back if a key is in them"], folder, PROVIDER_KEY="copy", HF_TOKEN="")[0], 1)
 
   def test_only_a_real_key_holds_the_results_back(self):
     step = self.steps["Hold the results back if a key is in them"]
