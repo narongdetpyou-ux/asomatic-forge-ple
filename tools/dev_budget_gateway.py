@@ -56,7 +56,7 @@ from dev_budget import TEMPLATE_TOKENS, Account, Refused
 from kaggle_proxy import CONNECT_SEC, MAX_ANSWER, MAX_BODY, READ_SEC
 
 GOOGLE, BASE = "generativelanguage.googleapis.com", "/v1beta"
-MAX_PROMPT, MAX_OUTPUT = 1_048_576, 65_536  # https://aistudio.google.com/docs/models/gemini-3.8-flash
+MAX_PROMPT, MAX_OUTPUT = 1_048_576, 65_536  # both of Gemini 3.8 Flash and of 3.1 Flash-Lite: https://ai.google.dev/gemini-api/docs/models
 IMAGE_TOKENS = 2_500  # for a picture, whatever its size: 2,240 at the finest, https://ai.google.dev/gemini-api/docs/media-resolution
 WAIT_SEC = 10  # for the solver's last calls to end once the judge asks
 NUMBER = "x-budget-id"
@@ -171,6 +171,7 @@ class Desk:
 
   def __init__(self, account: Account, task: str):
     self.account, self.name, self.lock = account, task, threading.Lock()
+    self.models = account.models()  # by role
     self.tickets: dict[str, Ticket] = {}
     self.counted: collections.deque[tuple[Outline, int]] = collections.deque(maxlen=KNOWN)
     self.last = 0  # what Google counted for the newest prompt
@@ -198,11 +199,12 @@ class Desk:
           return
         time.sleep(0.1)
 
-  def take(self, number: str | None) -> Ticket | None:
-    """The request a call belongs to, once."""
+  def take(self, number: str | None, model: str) -> Ticket | None:
+    """The request a call belongs to, once, and only for its role's model: the
+    account counts with that one's price."""
     with self.lock:
       ticket = self.tickets.get(number or "")
-      if ticket is None or ticket.used:
+      if ticket is None or ticket.used or model != self.models[ticket.role]:
         return None
       ticket.used = True
       return ticket
@@ -280,9 +282,9 @@ class Meter(kaggle_proxy.Meter):
 class Front(kaggle_proxy.Proxy):
   """Where the harness and the judge ask, each with its own key."""
 
-  def __init__(self, address: tuple[str, int], keys: dict[str, str], desk: Desk, model: str, port: int, master: str):
+  def __init__(self, address: tuple[str, int], keys: dict[str, str], desk: Desk, port: int, master: str):
     super().__init__(address, keys, desk, self, self.reach)
-    self.names, self.upstream = {"solver": model, "judge": model + "-judge"}, {"solver": model, "judge": model}
+    self.names, self.upstream = {**desk.models, "judge": desk.models["judge"] + "-judge"}, desk.models
     self.port, self.master = port, master
 
   def get(self) -> tuple[str, str, str]:
@@ -309,9 +311,9 @@ class Exit(http.server.ThreadingHTTPServer):
 
   daemon_threads = True
 
-  def __init__(self, port: int, desk: Desk, model: str, by: str, word: str, key: str, connect: Any, host: str = GOOGLE):
+  def __init__(self, port: int, desk: Desk, by: str, word: str, key: str, connect: Any, host: str = GOOGLE):
     super().__init__(("127.0.0.1", port), ExitHandler)
-    self.desk, self.model, self.by, self.word, self.key, self.connect, self.host = desk, model, by, word, key, connect, host
+    self.desk, self.by, self.word, self.key, self.connect, self.host = desk, by, word, key, connect, host
 
 
 class ExitHandler(kaggle_proxy.Handler):
@@ -327,7 +329,7 @@ class ExitHandler(kaggle_proxy.Handler):
     data = self.rfile.read(int(length))
     path = re.fullmatch(r"/models/([\w.-]+):(generateContent|streamGenerateContent\?alt=sse)", self.path)
     known = hmac.compare_digest((self.headers.get("x-goog-api-key") or "").encode(), server.word.encode())
-    ticket = desk.take(self.headers.get(NUMBER)) if known and path and path[1] == server.model else None
+    ticket = desk.take(self.headers.get(NUMBER), path[1]) if known and path else None
     if ticket is None:
       desk.denied("exit", "no_ticket")
       return self.refuse(403, "no_ticket", "this call belongs to no request that is waiting")
@@ -336,7 +338,7 @@ class ExitHandler(kaggle_proxy.Handler):
         body = json.loads(data)
         ticket.prompt, output = bound(body, len(data), server.by, desk.steady)
         if server.by == "payload":
-          ticket.outline = Outline.of(body)
+          ticket.outline = Outline.of({**body, "model": path[1]})  # another model counts otherwise
           ticket.prompt = min(ticket.prompt, desk.grown(body, ticket.outline))
       except (AttributeError, TypeError, ValueError):
         raise Refused("no_bound", "the call cannot be read") from None
@@ -507,9 +509,9 @@ def serve(args: argparse.Namespace) -> None:
   if min(map(len, keys.values())) < 16 or len(set(keys.values())) < 4:
     raise Refused("bad_keys", ", ".join(keys) + " must be four different keys of 16 characters or more")
   account = Account(args.account)
-  report = account.report()
-  if (report["mode"] == "live") != args.live:
-    raise Refused("bad_mode", f"this is a {report['mode']} account: a rehearsal and a paid run never share one")
+  mode = account.report()["mode"]
+  if (mode == "live") != args.live:
+    raise Refused("bad_mode", f"this is a {mode} account: a rehearsal and a paid run never share one")
   if args.live:
     key, connect = sys.stdin.readline().strip(), kaggle_proxy.https_connect
     if not key:
@@ -517,9 +519,8 @@ def serve(args: argparse.Namespace) -> None:
   else:
     key, connect = "mock", MockGoogle().connect
   desk = Desk(account, args.task)
-  way_out = Exit(args.exit_port, desk, report["model"], args.bound, keys["EXIT_KEY"], key, connect)
-  front = Front((args.host, args.port), {keys["MODEL_PROXY_KEY"]: "solver", keys["JUDGE_PROXY_KEY"]: "judge"}, desk, report["model"],
-                args.litellm_port, keys["LITELLM_KEY"])
+  way_out = Exit(args.exit_port, desk, args.bound, keys["EXIT_KEY"], key, connect)
+  front = Front((args.host, args.port), {keys["MODEL_PROXY_KEY"]: "solver", keys["JUDGE_PROXY_KEY"]: "judge"}, desk, args.litellm_port, keys["LITELLM_KEY"])
   account.begin(args.task, again=args.again)
   threading.Thread(target=way_out.serve_forever, args=(0.2,), daemon=True).start()
   signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=front.shutdown).start())

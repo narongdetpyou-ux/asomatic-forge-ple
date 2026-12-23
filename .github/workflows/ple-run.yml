@@ -12,8 +12,8 @@ name: PLE run
 #   from Google AI Studio through tools/aistudio_proxy.yaml, with the key in the
 #   secret GEMINI_API_KEY_GEMMA (a paid project), else GEMINI_API_KEY.
 # - nvidia, gpt-oss: gpt-oss-120b, for local runs only (see the model input).
-# The labels run-ple-budget, run-ple-budget-live and run-ple-budget-rest run dev
-# tasks on Gemini under one budget for all of them, in jobs of their own (budget).
+# The labels that begin with run-ple-budget run dev tasks on Gemini in jobs of
+# their own (budget), where all tasks of a campaign share one budget.
 # Both need the secret HF_TOKEN. Results are uploaded as a workflow artifact;
 # nothing is committed to the repository.
 
@@ -1477,11 +1477,15 @@ jobs:
   #   run-ple-budget-live  the first task alone on Google
   #   run-ple-budget-rest  the tasks that have not run, once the owner is content
   #                        with the first; also to go on after a stop
+  # The same three with `run-ple-budget-second` in front are for the second
+  # campaign: the same tasks and harness with a smaller model, on an account of its
+  # own (the plan's section 5.3; SCHEMES in tools/dev_budget.py has its money). It
+  # is tried on a task with many pictures, then goes on in its own order.
   budget-tasks:
     name: PLE budget (what is to do)
     if: >-
       github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-      contains(fromJSON('["run-ple-budget", "run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) &&
+      contains(fromJSON('["run-ple-budget", "run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) &&
       github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
@@ -1491,15 +1495,15 @@ jobs:
     outputs:
       tasks: ${{ steps.list.outputs.tasks }}
     env:
-      LIVE: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) && '--live' || '' }}
+      LIVE: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && '--live' || '' }}
+      SCHEME: ${{ contains(github.event.label.name, '-second') && 'second' || 'main' }}
       # The name of the live campaign stays the same until all 29 tasks are done:
       # a new name would be a new budget. Each rehearsal has an account of its own.
-      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) && 'main-01' || format('rehearsal-{0}', github.run_number) }}
+      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && (contains(github.event.label.name, '-second') && 'second-01' || 'main-01') || format('rehearsal-{0}', github.run_number) }}
       # What must have run before. An account that does not know it is not the
       # newest, and with none nothing starts: a deleted artifact gives no money back.
-      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'backfeed-energization-reply' || '' }}
+      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'backfeed-energization-reply' || github.event.label.name == 'run-ple-budget-second-rest' && 'data-hall-mep-routing-offset' || '' }}
       RATE: "40.00"
-      SHARED: "150.00"
     steps:
       - &entry
         uses: actions/checkout@v4
@@ -1536,8 +1540,8 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > account.zip
             unzip -p account.zip account.json | python3 entry/tools/dev_budget.py restore account.db --started "$STARTED"
           else
-            python3 entry/tools/dev_budget.py open account.db --campaign "$CAMPAIGN" --dev-set ple/eval/dev_set.yaml \
-              --rate "$RATE" --shared "$SHARED" --started "$STARTED" $LIVE
+            python3 entry/tools/dev_budget.py open account.db --campaign "$CAMPAIGN" --scheme "$SCHEME" --dev-set ple/eval/dev_set.yaml \
+              --rate "$RATE" --started "$STARTED" $LIVE
           fi
 
       - name: List the tasks that have not run
@@ -1545,18 +1549,20 @@ jobs:
         env:
           ONLY: >-
             ${{ github.event.label.name == 'run-ple-budget' && 'backfeed-energization-reply roof-deck-design'
-            || github.event.label.name == 'run-ple-budget-live' && 'backfeed-energization-reply' || '' }}
+            || github.event.label.name == 'run-ple-budget-live' && 'backfeed-energization-reply'
+            || github.event.label.name == 'run-ple-budget-second' && 'backfeed-energization-reply roof-deck-design'
+            || github.event.label.name == 'run-ple-budget-second-live' && 'data-hall-mep-routing-offset' || '' }}
         run: |
           python3 entry/tools/dev_budget.py todo account.db --only "$ONLY" > tasks.json || { cat tasks.json; exit 1; }
           cat tasks.json
           echo "tasks=$(cat tasks.json)" >> "$GITHUB_OUTPUT"
 
   budget:
-    name: PLE budget ${{ github.event.label.name == 'run-ple-budget' && 'mock' || 'live' }} (${{ matrix.task }})
+    name: PLE budget ${{ contains(github.event.label.name, '-second') && 'second ' || '' }}${{ endsWith(github.event.label.name, '-live') && 'live' || endsWith(github.event.label.name, '-rest') && 'live' || 'mock' }} (${{ matrix.task }})
     needs: budget-tasks
     if: >-
       github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-      contains(fromJSON('["run-ple-budget", "run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) &&
+      contains(fromJSON('["run-ple-budget", "run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) &&
       github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
@@ -1569,11 +1575,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 210
     env:  # as above, and the task
-      LIVE: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) && '--live' || '' }}
-      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name) && 'main-01' || format('rehearsal-{0}', github.run_number) }}
-      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'backfeed-energization-reply' || '' }}
+      LIVE: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && '--live' || '' }}
+      SCHEME: ${{ contains(github.event.label.name, '-second') && 'second' || 'main' }}
+      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && (contains(github.event.label.name, '-second') && 'second-01' || 'main-01') || format('rehearsal-{0}', github.run_number) }}
+      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'backfeed-energization-reply' || github.event.label.name == 'run-ple-budget-second-rest' && 'data-hall-mep-routing-offset' || '' }}
       RATE: "40.00"
-      SHARED: "150.00"
       TASK: ${{ matrix.task }}
     steps:
       - *entry
@@ -1613,6 +1619,19 @@ jobs:
         run: |
           test -z "$(git -C entry status --porcelain)"
           git -C entry log -1 --format='entry %H'
+          (cd ple && uv run python -m kit validate ../entry)
+
+      # The harness is the same in both campaigns: the second model is named in this
+      # copy and nowhere else. The kit takes a model that is not on the competition's
+      # list for one on a server of one's own. That is the gateway, whose address the
+      # run step gives; the one written here is a placeholder. The export names the
+      # commit and says that submission.yaml was changed.
+      - name: Name the second model in this copy of the entry
+        if: contains(github.event.label.name, '-second')
+        run: |
+          sed -i 's|^model_api: .*|model_api: openai-compatible/gemini-3.1-flash-lite\nmodel_base_url: https://llm.example.org/v1|' entry/submission.yaml
+          git -C entry diff
+          test "$(git -C entry diff --numstat)" = "$(printf '2\t1\tsubmission.yaml')"
           (cd ple && uv run python -m kit validate ../entry)
 
       # Google's key is in this step alone and goes to the gateway through a pipe:
@@ -1657,12 +1676,13 @@ jobs:
         timeout-minutes: 150
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          SERVER: ${{ contains(github.event.label.name, '-second') && '--model-base-url http://localhost:4000/v1' || '' }}
         run: |
           { read -r solver; read -r judge; } < "$RUNNER_TEMP/run_keys"
           status=0
-          (cd ple && MODEL_PROXY_URL=http://localhost:4000 MODEL_PROXY_KEY=$solver \
+          (cd ple && MODEL_PROXY_URL=http://localhost:4000 MODEL_PROXY_KEY=$solver MODEL_API_KEY=$solver \
             JUDGE_BASE_URL=http://localhost:4000 JUDGE_API_KEY=$judge JUDGE_MODEL=gemini-3.8-flash \
-            uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export) || status=$?
+            uv run python eval/run.py ../entry $SERVER --tasks "$TASK" --trials 1 --attempts 1 --no-export) || status=$?
           python3 - "$(ls -td ple/runs/*/ | head -n 1)results.json" "$status" <<'PY'
           import json
           import os

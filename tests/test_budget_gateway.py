@@ -26,9 +26,10 @@ import yaml
 import dev_budget as budget  # pylint: disable=g-bad-import-order
 import dev_budget_gateway as gateway
 from dev_budget import Account, Refused
+from test_budget_account import dev_set
 
 DECEMBER = 1_797_940_800
-MODEL = "gemini-3.8-flash"
+MODEL, LITE = "gemini-3.8-flash", "gemini-3.1-flash-lite"
 PLAN = budget.plan()
 CHECKS, RUBRIC = "roof-deck-design", "les-mesh-resolution"
 SOLVER, JUDGE, MASTER, WORD = "sk-solver-0123456789", "sk-judge-0123456789", "sk-litellm-0123456789", "exit-0123456789abcd"
@@ -158,12 +159,18 @@ class GatewayCase(unittest.TestCase):
     self.addCleanup(self.folder.cleanup)
     self.account = Account.create(os.path.join(self.folder.name, "a.db"), "main-01", "aistudio", MODEL, PLAN, clock=lambda: DECEMBER)
 
+  def second(self):
+    """The account of a campaign whose judge is another model than its solver."""
+    s = budget.SCHEMES["second"]
+    self.account = Account.create(os.path.join(self.folder.name, "b.db"), "second-01", "aistudio", s.model, budget.plan(s), shared=s.shared,
+                                  clock=lambda: DECEMBER, judge=s.judge, total=s.total)
+
   def start(self, script=None, task=RUBRIC, by="payload", tries=1, number=True):
     self.task, self.google = task, gateway.MockGoogle(script or answer())
     self.desk = gateway.Desk(self.account, task)
-    self.exit = gateway.Exit(0, self.desk, MODEL, by, WORD, "google-key", self.google.connect)
+    self.exit = gateway.Exit(0, self.desk, by, WORD, "google-key", self.google.connect)
     litellm = self.translator(self.exit.server_address[1], tries, number)
-    self.front = gateway.Front(("127.0.0.1", 0), {SOLVER: "solver", JUDGE: "judge"}, self.desk, MODEL, litellm, MASTER)
+    self.front = gateway.Front(("127.0.0.1", 0), {SOLVER: "solver", JUDGE: "judge"}, self.desk, litellm, MASTER)
     for server in (self.exit, self.front):
       threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     for server in (self.google, self.exit, self.front):
@@ -251,9 +258,19 @@ class CountTest(GatewayCase):
 
   def test_the_thinking_level_and_the_system_prompt_arrive(self):
     with open(os.path.join(rig.ROOT, "tools", "budget_proxy.yaml"), encoding="utf-8") as f:
-      self.assertEqual(yaml.safe_load(f)["model_list"][0]["model_info"], {"supports_reasoning": True, "supports_system_messages": True})
+      known = {m["model_name"]: m for m in yaml.safe_load(f)["model_list"]}
+    self.assertEqual(set(known), {m for s in budget.SCHEMES.values() for m in s[:2]})
+    for name, m in known.items():
+      self.assertEqual((m["model_info"], m["litellm_params"]), ({"supports_reasoning": True, "supports_system_messages": True},
+                       {"model": "gemini/" + name, "api_base": "http://127.0.0.1:4200", "api_key": "os.environ/EXIT_KEY"}))
     if not os.environ.get("PLE_LITELLM"):
       self.skipTest("needs the real LiteLLM: PLE_LITELLM=<its program>")
+    self.second()
+    self.start(whole(answer()))
+    for level in ("low", "medium", "high"):
+      self.assertEqual(self.ask(model=LITE, reasoning_effort=level)[0], 200)
+      self.assertEqual(self.google.calls[-1]["body"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], level)
+    self.account = Account.create(os.path.join(self.folder.name, "c.db"), "main-01", "aistudio", MODEL, PLAN, clock=lambda: DECEMBER)
     self.start(whole(answer()))
     for level in ("low", "medium", "high"):
       self.assertEqual(self.ask(reasoning_effort=level)[0], 200)
@@ -272,6 +289,28 @@ class CountTest(GatewayCase):
     self.assertEqual(self.google.calls[1]["path"], f"/v1beta/models/{MODEL}:generateContent")
     self.assertEqual(self.code(self.ask()), (402, "wrong_phase"), "the solver is done once the judge has asked")
     self.assertEqual(len(self.google.calls), 2)
+
+  def test_the_judge_may_be_another_model(self):
+    self.second()
+    self.start(whole(answer(1_000, 0, 20, 30)))
+    for key, names in ((SOLVER, (MODEL, MODEL + "-judge", LITE + "-judge")), (JUDGE, (LITE, LITE + "-judge", MODEL))):
+      for name in names:
+        self.assertEqual(self.ask(key=key, model=name)[0], 403, name)
+    self.assertEqual((self.ask(model=LITE)[0], self.ask(key=JUDGE, model=MODEL + "-judge")[0]), (200, 200))
+    self.assertEqual([c["path"] for c in self.google.calls], [f"/v1beta/models/{m}:generateContent" for m in (LITE, MODEL)])
+    self.assertEqual((self.books()["nano_usd"], self.books("judge")["nano_usd"]), (1_000 * 250 + 50 * 1_500, 1_000 * 750 + 50 * 3_750))
+
+  def test_a_call_to_the_other_roles_model_does_not_leave(self):
+    self.second()
+    self.start(whole(answer()))
+    ticket = self.desk.issue("solver")
+    for model, code in ((MODEL, 403), (LITE, 200), (LITE, 403)):  # its price would be another one; and one call for one request
+      conn = http.client.HTTPConnection(*self.exit.server_address, timeout=10)
+      conn.request("POST", f"/models/{model}:generateContent", json.dumps({"contents": [{"role": "user", "parts": [{"text": "x"}]}]}),
+                   {"x-goog-api-key": WORD, gateway.NUMBER: ticket.number})
+      self.assertEqual(conn.getresponse().status, code)
+      conn.close()
+    self.assertEqual([c["path"] for c in self.google.calls], [f"/v1beta/models/{LITE}:generateContent"])
 
   def test_counts_that_do_not_add_up(self):
     good = {"promptTokenCount": 10, "candidatesTokenCount": 2, "thoughtsTokenCount": 3, "totalTokenCount": 15}
@@ -425,6 +464,16 @@ class BoundTest(GatewayCase):
     with self.subTest("other tools"):
       self.ask(messages=[self.LONG], tools=[TOOL])
       self.assertGreater((self.upper(-1) - 1_000 * 3_750) // 750, 40_000)
+
+  def test_what_another_model_counted_is_no_bound(self):
+    self.second()
+    self.start(whole(answer(10, 0, 1, 1)))
+    text = {"messages": [{"role": "user", "content": "x" * 9_000}]}
+    self.assertEqual((self.ask(model=LITE, **text)[0], self.ask(key=JUDGE, model=MODEL + "-judge", **text)[0]), (200, 200))
+    with self.account.change(quiet=True) as db:
+      solver, judge = (r["upper"] for r in db.execute("select upper from request order by rowid"))
+    self.assertGreaterEqual(judge, (9_000 + 4_000) * 750, "by its bytes, although the solver's model counted ten tokens")
+    self.assertLess(solver, judge)
 
   def test_pictures_that_are_new(self):
     self.start(whole(answer(9_000, 0, 20, 30)))
@@ -719,7 +768,7 @@ class WorkflowTest(unittest.TestCase):
   """The jobs `budget-tasks` and `budget` in ple-run.yml: what starts them, for
   which tasks, and who gets which key."""
 
-  LABELS = {"run-ple-budget", "run-ple-budget-live", "run-ple-budget-rest"}
+  LABELS = {"run-ple-budget", "run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second", "run-ple-budget-second-live", "run-ple-budget-second-rest"}
 
   def setUp(self):
     with open(os.path.join(rig.ROOT, ".github", "workflows", "ple-run.yml"), encoding="utf-8") as f:
@@ -728,7 +777,16 @@ class WorkflowTest(unittest.TestCase):
     self.lister, self.job = self.jobs["budget-tasks"], self.jobs["budget"]
     self.steps = {step.get("name"): step for step in self.job["steps"]}
     self.listing = self.lister["steps"][-1]
-    self.only = {label: tasks.split() for label, tasks in re.findall(r"'(run-ple[\w-]*)' && '(.*?)'", self.listing["env"]["ONLY"])}
+    self.only = {label: self.told(self.listing["env"]["ONLY"], label).split() for label in self.LABELS}
+
+  @staticmethod
+  def told(text, label):
+    """What GitHub makes of a text for a label. Its && and || give one of their sides back, as Python's words do."""
+    def value(m):
+      code = m[1].replace("&&", " and ").replace("||", " or ").replace("github.event.label.name", "label").replace("github.run_number", "7").replace("matrix.task", "'a-task'")
+      return str(eval(code.strip(), {"__builtins__": {}}, {  # pylint: disable=eval-used
+          "label": label, "contains": lambda a, b: b in a, "endsWith": str.endswith, "fromJSON": json.loads, "format": lambda t, *a: t.format(*a)}))
+    return re.sub(r"\$\{\{(.*?)\}\}", value, text, flags=re.DOTALL)
 
   def shell(self, step, folder, **env):
     """Runs a step's shell in a folder, as GitHub would."""
@@ -769,16 +827,40 @@ class WorkflowTest(unittest.TestCase):
     self.assertEqual(holders, ["Start the budget gateway", "Hold the results back if a key is in them"])
     for name in holders:
       self.assertTrue(self.steps[name]["env"]["PROVIDER_KEY"].startswith("${{ env.LIVE != '' && "), name)
-    live = """contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest"]'), github.event.label.name)"""
-    self.assertEqual(self.job["env"]["LIVE"], "${{ " + live + " && '--live' || '' }}")
-    self.assertEqual(self.job["env"]["CAMPAIGN"], "${{ " + live + " && 'main-01' || format('rehearsal-{0}', github.run_number) }}",
-                     "a rehearsal never touches the live account")
+    for label in self.LABELS:
+      with self.subTest(label=label):
+        live, second = label.endswith(("-live", "-rest")), "-second" in label
+        env = {k: self.told(v, label) for k, v in self.job["env"].items() if k != "TASK"}
+        self.assertEqual((env["LIVE"], env["SCHEME"]), ("--live" if live else "", "second" if second else "main"))
+        self.assertEqual(env["CAMPAIGN"], ("second-01" if second else "main-01") if live else "rehearsal-7", "a rehearsal never touches a live account, nor one campaign the other's")
+        self.assertEqual(self.told(self.job["name"], label), f"PLE budget {'second ' if second else ''}{'live' if live else 'mock'} (a-task)")
     # in the shell it goes nowhere but down the gateway's pipe, and nothing starts before it is out of the environment
     lines = self.steps[holders[0]]["run"].splitlines()
     self.assertEqual([line.split(" | ")[0].strip() for line in lines if "$provider" in line], ["printf '%s\\n' \"$provider\""])
     self.assertIn("dev_budget_gateway.py serve", lines[next(i for i, line in enumerate(lines) if "$provider" in line) + 1])
     self.assertLess(lines.index("unset PROVIDER_KEY"), next(i for i, line in enumerate(lines) if "openssl" in line))
     self.assertNotIn("HF_TOKEN", str(self.steps[holders[0]]))
+
+  def test_which_account_a_label_opens(self):
+    folder = self.folder({})
+    for name, text in {"ple/eval/dev_set.yaml": dev_set(), "tools/gh": "#!/bin/sh\n"}.items():  # no artifact yet
+      os.makedirs(os.path.dirname(os.path.join(folder, name)), exist_ok=True)
+      with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(os.path.join(folder, "tools", "gh"), 0o755)
+    for label in self.LABELS:
+      with self.subTest(label=label):
+        env = {k: self.told(v, label) for k, v in self.job["env"].items()}
+        code, said = self.shell(self.steps["Get the campaign's account"], folder, GITHUB_RUN_ATTEMPT="1", GITHUB_REPOSITORY="o/r", **env,
+                                PATH=os.path.join(folder, "tools") + ":" + os.environ["PATH"])
+        self.assertEqual(code, 1 if label.endswith("-rest") else 0, said)
+        if code == 0:
+          found, scheme = Account(os.path.join(folder, "account.db")).report(), budget.SCHEMES["second" if "-second" in label else "main"]
+          self.assertEqual([found[k] for k in ("id", "mode", "model", "judge", "total", "shared", "rate")],
+                           [env["CAMPAIGN"], "live" if label.endswith("-live") else "mock", *scheme[:4], 4_000])
+          os.remove(os.path.join(folder, "account.db"))
+        else:
+          self.assertIn("ran before, and the account is missing", said)
 
   def test_the_account_is_there_before_and_saved_after(self):
     names = [step.get("name") for step in self.job["steps"]]
@@ -839,44 +921,98 @@ class WorkflowTest(unittest.TestCase):
     run = self.steps["Get the campaign's account"]["run"]
     self.assertEqual(run.count('--started "$STARTED"'), 2, "with an account and without one")
     self.assertIn(".workflow_run.head_repository_id", run)
-    first, = self.only["run-ple-budget-live"]
-    self.assertEqual(self.job["env"]["STARTED"], "${{ github.event.label.name == 'run-ple-budget-rest' && '" + first + "' || '' }}")
-    self.assertEqual(set(self.only), self.LABELS - {"run-ple-budget-rest"}, "which is for all that is left")
+    for name in ("run-ple-budget", "run-ple-budget-second"):
+      first, = self.only[name + "-live"]
+      self.assertEqual([self.told(self.job["env"]["STARTED"], name + end) for end in ("", "-live", "-rest")], ["", "", first])
+      self.assertEqual((len(self.only[name]), self.only[name + "-rest"]), (2, []), "which is for all that is left")
+    self.assertEqual(PLAN[first].grading, "checks", "the second campaign begins with a task that needs no judge")
     self.assertEqual(self.job["strategy"]["matrix"], {"task": "${{ fromJSON(needs.budget-tasks.outputs.tasks) }}"})
     self.assertEqual((self.job["needs"], self.lister["outputs"]), ("budget-tasks", {"tasks": "${{ steps.list.outputs.tasks }}"}))
 
   def test_each_label_has_its_tasks(self):
-    folder = self.folder({})
-    account = Account.create(os.path.join(folder, "account.db"), "main-01", "aistudio", MODEL, PLAN, clock=lambda: DECEMBER)
-    output = os.path.join(folder, "temp", "output")
+    for name, scheme in (("run-ple-budget", "main"), ("run-ple-budget-second", "second")):
+      with self.subTest(name=name):
+        folder, tasks = self.folder({}), budget.plan(budget.SCHEMES[scheme])
+        account = Account.create(os.path.join(folder, "account.db"), "x-01", "aistudio", MODEL, tasks, clock=lambda: DECEMBER)
+        output = os.path.join(folder, "temp", "output")
 
-    def listed(label):
-      with open(output, "w", encoding="utf-8"):
-        pass
-      code, said = self.shell(self.listing, folder, ONLY=" ".join(self.only.get(label, [])), GITHUB_OUTPUT=output)
-      with open(output, encoding="utf-8") as f:
-        told = f.read()
-      return json.loads(told.removeprefix("tasks=")) if code == 0 else said
+        def listed(label):
+          with open(output, "w", encoding="utf-8"):
+            pass
+          code, said = self.shell(self.listing, folder, ONLY=" ".join(self.only[label]), GITHUB_OUTPUT=output)
+          with open(output, encoding="utf-8") as f:
+            told = f.read()
+          return json.loads(told.removeprefix("tasks=")) if code == 0 else said
 
-    first, = self.only["run-ple-budget-live"]
-    self.assertEqual(listed("run-ple-budget"), self.only["run-ple-budget"])
-    self.assertEqual(listed("run-ple-budget-live"), [first])
-    for done in (first, CHECKS):
-      account.begin(done)
-      account.reserve(done, "solver", done, 100, 100)
-      account.outcome(done, "settled", {"prompt": 100, "cached": 0, "completion": 10})
-      account.end(done)
-    self.assertIn("every task that was asked for has run", listed("run-ple-budget-live"), "it cannot run twice")
-    self.assertEqual(listed("run-ple-budget-rest"), [t for t in PLAN if t not in (first, CHECKS)], "also after a stop")
+        first, = self.only[name + "-live"]
+        self.assertEqual(set(listed(name)), set(self.only[name]))
+        self.assertEqual(listed(name + "-live"), [first])
+        for done in (first, CHECKS):
+          account.begin(done)
+          account.reserve(done, "solver", done, 100, 100)
+          account.outcome(done, "settled", {"prompt": 100, "cached": 0, "completion": 10})
+          account.end(done)
+        self.assertIn("every task that was asked for has run", listed(name + "-live"), "it cannot run twice")
+        self.assertEqual(listed(name + "-rest"), [t for t in tasks if t not in (first, CHECKS)], "also after a stop")
 
   def test_the_entry_runs_as_it_is_committed(self):
-    text = yaml.safe_dump(self.job)
     self.assertEqual(self.job["steps"][0]["with"]["ref"], "${{ github.event.pull_request.head.sha }}", "the commit that the results name")
-    self.assertNotIn("submission.yaml", text)
     self.assertNotIn("commit", self.steps["Check the entry as it is committed"]["run"])
-    plan = budget.plan()
     for tasks in self.only.values():
-      self.assertLessEqual(set(tasks), set(plan))
+      self.assertLessEqual(set(tasks), set(PLAN))
+    names = list(self.steps)
+    self.assertEqual([n for n, step in self.steps.items() if "submission.yaml" in str(step)], ["Name the second model in this copy of the entry"])
+    self.assertEqual(self.steps["Name the second model in this copy of the entry"]["if"], "contains(github.event.label.name, '-second')")
+    self.assertLess(names.index("Check the entry as it is committed"), names.index("Name the second model in this copy of the entry"))
+
+  def test_the_second_model_is_named_in_the_copy_alone(self):
+    step, folder = self.steps["Name the second model in this copy of the entry"], tempfile.TemporaryDirectory()
+    self.addCleanup(folder.cleanup)
+    entry, tools = os.path.join(folder.name, "entry"), os.path.join(folder.name, "tools")
+    for name, text in {"entry/submission.yaml": None, "entry/harness.py": "x = 1\n", "ple/x": "", "tools/uv": "#!/bin/sh\necho checked: $*\n"}.items():
+      os.makedirs(os.path.dirname(os.path.join(folder.name, name)), exist_ok=True)
+      if text is None:
+        with open(os.path.join(rig.ROOT, "submission.yaml"), encoding="utf-8") as f:
+          committed = text = f.read()
+      with open(os.path.join(folder.name, name), "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(os.path.join(tools, "uv"), 0o755)
+    git = ["git", "-c", "user.name=x", "-c", "user.email=x@example.org"]
+    for argv in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "x"]):
+      subprocess.run([*git, *argv], cwd=entry, check=True)
+    code, said = self.shell(step, folder.name, PATH=tools + ":" + os.environ["PATH"])
+    self.assertEqual((code, "checked: run python -m kit validate ../entry" in said), (0, True), said)
+    with open(os.path.join(entry, "submission.yaml"), encoding="utf-8") as f:
+      before, after = yaml.safe_load(committed), yaml.safe_load(f)
+    named = {"model_api": "openai-compatible/" + budget.SCHEMES["second"].model, "model_base_url": "https://llm.example.org/v1"}
+    self.assertEqual(after, {**before, **named})
+    self.assertNotEqual(self.shell(step, folder.name, PATH=tools + ":" + os.environ["PATH"])[0], 0, "a copy that is changed already")
+
+  def test_what_the_kit_is_told(self):
+    step, folder = self.steps["Run the task through the budget gateway"], self.folder({"results.json": '{"complete": true, "unmeasured": []}'})
+    stand_in = f"#!{sys.executable}\nimport json, os, sys\njson.dump([sys.argv[1:], dict(os.environ)], open(os.environ['RUNNER_TEMP'] + '/seen.json', 'w'))\n"
+    for name, text in {"tools/uv": stand_in, "temp/run_keys": "the-solvers\nthe-judges\nx\ny\n"}.items():
+      os.makedirs(os.path.dirname(os.path.join(folder, name)), exist_ok=True)
+      with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(os.path.join(folder, "tools", "uv"), 0o755)
+    for label in self.LABELS:
+      with self.subTest(label=label):
+        output = os.path.join(folder, "temp", "output")
+        code, said = self.shell(step, folder, PATH=os.path.join(folder, "tools") + ":" + os.environ["PATH"], TASK="made-up", LIVE="", HF_TOKEN="hf",
+                                GITHUB_OUTPUT=output, SERVER=self.told(step["env"]["SERVER"], label))
+        self.assertEqual((code, "every task graded: True" in said), (0, True), said)
+        with open(os.path.join(folder, "temp", "seen.json"), encoding="utf-8") as f:
+          argv, env = json.load(f)
+        server = ["--model-base-url", "http://localhost:4000/v1"] if "-second" in label else []
+        self.assertEqual(argv, ["run", "python", "eval/run.py", "../entry", *server, "--tasks", "made-up", "--trials", "1", "--attempts", "1", "--no-export"])
+        self.assertEqual({k: v for k, v in env.items() if k.startswith(("MODEL_", "JUDGE_"))}, {
+            # a model on the competition's list is asked for with the first two, one of our own with the third
+            "MODEL_PROXY_URL": "http://localhost:4000", "MODEL_PROXY_KEY": "the-solvers", "MODEL_API_KEY": "the-solvers",
+            "JUDGE_BASE_URL": "http://localhost:4000", "JUDGE_API_KEY": "the-judges", "JUDGE_MODEL": budget.SCHEMES["second" if "-second" in label else "main"].judge})
+        with open(output, encoding="utf-8") as f:
+          self.assertIn("graded=yes", f.read())
+    self.assertEqual({s.judge for s in budget.SCHEMES.values()}, {budget.SCHEMES["main"].model}, "one judge for all")
 
   def test_the_shell_is_whole(self):
     for name, step in {**self.steps, "List": self.listing}.items():

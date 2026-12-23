@@ -135,6 +135,72 @@ class LimitTest(AccountCase):
     account.reserve(RUBRIC, "judge", "j2", *tokens(2_499_999_750))
 
 
+class SecondTest(AccountCase):
+  """A second campaign: the same tasks with a smaller model, on money of its own."""
+
+  SCHEME = budget.SCHEMES["second"]
+
+  def second(self, **settings):
+    s = self.SCHEME
+    return Account.create(self.path, "second-01", "aistudio", s.model, budget.plan(s), shared=s.shared, judge=s.judge, total=s.total,
+                          clock=lambda: self.now, **settings)
+
+  def test_its_limits_add_up(self):
+    s, tasks = self.SCHEME, budget.check_plan(dev_set(), shared=0, scheme=self.SCHEME)
+    self.assertEqual({name: t.grading for name, t in tasks.items()}, {name: t.grading for name, t in PLAN.items()})
+    for name, t in tasks.items():
+      self.assertEqual((t.solver, t.judge), (PLAN[name].solver * s.percent // 100, s.judged if PLAN[name].judge else 0), name)
+    order = [t.grading == "checks" for t in tasks.values()]
+    self.assertEqual(order, sorted(order, reverse=True), "first the tasks that a program grades")
+    self.assertEqual([n for n in tasks if PLAN[n].judge], [n for n in PLAN if PLAN[n].judge], "and else the plan's order")
+    account = self.second()
+    self.assertEqual((account.todo(), account.report()["total"]), (list(tasks), s.total))
+    self.assertEqual(account.report()["pool"], s.total - sum(t.solver + t.judge for t in tasks.values()))
+    self.assertGreaterEqual(account.report()["pool"], 1_440, "the most that one request of the judge had to set aside in the main campaign")
+    self.refused("no_pool", budget.check_plan, dev_set(), shared=s.total // 10, scheme=s)
+
+  def test_each_role_pays_its_models_price(self):
+    account, usage = self.second(), {"prompt": 1_000, "cached": 400, "completion": 100}
+    self.assertEqual(account.models(), {"solver": self.SCHEME.model, "judge": "gemini-3.8-flash"})
+    account.begin(RUBRIC)
+    self.assertEqual(account.reserve(RUBRIC, "solver", "r1", 1_000, 100), 1_000 * 250 + 100 * 1_500)
+    account.outcome("r1", "settled", usage)
+    account.end_solver(RUBRIC)
+    self.assertEqual(account.reserve(RUBRIC, "judge", "j1", 1_000, 100), 1_000 * 750 + 100 * 3_750)
+    account.outcome("j1", "settled", usage)
+    row = account.report()["tasks"][RUBRIC]
+    self.assertEqual((row["solver"]["nano_usd"], row["judge"]["nano_usd"]), (600 * 250 + 400 * 25 + 100 * 1_500, 600 * 750 + 400 * 75 + 100 * 3_750))
+
+  def test_how_much_is_gone_goes_by_the_solvers_price(self):
+    account = self.second()
+    account.begin(CHECKS)
+    limit = budget.plan(self.SCHEME)[CHECKS].solver
+    account.reserve(CHECKS, "solver", "r1", 0, 100_000)
+    account.outcome("r1", "settled", {"prompt": 0, "cached": 0, "completion": 100_000})  # 6 baht
+    self.assertAlmostEqual(account.gone(CHECKS, 60_000, 32_000), 600 / (limit - 252))
+
+  def test_it_stops_at_its_own_total(self):
+    account = self.second()
+    account.revalue(4_000, account.report()["pool"])
+    self.assertEqual((account.report()["stopped"], account.report()["pool"]), (None, 0))
+    account.revalue(4_000, account.report()["shared"] + 1)
+    self.assertEqual(account.report()["stopped"], "over_budget")
+
+  def test_a_model_without_a_price(self):
+    self.refused("no_price", Account.create, self.path, "c", "aistudio", self.SCHEME.model, PLAN, clock=lambda: self.now, judge="gemini-4-neon")
+    self.assertFalse(os.path.exists(self.path))
+
+  def test_an_account_from_before(self):
+    account = self.account()
+    account.begin(RUBRIC)
+    self.spend(account, RUBRIC, "solver", "r1", 300_000_000)
+    saved = account.dump()
+    for field in ("total", "judge"):  # as the main campaign's first runs wrote it
+      del saved["tables"]["campaign"][0][field]
+    there = Account.restore(self.path + ".2", {**saved, "sha256": budget.digest(saved["tables"])}, clock=lambda: self.now)
+    self.assertEqual((there.report(), there.models()), (account.report(), {"solver": "gemini-3.8-flash", "judge": "gemini-3.8-flash"}))
+
+
 class PriceTest(AccountCase):
   """B02: rates, shared costs, missing prices, and money moved from the pool once."""
 
@@ -495,6 +561,7 @@ class MappingTest(AccountCase):
       return code, out.getvalue()
     self.assertEqual(run("check", "--dev-set", listing), (0, "29 tasks, 1302.07 baht for solvers and 136.00 for judges, 11.93 in the pool, 150.00 shared\n"))
     self.assertEqual(run("check", "--dev-set", listing, "--shared", "180.00")[0], 1)
+    self.assertEqual(run("check", "--dev-set", listing, "--shared", "100.00")[1][-15:], ", 150.00 shared\n"[-15:], "never less than the plan says")
     self.assertEqual(run("check", "--dev-set", listing, "--rate", "40")[0], 1, "40 is no amount such as 40.00")
     self.assertEqual(run("report", self.path)[0], 1, "no account is not an empty account")
     opened = ("open", self.path, "--dev-set", listing, "--campaign", "c1")
@@ -502,6 +569,9 @@ class MappingTest(AccountCase):
     self.assertEqual((code, "the account is missing" in told), (1, True), told)
     self.assertFalse(os.path.exists(self.path))
     self.assertEqual(run(*opened, "--started", "")[0], 0)
+    self.assertEqual(run("open", self.path + ".3", "--dev-set", listing, "--campaign", "c3", "--scheme", "second")[0], 0)
+    told = json.loads(run("report", self.path + ".3")[1])
+    self.assertEqual((told["model"], told["judge"], told["total"], told["shared"], told["mode"]), (*budget.SCHEMES["second"][:4], "mock"))
     copy = json.dumps(json.loads(run("dump", self.path, "--task", CHECKS)[1]))
     for started, code in ((CHECKS, 1), ("", 0)):
       with unittest.mock.patch("sys.stdin", io.StringIO(copy)):

@@ -12,6 +12,7 @@ was given. That is no proof of what the provider bills.
 
   python3 tools/dev_budget.py check --dev-set ple/eval/dev_set.yaml
   python3 tools/dev_budget.py open account.db --campaign X --dev-set ple/eval/dev_set.yaml --rate 40.00 --shared 150.00
+  python3 tools/dev_budget.py open account.db --campaign Y --scheme second --dev-set ple/eval/dev_set.yaml --rate 40.00
   python3 tools/dev_budget.py report account.db
   python3 tools/dev_budget.py todo account.db --only "a b"     # as JSON: which of these tasks, or of all, have not run
   python3 tools/dev_budget.py close account.db --task a --graded yes       # once the processes of its run are gone
@@ -34,8 +35,8 @@ import time
 from typing import Any, Iterable, Iterator, NamedTuple
 
 NUSD = 1_000_000_000
-TOTAL = 160_000  # satang for the whole campaign: 1,600 baht
-SHARED = 15_000  # satang for runners and other shared costs, at least
+TOTAL = 160_000  # satang for the main campaign: 1,600 baht
+SHARED = 15_000  # satang of them for runners and other shared costs, at least
 RATE = 4_000  # satang set aside for a dollar, at least
 TASK_CAP = 2_500_000_000  # nano-USD for one task, whatever its limit in satang
 ROLES = ("solver", "judge")
@@ -91,6 +92,27 @@ class Task(NamedTuple):
   judge: int
 
 
+class Scheme(NamedTuple):
+  """What a campaign runs on and what it may spend."""
+  model: str  # the solver's
+  judge: str
+  total: int  # satang for everything
+  shared: int  # of them for runners and other shared costs, at least
+  percent: int  # of the plan's limits, for the solver
+  judged: int | None  # satang for a judge, where the plan has one; None for the plan's own
+  checks_first: bool  # whether the tasks that a program grades go before those with a judge
+
+
+# The second campaign asks how much of the result is the model's: the same tasks,
+# harness and judge with a smaller model. By the tokens of the main campaign's first
+# tasks it costs 35% of what they cost, so with 35% of a limit it can take as many.
+# Its pool covers the judge's requests at December's price, not at the next year's.
+SCHEMES = {
+    "main": Scheme("gemini-3.8-flash", "gemini-3.8-flash", TOTAL, SHARED, 100, None, False),
+    "second": Scheme("gemini-3.1-flash-lite", "gemini-3.8-flash", 52_800, 0, 35, 300, True),
+}
+
+
 class Price(NamedTuple):
   """Nano-USD per token. `since` and `until` are moments in UTC."""
   provider: str
@@ -102,12 +124,13 @@ class Price(NamedTuple):
   until: str
 
 
-# https://aistudio.google.com/docs/pricing, read 20 Dec 2026. The time zone of the
-# change on 1 January is not stated: the higher price counts as soon as it is
-# 1 January anywhere.
+# https://aistudio.google.com/docs/pricing, read 20 and 23 Dec 2026. The time zone
+# of the change on 1 January is not stated: the higher price counts as soon as it
+# is 1 January anywhere.
 PRICES = (
     Price("aistudio", "gemini-3.8-flash", 750, 75, 3_750, "2026-12-01T00:00:00+00:00", "2026-12-31T10:00:00+00:00"),
     Price("aistudio", "gemini-3.8-flash", 1_500, 150, 7_500, "2026-12-31T10:00:00+00:00", "2027-03-01T00:00:00+00:00"),
+    Price("aistudio", "gemini-3.1-flash-lite", 250, 25, 1_500, "2026-12-01T00:00:00+00:00", "2027-03-01T00:00:00+00:00"),
 )
 
 
@@ -118,15 +141,17 @@ def baht(text: str) -> int:
   return int(text.replace(".", ""))
 
 
-def plan() -> dict[str, Task]:
+def plan(scheme: Scheme = SCHEMES["main"]) -> dict[str, Task]:
+  """The tasks in their order, with their limits: the plan's, or a scheme's share of them."""
   tasks: dict[str, Task] = {}
   for line in PLAN.split("\n"):
     if line.strip():
       batch, task, grading, solver, judge = line.split()
       if task in tasks:
         raise Refused("bad_plan", f"{task} is in the plan twice")
-      tasks[task] = Task(batch, grading, baht(solver), baht(judge))
-  return tasks
+      own = baht(judge)
+      tasks[task] = Task(batch, grading, baht(solver) * scheme.percent // 100, own if scheme.judged is None or not own else scheme.judged)
+  return dict(sorted(tasks.items(), key=lambda t: t[1].grading != "checks")) if scheme.checks_first else tasks
 
 
 def ceil_div(a: int, b: int) -> int:
@@ -158,8 +183,8 @@ def cost(usage: dict[str, int], price: Price) -> int:
   return (p - c) * price.prompt + c * price.cached + o * price.output
 
 
-def check_plan(dev_set: str, rate: int = RATE, shared: int = SHARED) -> dict[str, Task]:
-  """The plan, once the kit's list has the same tasks with the same grading and
+def check_plan(dev_set: str, rate: int = RATE, shared: int = 0, scheme: Scheme = SCHEMES["main"]) -> dict[str, Task]:
+  """The scheme's tasks, once the kit's list has the same tasks with the same grading and
   the sums hold. Reads `grading`: `final_message` says nothing of a judge."""
   official: dict[str, str | None] = {}
   task = None
@@ -171,7 +196,7 @@ def check_plan(dev_set: str, rate: int = RATE, shared: int = SHARED) -> dict[str
       official[task] = None
     elif task and (m := re.match(r"\s+grading:\s*[\"']?([\w-]+)", line)):
       official[task] = m[1]
-  tasks = plan()
+  tasks = plan(scheme)
   if set(official) != set(tasks):
     raise Refused("bad_tasks", "the kit's list has other tasks: " + ", ".join(sorted(set(official) ^ set(tasks))))
   for name, t in tasks.items():
@@ -179,21 +204,21 @@ def check_plan(dev_set: str, rate: int = RATE, shared: int = SHARED) -> dict[str
       raise Refused("bad_tasks", f"{name} is graded as {official[name]}, and the plan says {t.grading}")
     if (t.judge == 0) != (t.grading == "checks"):
       raise Refused("bad_plan", f"{name} has a wrong amount for its judge")
-  if pool(sum(t.solver + t.judge for t in tasks.values()), shared) < 0:
+  if pool(sum(t.solver + t.judge for t in tasks.values()), max(scheme.shared, shared), scheme.total) < 0:
     raise Refused("no_pool", "the shared costs leave less than the tasks were given: assign the money again first")
   if rate < 1:
     raise Refused("bad_rate", "there is no exchange rate")
   return tasks
 
 
-def pool(assigned: int, shared: int) -> int:
+def pool(assigned: int, shared: int, total: int = TOTAL) -> int:
   """What is given to no task yet, in satang."""
-  return TOTAL - max(SHARED, shared) - assigned
+  return total - shared - assigned
 
 
 SCHEMA = """
 create table campaign (id text primary key, provider text not null, model text not null, live integer not null, rate integer not null,
-  shared integer not null, seq integer not null, stopped text, why text);
+  shared integer not null, seq integer not null, stopped text, why text, total integer not null default 160000, judge text);
 create table task (id text primary key, grading text not null, solver integer not null, judge integer not null, phase text not null,
   graded integer);
 create table request (id text primary key, task text not null references task, role text not null, state text not null, upper integer not null,
@@ -217,16 +242,19 @@ class Account:
 
   @classmethod
   def create(cls, path: str, campaign: str, provider: str, model: str, tasks: dict[str, Task], rate: int = RATE, shared: int = SHARED,
-             live: bool = False, clock=time.time) -> "Account":
+             live: bool = False, clock=time.time, judge: str = "", total: int = TOTAL) -> "Account":
+    """A new account. `judge` when another model than the solver's grades."""
     if os.path.exists(path):
       raise Refused("account_exists", "there is an account already: a new one would forget what it holds")
     if not re.fullmatch(r"[\w.-]{1,60}", campaign):
       raise Refused("bad_campaign", "a campaign needs a plain name")
-    price_at(provider, model, clock())
+    for name in (model, judge or model):
+      price_at(provider, name, clock())
     db = sqlite3.connect(path)
     with contextlib.closing(db), db:
       db.executescript(SCHEMA)
-      db.execute("insert into campaign values (?,?,?,?,?,?,0,null,null)", (campaign, provider, model, int(live), max(RATE, rate), max(SHARED, shared)))
+      db.execute("insert into campaign values (?,?,?,?,?,?,0,null,null,?,?)",
+                 (campaign, provider, model, int(live), max(RATE, rate), shared, total, judge or None))
       db.executemany("insert into task values (?,?,?,?,'new',null)", [(k, t.grading, t.solver, t.judge) for k, t in tasks.items()])
     return cls(path, clock)
 
@@ -267,12 +295,22 @@ class Account:
 
   def left(self, db: sqlite3.Connection) -> int:
     """The pool, after what was moved out of it."""
-    given = db.execute("select sum(solver + judge) from task").fetchone()[0]
-    return pool(given + self.moved(db), self.head(db)["shared"])
+    given, head = db.execute("select sum(solver + judge) from task").fetchone()[0], self.head(db)
+    return pool(given + self.moved(db), head["shared"], head["total"])
 
   @staticmethod
   def head(db: sqlite3.Connection) -> sqlite3.Row:
     return db.execute("select * from campaign").fetchone()
+
+  @staticmethod
+  def price(head: sqlite3.Row, role: str, when: float) -> Price:
+    return price_at(head["provider"], head["judge"] or head["model"] if role == "judge" else head["model"], when)
+
+  def models(self) -> dict[str, str]:
+    """Which model answers which role."""
+    with self.change(quiet=True) as db:
+      head = self.head(db)
+      return {"solver": head["model"], "judge": head["judge"] or head["model"]}
 
   def stop(self, db: sqlite3.Connection, code: str, why: str) -> None:
     db.execute("update campaign set stopped = coalesce(stopped, ?), why = coalesce(why, ?)", (code, why))
@@ -428,7 +466,7 @@ class Account:
       raise Refused("no_judge", f"{task} is graded by a program: no judge is paid for it")
     if row["phase"] != role:
       raise Refused("wrong_phase", f"{task} is in phase {row['phase']}: a request of the {role} is not due")
-    price = price_at(head["provider"], head["model"], self.clock())
+    price = self.price(head, role, self.clock())
     upper, rate = prompt * price.prompt + output * price.output, head["rate"]
     if self.left(db) < 0:
       raise Refused("no_pool", "the shared costs leave less than the tasks were given")
@@ -446,7 +484,7 @@ class Account:
     other one like it fits."""
     with self.change(quiet=True) as db:
       head, row = self.head(db), self.task(db, task)
-      price = price_at(head["provider"], head["model"], self.clock())
+      price = self.price(head, "solver", self.clock())
       room = row["solver"] - satang(prompt * price.prompt + output * price.output, head["rate"])
       return min(1.0, satang(self.held(db, task, "solver", "'unknown','settled'"), head["rate"]) / room) if room > 0 else 1.0
 
@@ -476,7 +514,7 @@ class Account:
       actual = None
       if state == "settled":
         try:
-          actual = cost(usage, price_at(head["provider"], head["model"], row["opened"]))
+          actual = cost(usage, self.price(head, row["role"], row["opened"]))
         except Refused as exc:
           state, note = "unknown", f"{note} {exc}".strip()
       if row["state"] != "pending":
@@ -498,14 +536,13 @@ class Account:
     """New costs per dollar or shared costs, for everything that is not settled in
     baht yet. Stops the campaign when they no longer fit."""
     with self.change() as db:
-      head = self.head(db)
-      rate, shared = max(RATE, rate), max(SHARED, shared)
+      head, rate = self.head(db), max(RATE, rate)
       if rate < head["rate"] or shared < head["shared"]:
         raise Refused("bad_rate", "a limit is not raised by a lower rate or lower shared costs")
       db.execute("update campaign set rate = ?, shared = ?", (rate, shared))
       total = shared + sum(max(t["solver"] + t["judge"] + self.moved(db, t["id"]), satang(self.held(db, t["id"]), rate))
                            for t in db.execute("select * from task").fetchall())
-      if total > TOTAL:
+      if total > head["total"]:
         self.stop(db, "over_budget", "at these rates the campaign no longer fits its budget")
 
   # what is there
@@ -526,7 +563,8 @@ class Account:
                             **({"refused": refused} if refused else {}),
                             # a judge without money is no score of zero
                             **({"result": "UNMEASURED_BUDGET"} if t["grading"] != "checks" and refused.get("judge") else {})}
-      return {**{k: head[k] for k in ("id", "provider", "model", "rate", "shared", "stopped", "why")}, "mode": "live" if head["live"] else "mock",
+      return {**{k: head[k] for k in ("id", "provider", "model", "rate", "total", "shared", "stopped", "why")}, "judge": head["judge"] or head["model"],
+              "mode": "live" if head["live"] else "mock",
               "pool": self.left(db), "tasks": tasks, "not_started": [t["id"] for t in db.execute("select id from task where phase = 'new' order by rowid")],
               "status": "METERED, NOT RECONCILED WITH A BILL" if head["live"] else "OFFLINE"}
 
@@ -633,11 +671,12 @@ def main(argv: list[str] | None = None) -> int:
     if name in ("check", "open", "replay"):
       p.add_argument("--dev-set", required=True)
       p.add_argument("--rate", default="40.00", help="baht for a dollar, all costs included")
-      p.add_argument("--shared", default="150.00", help="baht for runners and other shared costs")
+      p.add_argument("--shared", default="0.00", help="baht for runners and other shared costs, when they are more than the scheme's")
+    if name in ("check", "open"):
+      p.add_argument("--scheme", choices=SCHEMES, default="main", help="the campaign's models and what it may spend")
     if name == "open":
       p.add_argument("--campaign", required=True)
       p.add_argument("--provider", default="aistudio")
-      p.add_argument("--model", default="gemini-3.8-flash")
       p.add_argument("--live", action="store_true")
     if name in ("open", "restore"):
       p.add_argument("--started", default="", help="tasks of this campaign that ran before: without an account that knows them nothing starts")
@@ -654,9 +693,10 @@ def main(argv: list[str] | None = None) -> int:
   args = parser.parse_args(argv)
   try:
     if args.command in ("check", "open", "replay"):
+      scheme = SCHEMES[getattr(args, "scheme", "main")]
       with open(args.dev_set, encoding="utf-8") as f:
-        rate, shared = max(RATE, baht(args.rate)), max(SHARED, baht(args.shared))
-        tasks = check_plan(f.read(), rate, shared)
+        rate, shared = max(RATE, baht(args.rate)), max(scheme.shared, baht(args.shared))
+        tasks = check_plan(f.read(), rate, shared, scheme)
       if args.command == "replay":
         when = datetime.datetime.fromisoformat(args.date).replace(tzinfo=datetime.timezone.utc).timestamp()
         with open(args.trace, encoding="utf-8", errors="replace") as f:
@@ -665,9 +705,9 @@ def main(argv: list[str] | None = None) -> int:
       if args.command == "open":
         if args.started.split():
           raise Refused("no_account", f"{', '.join(args.started.split())} ran before, and the account is missing: what was spent is unknown")
-        Account.create(args.account, args.campaign, args.provider, args.model, tasks, rate, shared, args.live)
+        Account.create(args.account, args.campaign, args.provider, scheme.model, tasks, rate, shared, args.live, judge=scheme.judge, total=scheme.total)
       print(f"{len(tasks)} tasks, {sum(t.solver for t in tasks.values()) / 100:.2f} baht for solvers and {sum(t.judge for t in tasks.values()) / 100:.2f}"
-            f" for judges, {pool(sum(t.solver + t.judge for t in tasks.values()), shared) / 100:.2f} in the pool, {shared / 100:.2f} shared")
+            f" for judges, {pool(sum(t.solver + t.judge for t in tasks.values()), shared, scheme.total) / 100:.2f} in the pool, {shared / 100:.2f} shared")
     elif args.command == "restore":
       Account.restore(args.account, json.load(sys.stdin), started=args.started.split())
       print("restored")
