@@ -68,7 +68,7 @@ ARCHIVES = (".zip",) + TAR_TYPES
 # open. Only a broken deliverable is ever restored, rebuilt or written.
 REBUILD = ("missing", "empty", "not a valid zip/Office file", "zip member corrupt",
            "zip has no entries", "not a valid tar.gz", "tar has no entries",
-           "not a valid PDF", "invalid JSON", "not a valid DXF")
+           "not a valid PDF", "invalid JSON", "not a valid DXF", "not a valid STEP file")
 
 
 def scope_paths(instruction: str) -> list[str]:
@@ -284,6 +284,54 @@ def dxf_fault(data: bytes) -> str:
   return DXF_END
 
 
+STEP_TYPES = (".ifc", ".stp", ".step")
+_STEP_ASIDE = re.compile(rb"'(?:[^']|'')*'|/\*.*?\*/", re.S)  # a string, a comment
+_STEP_INSTANCE = re.compile(rb"\s*#(\d+)\s*=\s*!?\w*\s*\(")
+
+
+def step_faults(data: bytes) -> list[str]:
+  """What breaks the form of a STEP file, such as a building model (IFC): it is a
+  list of instances, #1=NAME(...);, between two marks. A program that reads one
+  leaves out what it cannot follow, often without a word."""
+  text = data.removeprefix(b"\xef\xbb\xbf")
+  bare = _STEP_ASIDE.sub(lambda m: re.sub(rb"[^\n]", b"_" if m[0][:1] == b"'" else b" ", m[0]), text)
+  begin = re.search(rb"\bDATA\s*(?:\([^;]*\)\s*)?;", bare)
+  if re.match(rb"\s*ISO-10303-21\s*;", bare) and b"'" in bare:  # what follows it is misread
+    odd = [n for n, row in enumerate(text.splitlines(), 1) if row.count(b"'") % 2]
+    return [f"in line {odd[0] if odd else 1} a quote is not closed"]
+  if not re.match(rb"\s*ISO-10303-21\s*;", bare) or not begin:
+    return ["not a valid STEP file", "it does not begin with ISO-10303-21; and a header, and then DATA;"]
+  kinds: dict[str, list[tuple[int, str]]] = {}
+  told = lambda kind, at, what="": kinds.setdefault(kind, []).append((at, what))
+  at, known, used = begin.end(), set(), []
+  for piece in bare[at:].split(b";"):
+    began, at = at + len(piece) - len(piece.lstrip()), at + len(piece) + 1
+    if not (said := piece.strip()) or re.fullmatch(rb"ENDSEC|END-ISO-10303-21|DATA\s*(?:\(.*\))?", said, re.S):
+      continue
+    if not (head := _STEP_INSTANCE.match(piece)):
+      told("no instance of the form #1=NAME(...);", began)
+      continue
+    if head[1] in known:
+      told("a number that another instance has already", began, f" (#{head[1].decode()})")
+    known.add(head[1])
+    used.append((began, set(re.findall(rb"#(\d+)", piece[head.end():]))))
+    if re.search(rb"\)\s*#\d+\s*=", piece):
+      told("no ; between two instances", began)
+    elif more := piece.count(b"(") - piece.count(b")"):
+      told("brackets that do not pair", began, f" ({abs(more)} too many {'opened' if more > 0 else 'closed'})")
+    elif not said.endswith(b")"):
+      told("something between the last bracket and the ;", began)
+  for began, names in used:
+    if lost := names - known:
+      told("a reference to an instance that is not there", began, f" (#{min(lost).decode()})")
+  line = lambda at: text.count(b"\n", 0, at) + 1
+  faults = [f"{kind}: " + ", ".join(f"line {line(at)}{what}" for at, what in places[:3])
+            + (f" and {len(places) - 3} more" if len(places) > 3 else "") for kind, places in kinds.items()]
+  if not re.search(rb"END-ISO-10303-21\s*;\s*\Z", bare):
+    faults.append("the file does not end with END-ISO-10303-21;, so it is cut off or not finished")
+  return faults
+
+
 def file_problems(path: str, data: bytes | None, inputs: set[str]) -> list[str]:
   """Returns problems with one deliverable's bytes; empty when it looks real."""
   if data is None:
@@ -330,6 +378,9 @@ def file_problems(path: str, data: bytes | None, inputs: set[str]) -> list[str]:
     text = data[:MAX_CHECK_BYTES].decode("utf-8", "ignore")
     if fault := dxf_fault(data):
       problems += [fault] if fault == DXF_END else ["not a valid DXF", fault]
+  elif low.endswith(STEP_TYPES):
+    text = data[:MAX_CHECK_BYTES].decode("utf-8", "ignore")
+    problems += step_faults(data)
   elif low.endswith(".json"):
     text = data.decode("utf-8", "ignore")
     try:

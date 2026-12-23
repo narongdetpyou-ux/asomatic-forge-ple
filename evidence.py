@@ -1618,7 +1618,7 @@ class Evidence:
       return []
     keys = {f.key() for f in self.sent if f.status == "confirmed"}
     points = [f for f in self.findings.values() if f.key() in keys or f.status == "confirmed" and f.rank <= 1]
-    return [f"{self._short(f.file) + ' ' if f.file else ''}{f.problem}" for f in points][:3]
+    return [f"{self._short(f.file) + ' ' if f.file else ''}{f.problem[:500]}" for f in points][:3]
 
   def summary(self) -> dict[str, Any]:
     """Counts and short lines for a trace; no source text."""

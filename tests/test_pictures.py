@@ -18,6 +18,7 @@ import rig
 from test_blank_answers import gateway
 from test_evidence_run import DONE, MEMO, TABLE, RunTest, save
 
+import apart  # pylint: disable=g-bad-import-order
 import harness  # pylint: disable=g-bad-import-order
 import pictures  # pylint: disable=g-bad-import-order
 import text_tools  # pylint: disable=g-bad-import-order
@@ -128,7 +129,7 @@ class ViewTest(unittest.TestCase):
       self.assertEqual(asyncio.run(pictures.proved()), {"png": "ok", "pdf": "ok"})
       with mock.patch.object(asyncio, "create_subprocess_exec", side_effect=AssertionError("asked again")):
         self.assertEqual(asyncio.run(pictures.proved()), {"png": "ok", "pdf": "ok"})
-    with mock.patch.dict(pictures._proved, clear=True), mock.patch.object(pictures.sys, "executable", "/no/such/python"):
+    with mock.patch.dict(pictures._proved, clear=True), mock.patch.object(apart.sys, "executable", "/no/such/python"):
       self.assertIn("No such file", asyncio.run(pictures.proved())["png"])
 
   def test_the_process_that_opens_it_gets_no_key(self):

@@ -6,12 +6,10 @@ In the dev runs of 22 Dec 2026 three of five tasks gave drawings or records as
 pictures. The harness could not show one, so the model wrote scripts that decode
 them pixel by pixel. That took a third of what the five tasks cost.
 
-`view` runs in the harness and hands the file to a process of its own, this same
-file as a script: a broken or a huge picture costs one tool call, never the
-harness, which may serve several tasks at a time.
+`view` runs in the harness and leaves the file to `main` in a process of its own
+(apart.py).
 """
 
-import asyncio
 import base64
 import dataclasses
 import io
@@ -19,10 +17,11 @@ import json
 import math
 import os
 import re
-import sys
 import tempfile
 import zipfile
 from typing import Any
+
+import apart
 
 TYPES = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".gif", ".bmp", ".webp")  # files that are nothing but a picture
 FORMATS = ("PNG", "JPEG", "GIF", "BMP", "TIFF", "WEBP", "PPM", "JPEG2000")  # what may be opened, whatever the file's name says
@@ -32,8 +31,7 @@ LONG, AREA = 1920, 2_600_000
 GROWN, TIMES = 1200, 4.0  # a small region is enlarged up to this many pixels, and this many times
 DPI = 600  # the finest a PDF page is drawn
 MOST_PIXELS = 250_000_000  # of a picture that is opened
-MEMORY, SECONDS = 3 << 30, 40  # of the process that opens it
-_turns = asyncio.Semaphore(1)  # one at a time: the container of the second stage has 4 GB
+SECONDS = 40  # to open one
 
 
 class Unshown(Exception):  # pylint: disable=g-bad-exception-name
@@ -82,20 +80,9 @@ async def view(file: bytes, name: str, page: Any = 1, region: Any = None) -> Pic
     source, target = os.path.join(folder, "in"), os.path.join(folder, "out")
     with open(source, "wb") as f:
       f.write(file)
-    async with _turns:
-      # it needs no key, so it gets none
-      process = await asyncio.create_subprocess_exec(
-          sys.executable, "-I", os.path.abspath(__file__), source, target, str(page), *map(str, box),
-          stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-          env={"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"}, cwd=folder)
-      try:
-        said, _ = await asyncio.wait_for(process.communicate(), SECONDS)
-      except asyncio.TimeoutError:
-        raise Unshown(f"opening it took longer than {SECONDS} s") from None
-      finally:
-        if process.returncode is None:
-          process.kill()
-          await process.wait()
+    said = await apart.run("pictures", [source, target, str(page), *map(str, box)], folder, SECONDS)
+    if said is None:
+      raise Unshown(f"opening it took longer than {SECONDS} s")
     try:
       told = json.loads(said)
     except ValueError:
@@ -257,10 +244,8 @@ def show(source: str, target: str, page: int, box: list[float]) -> dict[str, Any
   return {**told, "size": list(image.size), "mime": mime}
 
 
-def main() -> None:
-  import resource  # pylint: disable=g-import-not-at-top
-  resource.setrlimit(resource.RLIMIT_AS, (MEMORY, MEMORY))
-  source, target, page, *box = sys.argv[1:]
+def main(args: list[str]) -> None:
+  source, target, page, *box = args
   try:
     told = show(source, target, int(page), [float(x) for x in box])
   except Unshown as exc:
@@ -274,7 +259,3 @@ def main() -> None:
     told = {"error": "it is no picture, PDF or office file that can be opened" if type(exc).__name__ == "UnidentifiedImageError"
                      else f"it could not be opened ({type(exc).__name__}: {what})"}
   print(json.dumps(told))
-
-
-if __name__ == "__main__":
-  main()

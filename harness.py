@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import json
 import os
 import posixpath
@@ -46,6 +47,7 @@ import unicodedata
 from typing import Any
 
 import openai
+import bim
 import evidence
 import forge
 import pictures
@@ -183,6 +185,7 @@ PICTURES_TURN = 8  # pictures after one answer's calls
 PICTURES_KEPT, PICTURE_BYTES = 40, 12 << 20  # in the conversation, before its older half leaves
 PICTURE_TOKENS = 1_500  # about what one takes of the prompt
 PICTURE_FILE = 64 << 20  # the largest file that is fetched to show a picture from it
+MODELS_SHARE = 0.05  # of the run: the time for opening building models (bim.py) after the agent's commands
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in four included
@@ -1772,6 +1775,8 @@ class Agent:
     # result if the endpoint refuses a user message there)
     self.pending_user: list[str] = []
     self.harness_notes: list[str] = []
+    self.models_told: dict[str, str] = {}  # what the agent heard last about a building model
+    self.models_sec = 0.0  # that opening them took
     self.reminder_at: int | None = None
     self.user_msgs_ok = True
     self.first_remind = 0.0  # share of the time when the first reminder went out
@@ -1822,6 +1827,7 @@ class Agent:
       trace("pictures", **can)
       if can["png"] != "ok":
         self.stop_pictures()
+    trace("ifc", at="start", opens=await bim.proved())
     left = self.session.time_left()
     system = SYSTEM.format(
         workdir=self.session.workdir,
@@ -2079,8 +2085,9 @@ class Agent:
       self.form, self.recent = self.form + 1, []
       trace("form", to=FORMS[self.form][0])
 
-  async def checked(self, at: str) -> dict[str, list[str]]:
+  async def checked(self, at: str, seconds: float = bim.SECONDS) -> dict[str, list[str]]:
     report = await forge.check(self.session, self.ledger)
+    await self.check_models(report, time.monotonic() + seconds)
     for path, problems in report.items():
       if path in self.ledger.deliverables and not (problems and problems[0].startswith("unreadable")):
         self.ledger.deliverables[path].state = (
@@ -2089,6 +2096,47 @@ class Agent:
           items=[["present" if not v else ("missing" if v[0] == "missing" else "problem"),
                   p, "; ".join(v) or "ok"] for p, v in report.items()])
     return report
+
+  async def check_models(self, report: dict[str, list[str]], until: float) -> None:
+    """Adds what a program finds wrong in the building models (IFC) among the
+    deliverables to their problems. Solids that run into each other are a problem
+    only where the task speaks of that. After `until` no model is opened, but
+    what is known of one counts."""
+    for path, problems in report.items():
+      if not path.lower().endswith(bim.TYPES) or forge.broken(problems) or problems and problems[0].startswith("unreadable"):
+        continue
+      try:
+        found = await bim.look(await self.session.read_file(path), until - time.monotonic())
+      except Exception as exc:  # pylint: disable=broad-except
+        forge.stop_if_cancelled(self.session, exc)
+        continue
+      problems += found.faults
+      if found.overlaps and bim.NO_CLASH.search(self.session.instruction):
+        problems.append("solids run into each other: " + "; ".join(found.overlaps))
+
+  async def tell_model(self, path: str) -> None:
+    """After a command that changed a building model: what a program finds in it
+    comes with the command's result, each time that it says something new."""
+    if not path.lower().endswith(bim.TYPES) or self.total_time and self.models_sec > MODELS_SHARE * self.total_time:
+      return
+    began, room = time.monotonic(), self.tool_room()
+    try:
+      state, data, faults = await forge.look(self.session, path, self.ledger.input_hashes)
+      if data is None:
+        return
+      found = bim.Report() if state == "broken" else await bim.look(data, bim.SECONDS if room is None else room - 5)
+    except Exception as exc:  # pylint: disable=broad-except
+      forge.stop_if_cancelled(self.session, exc)
+      trace("ifc", at="command", path=path, error=f"{type(exc).__name__}: {str(exc)[:200]}")
+      return
+    self.models_sec += time.monotonic() - began
+    text = dataclasses.replace(found, faults=faults + found.faults).words(posixpath.basename(path))
+    new = bool(text) and text != self.models_told.get(path)
+    trace("ifc", at="command", path=path, dur_s=round(time.monotonic() - began, 2), about=found.about, faults=len(faults + found.faults),
+          overlaps=len(found.overlaps), error=found.error, told=new)
+    if new:
+      self.models_told[path] = text
+      self.harness_notes.append("[harness] " + text)
 
   async def gates(self) -> str:
     """Applies the phase gates as the run is used up; returns a note or ''.
@@ -2320,7 +2368,7 @@ class Agent:
       now = await self.list_files()
       if self.repairs() and not last:
         self.take_from_folders(now)
-      report = await self.checked("evidence")
+      report = await self.checked("evidence", 0 if last else room() - 8)
       sigs = await forge.stat_paths(self.session, list(report)) or {}
       stale = [p for p in sigs if p not in self.texts or self.texts[p][0] != sigs[p]]
       if stale:
@@ -2982,6 +3030,7 @@ class Agent:
             command=clipped(command, 300) if path in by_cmd else None)
       if record.get("first"):
         self.seen_trace(path, "model", record)
+      await self.tell_model(path)
 
   async def after_write(self, path: str) -> None:
     """After write_file or edit_file on a deliverable: its content is kept,
@@ -2998,6 +3047,7 @@ class Agent:
     trace("autobuild", path=path, tool="write_file", state=d.state, kept=d.good is not None)
     if record.get("first"):
       self.seen_trace(path, "model", record)
+    await self.tell_model(path)
 
   def writers_on(self) -> bool:
     return (bool(self.total_time) and WRITER_SHARE * self.total_time >= WRITER_MIN_SEC
@@ -3966,7 +4016,8 @@ class Agent:
       if name == "ledger_update":
         return self.ledger.update(args)
       if name == "check_deliverables":
-        return forge.render_check(await self.checked("tool"))
+        room = self.tool_room()
+        return forge.render_check(await self.checked("tool", bim.SECONDS if room is None else room - 5))
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
