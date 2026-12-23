@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import hashlib
 import json
 import os
 import posixpath
@@ -277,6 +278,11 @@ CONTEXT_FULL = re.compile(
 PICTURE_REFUSED = re.compile(
     r"\bimages?\b|image_url|input_image|picture|\bvision\b|multi.?modal|inline.?data|\bmedia|valid string|must be a string"
     r"|content.{0,20}\btypes?\b", re.I)
+# How Claude's endpoint words an error about a thinking block that came back, and
+# about the way a request asks for thinking.
+THINKING_REFUSED = re.compile(
+    r"thinking[`'\"]? blocks?\b|\bsignature\b.{0,40}\bthinking\b|different conversation", re.I)
+THINKING_CONFIG = re.compile(r"thinking\.type|budget_tokens|thinking\.(?:enabled|adaptive)", re.I)
 # The context window and the prompt's share of it, as vLLM, OpenAI, Anthropic,
 # Gemini and xAI word them in such an error.
 WINDOW_RE = re.compile(
@@ -1342,6 +1348,49 @@ def drop_thinking(
   return message
 
 
+def thoughts(message: dict[str, Any]) -> list[dict[str, Any]]:
+  """The signed thinking blocks of one of Claude's answers, in their order."""
+  held = message.get("thinking_blocks") or (message.get("provider_specific_fields") or {}).get("thinking_blocks")
+  return [b for b in held or [] if signed(b)]
+
+
+def seal(block: dict[str, Any]) -> str:
+  """What tells one thinking block from every other."""
+  return block.get("signature") or block["data"]
+
+
+def bound(messages: list[dict[str, Any]], tools: list[dict[str, Any]], made: dict[str, tuple[str, str]]) -> tuple[str, str]:
+  """Takes out the thinking blocks of Claude's that no longer fit the conversation.
+
+  Since Opus 5.5 a block is valid only behind what it was made behind: the same
+  tools, the same messages, and the same thinking block before it. When one of them
+  changed (a tool result cut to save context, notes in the place of old turns), the
+  request can be refused, and its next one as well. The answer keeps its text and
+  its calls without them; blocks made before the change, and after it, stay.
+
+  Args:
+    messages: The conversation as it is about to go out. Blocks leave it here for good.
+    tools: The tools on offer.
+    made: What each answer's thinking was made behind, by its first block's `seal`.
+
+  Returns:
+    What the thinking of the answer to come will be made behind.
+  """
+  before, last, dropped = hashlib.sha256(json.dumps(tools, sort_keys=True).encode()), "", 0
+  for m in messages:
+    if run := thoughts(m):
+      if made.get(seal(run[0])) == (before.hexdigest(), last):
+        last = seal(run[-1])
+      else:
+        drop_thinking(m)
+        dropped += len(run)
+    rest = {k: v for k, v in m.items() if k not in ("thinking_blocks", "provider_specific_fields", "reasoning_content")}
+    before.update(json.dumps(rest, sort_keys=True).encode())
+  if dropped:
+    trace("thinking_dropped", blocks=dropped, kept=sum(len(thoughts(m)) for m in messages))
+  return before.hexdigest(), last
+
+
 def pictured(messages: list[dict[str, Any]], album: dict[int, pictures.Picture]) -> list[dict[str, Any]]:
   """The messages as they go out: the pictures that a message names follow its text."""
   if not any(m.get("pictures") for m in messages):
@@ -1360,9 +1409,12 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   """Returns the messages a Chat Completions call sends.
 
   For Claude, this is a copy whose system prompt and newest message carry
-  `cache_control` (2 of Claude's 4 cache breakpoints), so every turn reads the
-  conversation so far from the cache instead of paying for all of it again.
-  The stored conversation stays as it is.
+  `cache_control`, so every turn reads the conversation so far from the cache
+  instead of paying for all of it again. So does the message that was the newest
+  one call ago: Claude looks for a cached prefix at most 20 blocks back, and an
+  answer with ten calls and their results is longer. A tool's result goes out in
+  one and the same form with a mark and without. The stored conversation stays as
+  it is.
 
   Args:
     messages: The conversation so far.
@@ -1372,8 +1424,13 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   """
   if not CACHE_MARK:
     return messages
-  out = list(messages)
-  for i in {0, len(out) - 1}:
+  out = [
+      {**m, "content": [{"type": "text", "text": m["content"]}]}
+      if m["role"] == "tool" and isinstance(m["content"], str) and m["content"].strip() else m
+      for m in messages
+  ]
+  answered = max((n for n, m in enumerate(out) if m["role"] == "assistant"), default=1)
+  for i in {0, answered - 1, len(out) - 1}:
     m, content = out[i], out[i].get("content")
     if isinstance(content, str) and content:
       out[i] = {
@@ -1634,7 +1691,8 @@ class Reply:
     Returns:
       The formatted assistant message dictionary.
     """
-    message = {**self.extra, "role": "assistant", "content": self.text or None}
+    # Claude refuses a text of nothing but white space, also one that it wrote itself
+    message = {**self.extra, "role": "assistant", "content": self.text if self.text.strip() else None}
     if self.calls:
       message["tool_calls"] = [
           {
@@ -1764,6 +1822,8 @@ class Agent:
     self.effort = {"reasoning_effort": EFFORT}
     # whether the model's reasoning goes back with its messages; no, once refused
     self.keep_reasoning = True
+    self.thought_behind: dict[str, tuple[str, str]] = {}  # what Claude's thinking blocks were made behind: bound()
+    self.thinking_refused = 0  # calls that Claude's endpoint refused for a thinking block
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.t0 = time.monotonic()
@@ -1920,8 +1980,10 @@ class Agent:
         self.late_tools(time.monotonic() - asked - to_cut, reply)
       if FORMS[self.form][2] and reply.calls and await self.repeated(reply):
         reply.calls, reply.text = {}, reply.written
+      if reply.finish == "content_filter" and not reply.calls:
+        reply.text = ""  # the start of an answer that was stopped is none: ask again, without it
       arguments = [parse_arguments(call) for call in reply.calls.values()]
-      if reply.text or reply.calls:
+      if reply.text.strip() or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
         # filter stopped it) is not sent back: endpoints refuse an assistant
         # message with null content and no tool calls.
@@ -2776,7 +2838,7 @@ class Agent:
     """One model call without tools; stops at the budget or a kit cancel."""
     self.may_call()
     began = time.monotonic()
-    effort = {"reasoning_effort": REVIEW_QUICK_EFFORT} if self.effort else {}
+    effort = self.asking(REVIEW_QUICK_EFFORT)
     call = asyncio.ensure_future(client.chat.completions.create(
         model=MODEL,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
@@ -3492,6 +3554,8 @@ class Agent:
     Returns:
       True if the request parameters were adjusted and the call can be retried.
     """
+    if self.forget_thinking(error):
+      return True
     if (self.reminder_at is not None and self.reminder_at == len(self.messages) - 1
         and len(self.messages) > 1 and self.messages[-2].get("role") == "tool"
         and not CONTEXT_FULL.search(error)):
@@ -3529,6 +3593,7 @@ class Agent:
     return (
         self.use_responses(error)
         or self.use_max_tokens(error)
+        or self.other_effort(error)
         or self.drop_effort(error)
         or self.drop_reasoning(error)
         or self.shrink_output(error)
@@ -3615,11 +3680,43 @@ class Agent:
     Returns:
       `True` if `reasoning_effort` was being sent and is now dropped.
     """
-    if not self.effort or not re.search(r"reasoning[._]effort", error):
+    if not self.effort or not re.search(
+        r"output_config|thinking\.|effort" if "extra_body" in self.effort else r"reasoning[._]effort", error):
       return False
-    trace("effort_dropped", effort=self.effort.get("reasoning_effort"))
+    trace("effort_dropped", effort=str(self.effort)[:120])
     self.effort = {}
     return True
+
+  def asking(self, level: str) -> dict[str, Any]:
+    """The fields that ask for this reasoning effort: none once an endpoint refused
+    them, and Claude's own after `other_effort`."""
+    if "extra_body" in self.effort:
+      return {"extra_body": {"thinking": {"type": "adaptive"}, "output_config": {"effort": level}}}
+    return {"reasoning_effort": level} if self.effort else {}
+
+  def other_effort(self, error: str) -> bool:
+    """Names the effort in Claude's own fields once its endpoint refuses what the
+    gateway made of `reasoning_effort` (a thinking budget, which Opus 5.5 does not
+    take). Returns whether that is new."""
+    if not CACHE_MARK or not THINKING_CONFIG.search(error) or "reasoning_effort" not in self.effort:
+      return False
+    self.effort = {"extra_body": {}}
+    self.effort = self.asking(EFFORT)
+    trace("effort_renamed", effort=EFFORT)
+    return True
+
+  def forget_thinking(self, error: str) -> bool:
+    """After a call that Claude's endpoint refused for a thinking block: takes all of
+    them out of the conversation, which is always allowed, and from the second time
+    on those to come as well. Returns whether there were any."""
+    if not THINKING_REFUSED.search(error):
+      return False
+    held = [m for m in self.messages if thoughts(m)]
+    for m in held:
+      drop_thinking(m)
+    self.thinking_refused += bool(held)
+    trace("thinking_forgotten", messages=len(held), times=self.thinking_refused)
+    return bool(held)
 
   def drop_reasoning(self, error: str) -> bool:
     """Stops sending the model's earlier reasoning back once an endpoint
@@ -3777,7 +3874,7 @@ class Agent:
     self.may_call()
     left = self.session.time_left()
     self.max_output = min(self.output_limit(), NOTES_TOKENS) if apart else self.output_limit()
-    effort = {k: "low" for k in self.effort} if apart else self.effort
+    effort = self.asking("low") if apart else self.effort
     tools = [] if apart else self.tools
     reply = Reply()
 
@@ -3791,18 +3888,23 @@ class Agent:
 
     def take(part):
       """Adds a streamed delta, or the message of an answer in one piece."""
+      late = bool(reply.text.strip() or reply.calls)
       reply.text += part.content or ""
       reply.reasoning += (
           getattr(part, "reasoning_content", None)
           or getattr(part, "reasoning", None)
           or ""
       )
-      reply.extra = merged(reply.extra, extra_fields(part, DELTA_FIELDS))
+      extra = extra_fields(part, DELTA_FIELDS)
+      # thinking behind a text or a call would go back in front of it, and be refused there
+      reply.extra = merged(reply.extra, drop_thinking(extra) if late else extra)
       for call in part.tool_calls or []:
         reply.add_call(call)
 
     async def chat():
-      sent = pictured(text_tools.as_text(messages, tools) if as_text else messages, self.album)
+      sent = text_tools.as_text(messages, tools) if as_text else messages
+      behind = bound(sent, [] if as_text else tools, self.thought_behind) if CACHE_MARK else None
+      sent = pictured(sent, self.album)
       asked = client.chat.completions.create(
           model=MODEL,
           messages=marked(sent),
@@ -3815,7 +3917,10 @@ class Agent:
       if in_one_piece:
         answer = await asked
         take(answer.choices[0].message)
+        if len(thoughts(reply.extra)) > 1:
+          drop_thinking(reply.extra)  # one of them may have come behind a text or a call: nothing tells
         reply.usage, reply.finish = answer.usage, answer.choices[0].finish_reason or "stop"
+        self.remember(reply, behind)
         return
       answer = await asked
       self.hear(answer)
@@ -3827,6 +3932,7 @@ class Agent:
         # Kaggle's gateway sends a piece without a delta for each hidden token
         if chunk.choices[0].delta is not None:
           take(chunk.choices[0].delta)
+      self.remember(reply, behind)
 
     task = asyncio.ensure_future(read())
     flag = getattr(self.session, "cancelled", None)
@@ -3887,6 +3993,13 @@ class Agent:
       # some open models leak chat-template tokens into it
       call["name"] = call["name"].split("<|")[0].strip()
     return reply
+
+  def remember(self, reply: Reply, behind: tuple[str, str] | None) -> None:
+    """Keeps what an answer's thinking was made behind, for `bound`."""
+    if self.thinking_refused > 1:
+      drop_thinking(reply.extra)
+    elif behind and (run := thoughts(reply.extra)):
+      self.thought_behind[seal(run[0])] = behind
 
   async def respond(
       self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str,
@@ -4311,9 +4424,8 @@ class Agent:
     First truncates older read tool outputs (keeping `KEEP_RECENT_RESULTS`
     unless `force` is `True`), all at once and only when that pays
     (`INPUT_POLICY`). If that is insufficient, summarizes older turns
-    via a model call. Claude's thinking blocks stay on the kept turns: a block's
-    signature does not depend on the turns before it, and Claude refuses a tool
-    loop whose newest turn lost its block.
+    via a model call. Claude's thinking blocks behind the first change leave with
+    the next call: `bound`.
 
     Args:
       force: Whether compaction was triggered by a context-full error.
