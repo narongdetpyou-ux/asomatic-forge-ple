@@ -293,7 +293,7 @@ class InARunTest(RunTest):
     self.assertIn(f"1. {NAME} still finds 1 miss in the saved files: Grid A wall drift 0.057 limit 0.05.", note)
     self.assertEqual(self.looks()["end"]["findings"], {}, "the next version has none")
 
-  def rounds(self, *versions, rounds=3):
+  def rounds(self, *versions, rounds=harness.FIX_ROUNDS):
     """The drifts of the four walls in each version, one version in each round; returns the messages that begin a round."""
     table = lambda drifts: save("output/table.csv", "Location,Wall drift (in)\n" + "\n".join(f"Grid {g},{d}" for g, d in zip("ABCD", drifts)))
     begin = [self.READ, ["mkdir -p calc", save(NAME, CHECK.format(0.05, 0.05)), save("output/memo.md", MEMO.replace("0.057", "0.044")), table(versions[0])]]
@@ -311,7 +311,7 @@ class InARunTest(RunTest):
 
   def test_no_further_round(self):
     four, two, other, none = (0.057, 0.058, 0.059, 0.061), (0.044, 0.058, 0.059, 0.045), (0.058, 0.044, 0.045, 0.059), (0.044, 0.046, 0.047, 0.045)
-    for name, versions, rounds, sent in (("one is all that the plan allows", (four, two), harness.FIX_ROUNDS, 0), ("as many as before", (two, other), 3, 0),
+    for name, versions, rounds, sent in (("no more than one", (four, two), 1, 0), ("as many as before", (two, other), 3, 0),
                                          ("none is left", (four, none), 3, 0), ("so many and no more", (four, two, (0.044, 0.046, 0.059, 0.045)), 2, 1)):
       with self.subTest(name):
         self.assertEqual(len(self.rounds(*versions, rounds=rounds)), sent)

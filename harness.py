@@ -87,9 +87,9 @@ REVIEW_FIX_MIN_SEC = 120.0  # the least time a fix round needs after the review
 REVIEW_CALL_MIN_SEC = 10.0  # the least time worth a reviewer call
 PUT_BACK_SEC = 15.0  # kept at the end for putting back a file a fix round broke
 REVIEW_FIX_REQUESTS = 120 if CLAUDE else 40  # model requests in a fix round before it must answer
-# Fix rounds in a run (EVIDENCE_MODE=repair). The first has all open points; a further
-# one would follow only while the agent's own check counts fewer misses after each.
-FIX_ROUNDS = 1
+# Fix rounds in a run (EVIDENCE_MODE=repair), at most. The first has all open points; a
+# further one follows only while the agent's own check counts fewer misses after each.
+FIX_ROUNDS = 3
 REVIEW_MAJORS = 8  # major findings sent back, at most
 REVIEW_TOKENS = 24000
 ENGINEERING_PROMPT = (os.environ.get("ENGINEERING_PROMPT") or "1") != "0"
@@ -2936,12 +2936,13 @@ class Agent:
                + "\n".join(p.removeprefix(root) for p in blank[:80]) if blank else ""))
 
   async def evidence_round(self) -> bool:
-    """The one fix round of EVIDENCE_MODE=repair, in place of the reviewer and the
+    """The fix round of EVIDENCE_MODE=repair, in place of the reviewer and the
     self-check, when the model has answered. Returns True when its message went out
     and the loop goes on.
 
-    After it only the changed files and the new summary are compared again; what
-    is still open is reported, not sent back a second time (FIX_ROUNDS).
+    After it only the changed files and the new summary are compared again. What is
+    still open is reported; it goes back only while the agent's own check counts
+    fewer misses each time, up to FIX_ROUNDS in all.
     """
     self.ledger.review = ""
     if self.review_rounds:
