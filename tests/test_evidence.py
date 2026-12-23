@@ -190,7 +190,7 @@ class ComparisonTest(unittest.TestCase):
         self.assertEqual(self.pair(one, two), [("not_checked", 2)])
     checks = Evidence(self.TASK, "/app")
     checks.check({MEMO: "The drift is 0.057 in.", SUMMARY: "The drift is 0.896 in."}, {}, "", {MEMO: "1", SUMMARY: "1"})
-    self.assertEqual(checks.message(10), "", "what is not checked is no request to change a file")
+    self.assertEqual(checks.message(), "", "what is not checked is no request to change a file")
     self.assertEqual(checks.summary()["findings"], {"conflict: not_checked": 1})
 
   def test_a_table_and_a_text(self):
@@ -287,7 +287,7 @@ class ValueTest(unittest.TestCase):
     checks = Evidence(self.WORK, "/app")
     checks.check({MEMO: bare, SUMMARY: "The seismic drift at grid A is 0.4 in < 0.3 in.\n"}, {}, "", {})
     self.assertIn("no method", {f.kind for f in checks.findings.values()})
-    self.assertNotIn("900 psf", checks.message(5))
+    self.assertNotIn("900 psf", checks.message())
     self.assertEqual(self.kinds(self.WORK, "The allowable bearing pressure is 2700 psf / 3 = 900 psf.\n"), [])
     self.assertEqual(self.kinds(self.WORK, "Ultimate capacity over the factor of safety: 2700 / 3 = 900 psf.\n\n" + bare), [])
     self.assertEqual(self.kinds(self.WORK, bare, **{"/app/output/calc.py": "allowable_bearing_pressure = q_ult / 3\n"}), [])

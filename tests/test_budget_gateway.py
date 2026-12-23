@@ -446,26 +446,25 @@ class WayRoundTest(GatewayCase):
   def accepted(self):
     return sum(sum(self.books(role)["requests"].values()) for role in budget.ROLES)
 
-  def test_two_requests_that_fit_only_one_by_one(self):
-    release = threading.Event()
+  def test_requests_that_fit_only_one_by_one(self):
+    """The agent's call waits for its backup writer's, rather than end the run."""
+    out, most = [0], [0]
 
     def slowly(body, n):
-      release.wait(20)
-      return whole(answer())(body, n)
+      out[0] += 1
+      most[0] = max(most[0], out[0])
+      time.sleep(0.4)
+      out[0] -= 1
+      return fails(503)(body, n) if n == 3 else whole(answer())(body, n)
 
-    self.start(slowly, by="model")
+    self.start(slowly, by="model")  # 41 of the task's 42 baht a call
     replies = []
-    threads = [threading.Thread(target=lambda: replies.append(self.ask())) for _ in range(4)]
+    threads = [threading.Thread(target=lambda: replies.append(self.ask()[0])) for _ in range(4)]
     for t in threads:
       t.start()
-    until = time.monotonic() + 20
-    while len(replies) < 3 and time.monotonic() < until:
-      time.sleep(0.02)
-    self.assertEqual([self.code(r) for r in replies], [(402, "task_budget_exhausted")] * 3)
-    release.set()
     for t in threads:
       t.join()
-    self.assertEqual((replies[-1][0], len(self.google.calls)), (200, 1))
+    self.assertEqual((sorted(replies), most[0], len(self.google.calls)), ([200, 200, 402, 503], 1, 3), "the third one's money did not come back")
 
   def test_a_translator_that_tries_again_by_itself(self):
     self.start(fails(503), tries=4)
@@ -540,6 +539,35 @@ class WayRoundTest(GatewayCase):
       data = f.read()
     for word in (b"SECRET-PROMPT", b"hello", b"google-key", SOLVER.encode(), JUDGE.encode()):
       self.assertNotIn(word, data)
+
+
+class SpentTest(GatewayCase):
+  """The harness hears with each answer how much of its money is gone."""
+
+  def ask_for_head(self, stream=False, key=SOLVER, **more):
+    conn = http.client.HTTPConnection("127.0.0.1", self.front.server_address[1], timeout=30)
+    self.addCleanup(conn.close)
+    conn.request("POST", "/v1/chat/completions", json.dumps({**HELLO, "stream": stream, **more}), {"Authorization": "Bearer " + key})
+    resp = conn.getresponse()
+    resp.read()
+    said = resp.getheader(gateway.SPENT)
+    return resp.status, None if said is None else float(said)
+
+  def test_each_answer_tells_what_went_before_it(self):
+    # 39,000 tokens cost US$0.14625, or 5.85 of the task's 42 baht
+    self.start(whole(answer(1_000, 0, 39_000, 0)))
+    told = [self.ask_for_head(stream=n % 2 == 1, max_completion_tokens=40_000) for n in range(8)]
+    self.assertEqual([status for status, _ in told], [200] * 7 + [402])
+    room = 42 - 40e-6 * (0.75 * 4_300 + 3.75 * 40_000)  # what such calls can use up
+    for n, (_, share) in enumerate(told):
+      self.assertAlmostEqual(share, min(1, n * 5.88 / room), delta=0.002)
+    self.assertEqual((told[0][1], told[-1][1]), (0, 1), "at 1 no other one like it fits")
+    status, share = self.ask_for_head(max_completion_tokens=100)
+    self.assertEqual((status, 0.9 < share < 1), (200, True), "but one with less to answer does")
+
+  def test_the_judge_hears_nothing(self):
+    self.start(whole(answer()))
+    self.assertEqual(self.ask_for_head(key=JUDGE, model=MODEL + "-judge"), (200, None))
 
 
 class JudgeTest(GatewayCase):

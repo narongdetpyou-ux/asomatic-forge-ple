@@ -1,7 +1,7 @@
 # Copyright 2026 Asomatic Forge contributors. Apache License 2.0.
-"""What the harness does when a model call is refused with HTTP 402, at each
-place that calls the model, and when the model stops answering. Made-up data, a
-scripted model, loopback only."""
+"""What the harness does as the budget for its model calls runs out: how it plans
+by what the endpoint says is gone, and what a refusal with HTTP 402 does at each
+place that calls the model. Made-up data, a scripted model, loopback only."""
 
 import asyncio
 import json
@@ -31,8 +31,9 @@ def says(text):
 
 class BudgetStopTest(unittest.TestCase):
 
-  def play(self, *steps, task=TASK):
-    """Runs the harness with one answer per step and none after them."""
+  def play(self, *steps, task=TASK, refused=3, stops=1):
+    """Runs the harness with one answer per step and none after them. A refused
+    call is made again twice, each time with less to answer."""
     s, work = rig.session(task)
     path = os.path.join(work, "output/memo.md")
     steps = [step(path) if callable(step) else step for step in steps]
@@ -48,8 +49,8 @@ class BudgetStopTest(unittest.TestCase):
       self.chats, self.denied = r.mock.chats, r.summary()["denied"]
       self.assertEqual(rig.OUTSIDE, [])
     self.assertEqual(len(self.chats), len(steps), "every answer was used and nothing was sent after them")
-    self.assertEqual(len(rig.rescue_check.events("budget_stop")), 1, "one refusal is enough")
-    self.assertEqual(self.denied, {"task_budget_exhausted": 1}, "it does not ask again")
+    self.assertEqual(len(rig.rescue_check.events("budget_stop")), stops)
+    self.assertEqual(self.denied, {"task_budget_exhausted": refused})
     return answer, path
 
   def content(self, path):
@@ -84,12 +85,12 @@ class BudgetStopTest(unittest.TestCase):
   def test_at_the_reviewer_the_answer_stands(self):
     with mock.patch.object(harness, "REVIEW_MODE", "quick"):
       answer, path = self.play(lambda p: tool("write_file", path=p, content=MEMO),
-                               lambda p: says(f"The memo is in {p}; B1 passes at 0.82."))
+                               lambda p: says(f"The memo is in {p}; B1 passes at 0.82."), refused=1, stops=0)
     self.assertIn("B1 passes at 0.82", answer)
     self.assertEqual(self.content(path), MEMO)
     review, = rig.rescue_check.events("review")
     self.assertIn("BudgetStop", review["result"], "the refused call was the reviewer's")
-    self.assertNotIn("self-check", review["result"], "nothing more is asked of the model")
+    self.assertNotIn("self-check sent", review["result"], "nothing more is asked of the model")
 
   def test_at_a_backup_writer_the_work_goes_on_until_its_next_call(self):
     drafts = harness.Agent.write_drafts
@@ -101,26 +102,16 @@ class BudgetStopTest(unittest.TestCase):
 
     with (mock.patch.multiple(harness, WRITER_MIN_SEC=0, W1_AT=0),
           mock.patch.object(harness.Agent, "write_drafts", during_a_command)):
-      answer, path = self.play(lambda p: tool("bash", command=f"sleep 2; printf '{MEMO[:60]}' > {p}"))
+      answer, path = self.play(lambda p: tool("bash", command=f"sleep 2; printf '{MEMO[:60]}' > {p}"), refused=4)
     self.assertEqual(self.content(path), MEMO[:60], "the command in flight finished")
     self.assertIn(path, answer)
     self.assertTrue([e for e in rig.rescue_check.events("writer") if "BudgetStop" in e["result"]])
 
   def test_at_the_notes_call_of_a_long_run(self):
-    compact, refused = harness.Agent.compact, []
-
-    async def noted(agent, force=False):
-      try:
-        return await compact(agent, force)
-      except harness.BudgetStop:
-        refused.append(len(agent.messages))
-        raise
-
-    with (mock.patch.object(harness, "COMPACT_AT_TOKENS", 40),  # NOTES_AT times this is below the 72 each answer reports
-          mock.patch.object(harness.Agent, "compact", noted)):
+    with mock.patch.object(harness, "COMPACT_AT_TOKENS", 40):  # NOTES_AT times this is below the 72 each answer reports
       answer, path = self.play(lambda p: tool("write_file", path=p, content=MEMO),
                                *[tool("bash", command=f"echo step {i}") for i in range(6)])
-    self.assertEqual(refused, [16], "the refused call was the one for notes")
+    self.assertEqual([e["limit"] for e in rig.rescue_check.events("less_output")], [10_000, 4_000], "the first refusal was that of the call for notes")
     self.assertEqual(self.content(path), MEMO)
     self.assertIn(path, answer)
 

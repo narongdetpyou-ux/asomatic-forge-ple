@@ -479,6 +479,11 @@ class Proxy(http.server.ThreadingHTTPServer):
     super().__init__(address, Handler)
     self.keys, self.ledger, self.tokens, self.connect = keys, ledger, tokens, connect
 
+  def tell(self, rid):
+    """Headers for the answer to a request."""
+    del rid
+    return {}
+
   def meter(self, rid):
     del rid
     return Meter()
@@ -499,6 +504,7 @@ class Proxy(http.server.ThreadingHTTPServer):
 class Handler(http.server.BaseHTTPRequestHandler):
   protocol_version = "HTTP/1.1"
   server_version, sys_version = "proxy", ""
+  told = {}  # headers that go with the answer to the request at hand
 
   def log_message(self, *args):
     pass  # the ledger is the record
@@ -585,6 +591,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
           "Authorization": "Bearer " + token, "Content-Type": "application/json",
           "Accept": "text/event-stream" if stream else "application/json", "User-Agent": "model-proxy/1.0"})
       resp = conn.getresponse()
+      self.told = server.tell(rid)
       kind = (resp.getheader("Content-Type") or "").lower()
       if resp.status != 200:
         return self.pass_error(resp, close)
@@ -668,6 +675,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     self.send_response(200)
     self.send_header("Content-Type", "text/event-stream")
     self.send_header("Cache-Control", "no-cache")
+    self.tell()
     self.chunked = self.request_version != "HTTP/1.0"
     if self.chunked:
       self.send_header("Transfer-Encoding", "chunked")
@@ -688,8 +696,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     self.send_response(status)
     self.send_header("Content-Type", "application/json")
     self.send_header("Content-Length", str(len(data)))
+    self.tell()
     self.end_headers()
     self.wfile.write(data)
+
+  def tell(self):
+    told, self.told = self.told, {}
+    for name, value in told.items():
+      self.send_header(name, value)
 
   def refuse(self, status, code, message):
     if status in (411, 413):

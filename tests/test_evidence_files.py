@@ -198,7 +198,7 @@ class DrawingTest(unittest.TestCase):
         self.assertIn(place, faults[1])
     checks = Evidence(f"Draw the plan and save it as {self.PLAN}.", "/app")
     checks.check({self.PLAN: "Layers: GRID"}, {self.PLAN: faults}, "", {self.PLAN: "1"})
-    self.assertIn("1. /app/output/plan.dxf has this problem: not a valid DXF; line 1 holds", checks.message(10))
+    self.assertIn("1. /app/output/plan.dxf has this problem: not a valid DXF; line 1 holds", checks.message())
 
 
 class RewriteTest(unittest.TestCase):
@@ -217,7 +217,7 @@ class RewriteTest(unittest.TestCase):
 
   def test_a_point_that_was_sent_is_resolved_by_the_new_version(self):
     self.assertEqual([kind for kind, *_ in self.round("0.896", "1")], ["conflict"])
-    message = self.checks.message(10)
+    message = self.checks.message()
     self.assertIn("0.896", message)
     self.assertEqual(self.round("0.057", "2"), [])
     self.assertEqual([f.status for f in self.checks.sent], ["resolved"])
@@ -248,19 +248,19 @@ class RewriteTest(unittest.TestCase):
       book = rig.workbook({"Loads": rows[:1 + left] + FORMULAS[1 + left:], "Checks": [["Check"]]})
       findings("", {BOOK: book}, versions={BOOK: version}, checks=checks)
       if version == "1":
-        checks.message(10)
+        checks.message()
       self.assertEqual([f.status for f in checks.sent], ["confirmed" if left else "resolved"], left)
       self.assertEqual([point.split(":")[0] for point in checks.open_points()], [f"loads.xlsx {left} cells hold an error value"] if left else [])
 
   def test_a_conflict_with_a_lost_file_is_not_resolved(self):
     self.round("0.896", "1")
-    self.checks.message(10)
+    self.checks.message()
     self.checks.check({MEMO: self.LINE.format("0.896")}, {"/app/output/table.csv": ["missing"]}, "", {MEMO: "1"})
     self.assertEqual([f.status for f in self.checks.sent], ["not_checked"])
 
   def test_a_file_that_can_no_longer_be_read_is_not_resolved(self):
     self.round("0.896", "1")
-    self.checks.message(10)
+    self.checks.message()
     lost = {MEMO: "[not extracted: the text extraction ran out of time]", "/app/output/table.csv": self.table}
     self.checks.check(lost, {}, "", {MEMO: "2", "/app/output/table.csv": "1"})
     self.assertEqual([f.status for f in self.checks.sent], ["not_checked"])
@@ -277,12 +277,12 @@ class MessageTest(unittest.TestCase):
         f"Item {i}: utilisation {1 + i / 100:.2f} <= 1.00, OK." for i in range(1, 15)]
     files = {BOOK: rig.workbook({"Loads": ROWS}), MEMO: forge.docx_from_text("\n".join(lines))}
     checks.check(rig.extracted(files), {}, "The seismic wall drift at grid A is 0.0470 in.", {path: "1" for path in files})
-    message = checks.message(12)
+    message = checks.message("12 minutes and 30% of the budget")
     points = re.findall(r"(?m)^\d+\. (.*)$", message)
     self.assertEqual(len(points), evidence.SHOWN)
     self.assertIn('has no sheet "Checks"', points[0])
     self.assertLess(message.index("Checks"), message.index("does not hold"))
-    self.assertIn("About 12 minutes are left", message)
+    self.assertIn("About 12 minutes and 30% of the budget are left", message)
     self.assertLess(len(message), 6000)
     self.assertEqual(len(checks.sent), len(points) + message.count("\n- "))
     for word in ("verified", "approved", "passed all"):
@@ -293,11 +293,11 @@ class MessageTest(unittest.TestCase):
     files = {"/app/memo.md": "P-1 has a duty flow of 40 L/s and a head of 32 m. P-2 has a duty flow of 55 L/s and a head of 81 m.\n",
              "/app/loads.csv": "tag,duty_flow_lps,head_m\nP-1,40,32\nP-2,55,18\n"}
     checks.check(files, {}, "", {path: "1" for path in files})
-    message = checks.message(None)
+    message = checks.message()
     self.assertIn("either may be the wrong one", message)
     self.assertNotIn("minutes", message)
-    self.assertNotIn("either may be the wrong one", self.lost_sheet().message(5))
-    self.assertIn("About 5 minutes are left", self.lost_sheet().message(5))
+    self.assertNotIn("either may be the wrong one", self.lost_sheet().message("5 minutes"))
+    self.assertIn("About 5 minutes are left", self.lost_sheet().message("5 minutes"))
 
   @staticmethod
   def lost_sheet():
@@ -310,7 +310,7 @@ class MessageTest(unittest.TestCase):
     lost, whole = rig.workbook({"Loads": ROWS}), rig.workbook({"Loads": ROWS, "Checks": [["Check"]]})
     checks.check(rig.extracted({BOOK: lost}), {}, "", {BOOK: "1"})
     self.assertEqual(checks.open_points(), [], "the model was not told, so the user is not either")
-    self.assertIn("1. ", checks.message(10))
+    self.assertIn("1. ", checks.message())
     self.assertEqual(checks.open_points(), ['loads.xlsx has no sheet "Checks"'])
     broken = rig.workbook({"Loads": [ROWS[0], ["Lobby", 120, 100, ("B2*Old!C2", "#REF!")]], "Checks": [["Check"]]})
     checks.check(rig.extracted({BOOK: broken}), {}, "", {BOOK: "2"})
@@ -320,10 +320,10 @@ class MessageTest(unittest.TestCase):
 
   def test_nothing_to_fix_sends_nothing(self):
     checks = Evidence(ASKS, "/app")
-    self.assertEqual(checks.message(10), "")
+    self.assertEqual(checks.message(), "")
     files = {BOOK: rig.workbook({"Loads": ROWS, "Checks": [["Check"]]})}
     checks.check(rig.extracted(files), {}, "", {BOOK: "1"})
-    self.assertEqual((checks.message(10), checks.open_points()), ("", []))
+    self.assertEqual((checks.message(), checks.open_points()), ("", []))
 
 
 if __name__ == "__main__":

@@ -8,6 +8,9 @@ translates. The exit lets a call out once, when it carries such a number and the
 task's account (dev_budget.py) covers the most it can cost. It alone holds
 Google's key, and what a call cost comes from Google's own answer.
 
+With each answer the harness hears how much of the money for its calls is gone
+(the header SPENT), so that it can plan its work by that as it does by the clock.
+
 LiteLLM 1.90.0 hands a stream that was cut on as a finished one, with the tokens
 so far, and a refusal of the exit as a server error to try again (seen with a
 stand-in for Google, 22 Dec 2026). The front puts both right: the harness sees a
@@ -56,6 +59,7 @@ MAX_PROMPT, MAX_OUTPUT = 1_048_576, 65_536  # https://aistudio.google.com/docs/m
 IMAGE_TOKENS = 2_500  # for a picture, whatever its size: 2,240 at the finest, https://ai.google.dev/gemini-api/docs/media-resolution
 WAIT_SEC = 10  # for the solver's last calls to end once the judge asks
 NUMBER = "x-budget-id"
+SPENT = "x-budget-spent"  # a share: at 1 the money covers no other request like the one that is answered
 
 # What a call may hold. Anything else could cost something that has no price here:
 # Google's own tools, stored context, files elsewhere, other kinds of output.
@@ -157,6 +161,7 @@ class Ticket:
     self.stop: tuple[str, str] | None = None  # why the exit let nothing out
     self.whole = False  # Google finished its answer
     self.outline, self.prompt = Outline("", []), 0  # what was sent, and its bound
+    self.gone: float | None = None  # the share of the solver's money that was gone before it
 
 
 class Desk:
@@ -214,9 +219,11 @@ class Desk:
     return most
 
   def reserve(self, ticket: Ticket, output: int, left: Any) -> None:
-    """Sets the most a call can cost aside. A call of the judge that finds too
-    little waits for the judge's other calls, which give back what they did not
-    need, unless its asker has `left`."""
+    """Sets the most a call can cost aside. A call that finds too little waits for
+    the task's other calls, which give back what they did not need, unless its
+    asker has `left`."""
+    if ticket.role == "solver":
+      ticket.gone = self.account.gone(self.name, ticket.prompt, output)
     while True:
       try:
         self.account.reserve(self.name, ticket.role, ticket.number, ticket.prompt, output)
@@ -288,6 +295,10 @@ class Front(kaggle_proxy.Proxy):
 
   def meter(self, rid: str) -> Meter:
     return Meter(self.ledger.tickets[rid])
+
+  def tell(self, rid: str) -> dict[str, str]:
+    gone = self.ledger.tickets[rid].gone
+    return {} if gone is None else {SPENT: f"{gone:.3f}"}
 
 
 class Exit(http.server.ThreadingHTTPServer):

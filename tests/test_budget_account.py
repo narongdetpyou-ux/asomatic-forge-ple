@@ -80,8 +80,9 @@ class LimitTest(AccountCase):
         prompt, output = tokens(most - most % 750)
         self.refused("task_budget_exhausted", account.reserve, name, "solver", f"{name}-1", prompt + 1, output)
         account.reserve(name, "solver", f"{name}-2", prompt, output)
-        self.refused("task_budget_exhausted", account.reserve, name, "solver", f"{name}-3", 0, 1)
+        self.refused("later", account.reserve, name, "solver", f"{name}-3", 0, 1)
         account.outcome(f"{name}-2", "settled", {"prompt": prompt, "cached": 0, "completion": output})
+        self.refused("task_budget_exhausted", account.reserve, name, "solver", f"{name}-3", 0, 1)
         account.end(name)
     self.assertLessEqual(sum(t["satang_held"] for t in account.report()["tasks"].values()), 130_207)
 
@@ -455,7 +456,7 @@ class RestartTest(AccountCase):
     got = sorted(str(results.get(timeout=30)[1]) for _ in workers)
     for w in workers:
       w.join()
-    self.assertEqual(got, ["600000000"] + ["task_budget_exhausted"] * 5)
+    self.assertEqual(got, ["600000000"] + ["later"] * 5)
 
 
 class MappingTest(AccountCase):

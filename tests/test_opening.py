@@ -1,0 +1,99 @@
+# Copyright 2026 Asomatic Forge contributors. Apache License 2.0.
+"""The project's documents at the start of the conversation. Opened one by one, each
+took a model call of its own: 62 of 109 calls of one dev run of 22 Dec 2026. Made-up
+files, a scripted model, loopback only."""
+
+import json
+import unittest
+from unittest import mock
+
+import rig
+from test_blank_answers import gateway
+from test_evidence_run import DONE, MEMO, SOIL, SURVEY, TABLE, RunTest, save
+
+import forge  # pylint: disable=g-bad-import-order
+import harness  # pylint: disable=g-bad-import-order
+
+WORK = [save("output/memo.md", MEMO), save("output/table.csv", TABLE.format("0.057"))]
+
+
+class OpeningTest(RunTest):
+
+  def play(self, *turns, **more):
+    return super().play(*turns, **{"OPENING_PACK": harness.READ_PACK, **more})
+
+  def opening(self, body=0):
+    """The message with the documents in one request, or None."""
+    found = [m["content"] for m in self.model.bodies[body]["messages"] if m["role"] == "user" and m["content"].startswith("[harness] The text of the project's")]
+    self.assertLess(len(found), 2)
+    return found[0] if found else None
+
+  def test_the_first_call_has_them_all(self):
+    self.assertEqual(self.play(WORK, DONE), DONE)
+    system, task, documents = self.model.bodies[0]["messages"]
+    self.assertEqual((system["role"], task["role"], documents["role"]), ("system", "user", "user"))
+    self.assertTrue(task["content"].startswith("Check the drift of the wall."))
+    for name, text in (("soil_report.txt", SOIL), ("survey_log.txt", SURVEY)):
+      self.assertIn(f"=== inputs/{name} ===\n{text}", documents["content"])
+    self.assertEqual((len(self.model.bodies), rig.rescue_check.events("reading")), (2, []), "nothing is left to read")
+    self.assertEqual(self.looks()["answer"]["sources"], {"opened": 2})
+
+  def test_long_blank_and_pictured_files(self):
+    lines = [f"Clause {i}: the allowable drift of wall type {i} is {i * 0.013:.3f} in." for i in range(1, 400)]
+    scan = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n" \
+           b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF"
+    more = {"criteria.docx": forge.docx_from_text("\n\n".join(lines)), "record.pdf": scan, "plan.png": b"\x89PNG made up"}
+    self.play(WORK, DONE, more=more, VIEW_IMAGES=True)
+    said = self.opening()
+    self.assertIn("=== inputs/criteria.docx (the first 8000 of ", said)
+    self.assertIn(f"all of it: cat {harness.TEXT_DIR}/inputs/criteria.docx.txt) ===\n", said)
+    self.assertIn(lines[0], said)
+    self.assertNotIn(lines[-1], said)
+    self.assertTrue(said.endswith("=== no text in them: look at them with view_image ===\ninputs/record.pdf"), said[-200:])
+    self.assertNotIn("plan.png", said, "the first message names the pictures")
+
+  def test_no_more_than_there_is_room_for(self):
+    more = {f"part_{n}.txt": f"Part {n}: ".encode() + b"the wall is stiff here. " * 300 for n in range(12)}
+    self.play(WORK, DONE, more=more, OPENING_PACK=20_000)
+    said = self.opening()
+    self.assertLess(len(said), 22_000)
+    self.assertIn("=== not printed, there is no room ===\ninputs/", said)
+    self.play(WORK, DONE, more=more, OPENING_PACK=0)
+    self.assertIsNone(self.opening())
+
+  def test_a_failure_costs_only_the_message(self):
+    with mock.patch.object(harness.Agent, "extracted", side_effect=RuntimeError("made up")):
+      self.play(["cat inputs/soil_report.txt"], WORK, DONE, mode="observe")
+    self.assertIsNone(self.opening())
+    self.assertEqual(self.read("output/table.csv"), TABLE.format("0.057"))
+    self.assertIn("RuntimeError: made up", rig.rescue_check.events("opening")[0]["error"])
+
+  def test_it_leaves_when_the_window_is_too_small(self):
+    def small(body):
+      if any("[harness] The text of the project's" in str(m["content"]) for m in body["messages"]):
+        return 400, "application/json", [json.dumps({"error": {"message": "This model's maximum context length is 9000 tokens. Your messages have too many tokens."}}).encode()]
+      return gateway(body, {"content": DONE})
+
+    with mock.patch.object(harness.Agent, "unfinished", mock.AsyncMock(return_value="")):
+      self.play(small, small, small, small, mode="off", direct=True, EVIDENCE_MODE="observe")
+    self.assertIsNone(self.opening(-1))
+    self.assertTrue(rig.rescue_check.events("opening")[-1]["removed"])
+
+  def test_after_the_notes_the_folder_is_named(self):
+    seen = []
+
+    async def notes(agent, turns):
+      seen.append(any(m is agent.opened for m in turns))
+      return "Beam B1 holds."
+
+    late = lambda agent: 40 if len(agent.messages) > 12 else 60_000
+    with mock.patch.multiple(harness.Agent, compact_at=late, take_notes=notes):
+      self.play(*[["echo step"]] * 6, WORK, DONE)
+    self.assertTrue(seen[0], "the first notes are made with the documents in view")
+    self.assertIsNone(self.opening(-1))
+    last = "\n".join(str(m["content"]) for m in self.model.bodies[-1]["messages"])
+    self.assertIn(f"can be read in {harness.TEXT_DIR}, with cat or grep -n.", last)
+
+
+if __name__ == "__main__":
+  unittest.main()

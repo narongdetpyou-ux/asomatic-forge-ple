@@ -5,6 +5,8 @@ price: in a run of 19 Dec 2026, 11 of 94 calls did that for one result each."""
 
 import asyncio
 import copy
+import json
+import os
 import unittest
 from unittest import mock
 
@@ -174,6 +176,8 @@ class NotesTest(unittest.TestCase):
     def script(body, n):
       self.bodies.append(body)
       answer = answers[n - 1] if n <= len(answers) else None
+      if isinstance(answer, dict):
+        return gateway(body, {"tool_calls": [{"id": "c0", "type": "function", "function": answer}]}, finish="tool_calls")
       return (200, "text/event-stream", [answer]) if isinstance(answer, bytes) else gateway(body, {"content": answer})
 
     async def run():
@@ -198,7 +202,8 @@ class NotesTest(unittest.TestCase):
     agent, done = self.run_with([None, "Beam B1 holds.", "Beam B2 holds."], [90_001, 90_001])
     self.assertEqual((done, self.forms()), ([True, True], ["with tools", "apart", "apart"]), "and it stays at that")
     first, second, _ = self.bodies
-    self.assertEqual((first["tool_choice"], first["messages"][-1]["content"]), ("none", harness.SUMMARY_PROMPT))
+    self.assertEqual(first["tool_choice"], "auto", "as in every other call, or Gemini finds nothing of the prompt in its cache")
+    self.assertTrue(first["messages"][-1]["content"].startswith(harness.SUMMARY_PROMPT))
     self.assertNotIn("tool_choice", second)
     message, = second["messages"]
     self.assertEqual(message["role"], "user")
@@ -211,6 +216,14 @@ class NotesTest(unittest.TestCase):
     self.assertIn("Beam B2 holds.", agent.messages[2]["content"])
     self.assertEqual([(e["apart"], e["prompt_tokens"], e["finish"]) for e in rig.rescue_check.events("call") if e.get("notes")],
                      [(False, 72, "stop"), (True, 72, "stop"), (True, 72, "stop")], "what they cost is on record")
+
+  def test_a_call_of_a_tool_is_no_note_and_is_not_run(self):
+    agent, done = self.run_with([{"name": "bash", "arguments": '{"command": "touch ran"}'}, "Beam B1 holds."], [90_001])
+    self.assertEqual((done, self.forms()), ([True], ["with tools", "apart"]))
+    self.assertIn("Beam B1 holds.", agent.messages[2]["content"])
+    self.assertNotIn("touch ran", json.dumps(agent.messages))
+    self.assertFalse(os.path.exists(os.path.join(agent.session.workdir, "ran")))
+    self.assertEqual([e["calls"] for e in rig.rescue_check.events("call") if e.get("notes")], [1, 0])
 
   def test_without_notes_the_turns_stay_and_the_next_call_waits(self):
     agent, done = self.run_with([], [90_001, 90_001, 112_501, 112_502])

@@ -275,10 +275,10 @@ def as_text(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list
       continue
     if role == "tool":
       role, content = "user", f"[output of {names.get(m['tool_call_id'], 'the tool')}]\n{content}"
+    named = m.get("pictures") or []  # see harness.pictured
     if out and out[-1]["role"] == role == "user":
-      out[-1] = {"role": role, "content": out[-1]["content"] + "\n\n" + content}
-    else:
-      out.append({"role": role, "content": content})
+      content, named = out[-1]["content"] + "\n\n" + content, [*(out.pop().get("pictures") or []), *named]
+    out.append({"role": role, "content": content, **({"pictures": named} if named else {})})
   return out
 
 

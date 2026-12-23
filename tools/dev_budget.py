@@ -389,14 +389,14 @@ class Account:
 
   def reserve(self, task: str, role: str, request: str, prompt: int, output: int) -> int:
     """Sets the most a request can cost aside, or raises Refused: "later" when the
-    judge's other requests hold money that may come back. `prompt` and `output`
+    task's other requests hold money that may come back. `prompt` and `output`
     are upper bounds in tokens. Returns the amount in nano-USD."""
     with self.change() as db:
       try:
         upper = self.accept(db, task, role, request, prompt, output)
       except Refused as exc:
-        if role == "judge" and exc.code == "task_budget_exhausted" and self.held(db, task, states="'pending'"):
-          raise Refused("later", "other requests of the judge hold the money that this one needs") from None
+        if exc.code == "task_budget_exhausted" and self.held(db, task, states="'pending'"):
+          raise Refused("later", "other requests of the task hold the money that this one needs") from None
         self.refuse(db, task, role, exc.code)
         raise
       db.execute("insert into request values (?,?,?,'pending',?,null,null,null,null,null,?,null)", (request, task, role, upper, self.clock()))
@@ -439,6 +439,16 @@ class Account:
     elif satang(self.held(db, task, "solver") + upper, rate) > row["solver"]:
       raise Refused("task_budget_exhausted", "what is left of the task's money does not cover this request")
     return upper
+
+  def gone(self, task: str, prompt: int, output: int) -> float:
+    """How much of the solver's money is gone for good, as a share of what can be
+    spent with requests that take up to `prompt` and `output` tokens: at 1 no
+    other one like it fits."""
+    with self.change(quiet=True) as db:
+      head, row = self.head(db), self.task(db, task)
+      price = price_at(head["provider"], head["model"], self.clock())
+      room = row["solver"] - satang(prompt * price.prompt + output * price.output, head["rate"])
+      return min(1.0, satang(self.held(db, task, "solver", "'unknown','settled'"), head["rate"]) / room) if room > 0 else 1.0
 
   def cover_judge(self, db: sqlite3.Connection, row: sqlite3.Row, request: str, upper: int, rate: int) -> None:
     """The judge has its own column and what the solver left, where an amount that

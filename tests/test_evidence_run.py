@@ -80,7 +80,8 @@ class RunTest(unittest.TestCase):
       r.url = f"http://127.0.0.1:{r.mock.server_address[1]}/v1"
     began = time.monotonic()
     with contextlib.ExitStack() as stack:
-      for name, value in {"EVIDENCE_MODE": mode, "REVIEW_MODE": review, **patches}.items():
+      # without the documents at the start of the conversation: OpeningTest has them
+      for name, value in {"EVIDENCE_MODE": mode, "REVIEW_MODE": review, "OPENING_PACK": 0, **patches}.items():
         stack.enter_context(mock.patch.object(harness, name, value))
       answer = r.drive(lambda: asyncio.wait_for(harness.solve(s), limit))
     self.took = time.monotonic() - began

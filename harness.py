@@ -15,20 +15,24 @@
 """Tool-calling harness for any OpenAI-compatible model endpoint.
 
 Connects to `MODEL_BASE_URL` using `MODEL_API_KEY` and `MODEL_NAME`. The model
-works in the task container through four built-in tools (`bash`, `read_file`,
-`write_file`, `edit_file`) plus the task's own MCP tools, and finishes when it
-provides a complete answer without calling a tool. That answer becomes the final
-message. Calls go to the Chat Completions API, or to the Responses API for
-OpenAI's GPT-6 models (`RESPONSES_MODELS`).
+works in the task container through built-in tools (`bash`, `read_file`,
+`write_file`, `edit_file`, and `view_image` where the model takes pictures) plus
+the task's own MCP tools, and finishes when it provides a complete answer without
+calling a tool. That answer becomes the final message. Calls go to the Chat
+Completions API, or to the Responses API for OpenAI's GPT-6 models
+(`RESPONSES_MODELS`).
 
 Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
-`COMPACT_AT_TOKENS` (default `60000`), `INPUT_POLICY` (default `compact`) and
-`REASONING_EFFORT` (default `medium`).
+`COMPACT_AT_TOKENS` (default `60000`), `INPUT_POLICY` (default `compact`),
+`OPENING_PACK` (default `60000`), `TOKENS_CAP` (default `100000000`),
+`VIEW_IMAGES` (default `1`, for gpt-oss `0`) and `REASONING_EFFORT` (default
+`medium`).
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import posixpath
@@ -44,6 +48,7 @@ from typing import Any
 import openai
 import evidence
 import forge
+import pictures
 import taskbridge
 import text_tools
 
@@ -82,6 +87,13 @@ EVIDENCE_SOURCES = 200  # project files read for it, at most
 # files gets their text instead, and works on (reading_note).
 READ_ROUNDS = 2  # such messages in a run, the second one only when no file changed after the first
 READ_PACK, READ_FILE, READ_FORM = 60_000, 8_000, 2_500  # characters printed in all, of one file, of a file to fill in
+SOURCE_LIMITS = "60000,3000000,120000"  # characters taken out of one project file, of all, and where reading one stops
+# The conversation begins with the text of the project's documents, as much as fits:
+# opened one by one, each takes a model call of its own with the whole conversation
+# sent again. In 5 dev runs of 22 Dec 2026 no answer held more than one tool call, and
+# up to 62 of 109 went to reading. OPENING_PACK=0 leaves it out.
+OPENING_PACK = int(os.environ.get("OPENING_PACK") or READ_PACK)
+OPENING_SEC = 30.0  # the most time for taking the text out
 # Our own cap on a task's time, within the evaluator's agent_timeout_sec, and
 # the longest one command may block. 20 minutes are for the dev runs; the commit
 # that is submitted gets the time of the second stage.
@@ -123,7 +135,16 @@ def set_phase(ledger: Any, phase: str) -> None:
     trace("stage", phase=phase)
 
 
-# Phase gates as fractions of the task's time (one shared clock).
+# What a run may use up beside its time: tokens, those from a cache included (the
+# second stage allows a task so many), and money where the endpoint tells with each
+# answer how much of it is gone, as tools/dev_budget_gateway.py does. The run plans
+# by whichever goes faster (Agent.used).
+TOKENS_CAP = int(os.environ.get("TOKENS_CAP") or 100_000_000)
+SPENT_HEADER = "x-budget-spent"
+# Output limits to go on with, one after the other, once a call was refused for want
+# of money (HTTP 402): what a call may cost depends on its output limit.
+LESS_OUTPUT = (10_000, 4_000)
+# Phase gates as fractions of the run (one shared clock, or the budget: Agent.used).
 SCOPE_BY, DRAFT_BY, RESCUE_AT, REVIEW_AT, FIX_UNTIL = 0.06, 0.30, 0.50, 0.65, 0.88
 # OpenAI's GPT-6 models only support function tools combined with
 # reasoning_effort on the Responses API. Other models also switch to
@@ -150,6 +171,13 @@ NOTES_SEC = 120
 NOTES_TOKENS = 16_000  # for notes that are asked for in a message of their own
 NOTES_CHARS = 150_000  # of the turns in that message
 TOOL_RESULT_CHARS = 8_000
+# Pictures (pictures.py). gpt-oss reads text only; any other model gets view_image
+# until its endpoint refuses a picture. VIEW_IMAGES=0 leaves the tool out.
+VIEW_IMAGES = (os.environ.get("VIEW_IMAGES") or ("0" if "gpt-oss" in MODEL.lower() else "1")) != "0"
+PICTURES_TURN = 8  # pictures after one answer's calls
+PICTURES_KEPT, PICTURE_BYTES = 40, 12 << 20  # in the conversation, before its older half leaves
+PICTURE_TOKENS = 1_500  # about what one takes of the prompt
+PICTURE_FILE = 64 << 20  # the largest file that is fetched to show a picture from it
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in four included
@@ -163,9 +191,11 @@ GRACE_SEC = 90
 LATE_TOOLS_SEC = 30
 TEXT_DIR = forge.FORGE_DIR + "/text"  # the text of the project's documents, for the agent to read
 # D2: a second reminder at 0.315T; backup writers at 0.33T (W1) and 0.50T (W2),
-# each within min(90 s, 0.05T) of wall time, only when 0.05T >= 40 s.
+# each within WRITER_SHARE of T, only when that is 40 s or more. In a dev run of
+# 22 Dec 2026 the only draft was cut off at 12,000 tokens, after 60 s.
 REMIND2_AT, W1_AT, W2_AT = 0.315, 0.33, 0.50
-WRITER_MIN_SEC, WRITER_MAX_SEC, WRITER_TOKENS = 40, 90, 12000
+ASK_AGAIN = 0.10  # of the run: between two demands for a deliverable that does not exist
+WRITER_SHARE, WRITER_MIN_SEC, WRITER_MAX_SEC, WRITER_TOKENS = 0.075, 40, 300, 16_000
 WRITER_SYSTEM = """You write first drafts of an engineering task's deliverables from the work done so far. \
 Use only the task text, the notes and the results given; where a value is not known yet, state a clearly labelled \
 assumption. Answer only with blocks in this exact form, one per file:
@@ -186,9 +216,12 @@ FORMS = (("stream", False, False), ("whole", True, False), ("text", False, True)
 FORM_FIRST = next((i for i, f in enumerate(FORMS) if f[0] == os.environ.get("TOOL_FORM")), 0)
 BLANKS_MAX = 8  # empty answers in a row before the run ends without the model
 UNFINISHED_MAX = 8  # answers sent back in a run because files that the task names are not there
-UNFINISHED_NOTE = ("[harness] You stopped, but these files are missing or empty: {paths}. About {minutes} minutes are left. Go"
+UNFINISHED_NOTE = ("[harness] You stopped, but these files are missing or empty: {paths}. About {left} are left. Go"
                    " on with the next step now: read what you still need, then write each file. If the task does not ask for"
                    " one of them, or it cannot be made, say so in your summary. Answer without a call only when you are done.")
+LAST_CALLS = ("[harness] The budget for model calls is nearly gone: only a few short answers are left, each under {limit} tokens. If a"
+              " deliverable is missing or not finished, complete it now with one command, from what you know. Otherwise answer now"
+              " with your summary of what you delivered and the key results.")
 BLANK_NOTE = ("[harness] Your last answer arrived empty: neither text nor a tool call came through. If it was a tool call,"
               " make it again. If the task is done, answer with your summary of the deliverables.")
 BLANK_LONG_NOTE = ("[harness] Your last answer reached the output limit while you were still thinking, so nothing came"
@@ -208,6 +241,9 @@ start from it and keep its keys, sheets and layers. Leave no value that comes ne
 calculation.
 {time}Go on with a command now, and answer with your summary only when all of this is done.
 """
+OPENING_NOTE = """[harness] The text of the project's documents, so that you need not open them one by one. A script took it out: \
+pictures, drawings and layout are not in it, so open a file itself where these matter. All of the text can be read in {folder} \
+too, with cat or grep -n. A long document is printed only in part."""
 UNCHANGED_NOTE = """[harness] Not accepted yet: the saved files say exactly what they said when these points were sent, so no \
 correction that your answer names is in them. Still open:
 {points}
@@ -229,6 +265,10 @@ CONTEXT_FULL = re.compile(
     r"|exceed[^.]{0,40}(token|context)",
     re.I,
 )
+# How endpoints word an error about a picture, or about any content but text.
+PICTURE_REFUSED = re.compile(
+    r"\bimages?\b|image_url|input_image|picture|\bvision\b|multi.?modal|inline.?data|\bmedia|valid string|must be a string"
+    r"|content.{0,20}\btypes?\b", re.I)
 # The context window and the prompt's share of it, as vLLM, OpenAI, Anthropic,
 # Gemini and xAI word them in such an error.
 WINDOW_RE = re.compile(
@@ -282,10 +322,10 @@ client = openai.AsyncOpenAI(
 )
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
-starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+starts in {workdir}), read_file, {view}write_file and edit_file. The container has no internet access.{mcp}
 
 How to work:
-- Read the whole task, then look at the files you were given before choosing an approach.
+- Read the whole task, then look at the files you were given before choosing an approach.{look}
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 - Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
@@ -293,7 +333,9 @@ improve it.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
 - Before you finish, open every deliverable again and check that it is complete and readable.
-- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+- You have about {minutes} minutes in total and a limited budget for model calls; what is left of them is shown after \
+the results of your tools. Each answer of yours sends the whole conversation again, and that is what costs most: put \
+all calls that do not depend on each other into one answer, for example to read several files or look at several pictures.
 
 Work like a licensed engineer, in phases: Scope (list every deliverable, its path and format, and the hard \
 requirements) -> Gather (read the inputs once) -> Basis (codes, criteria, assumptions) -> Compute (scripts in \
@@ -310,6 +352,11 @@ missing, empty, invalid or still contain placeholder text.
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
 
+# The parts of the system message for a model that can look at pictures.
+LOOK = """
+- Look at drawings, scans, photos and PDF pages that give no text with view_image, first whole, then region by region to \
+read small text, dimensions and symbols. Do not decode pixels or build an OCR with scripts. Look at the PDFs, drawings \
+and charts you make as well."""
 # Goes into the system message once the commands of container/ are there.
 MADE_WITH_CODE = "container, so they are real files of that format."
 CONTAINER_TOOLS = """
@@ -361,10 +408,10 @@ REVIEW_RULES = (
     " or edit the file in place) and keep all other content as it is. Before you change a number the reviewer"
     " questions, recompute it with code from the project documents; if the reviewer is wrong, keep your value and"
     " say why in one line of your summary. Do not add anything the task did not ask for, and do not remove correct"
-    " content or sections. About {minutes} minutes are left. When you are done, answer again with your summary.")
+    " content or sections. About {left} are left. When you are done, answer again with your summary.")
 
 SELF_CHECK = (
-    "[harness] About {minutes} minutes are left. Before you finish: re-read the task and list every item it asks"
+    "[harness] About {left} are left. Before you finish: re-read the task and list every item it asks"
     " for; open each deliverable and check it against that list, and check units, each demand against its"
     " capacity, the revisions you used and your assumptions. Fix any gap in the files themselves (edit the script"
     " that builds a file and run it again, or edit the file in place) and keep all other content as it is. Do not"
@@ -962,6 +1009,30 @@ TOOLS = [
         replace_all={"type": "boolean"},
     ),
 ]
+VIEW_TOOL = tool(
+    "view_image",
+    "Look at a picture file (PNG, JPEG, TIFF, ...: a drawing, a scan, a photo, a"
+    " chart), at one page of a PDF, or at a picture inside a .docx, .xlsx or .pptx."
+    " It comes right after the results of your calls, scaled to about 1900 pixels."
+    " For small text, dimensions or counting symbols, view one region at a time.",
+    ["path"],
+    path={"type": "string"},
+    page={
+        "type": "integer",
+        "description": (
+            "Page of the PDF or TIFF, or the number of the picture inside an"
+            " office file (default 1)."
+        ),
+    },
+    region={
+        "type": "array",
+        "items": {"type": "number"},
+        "description": (
+            "The part to show enlarged: [left, top, right, bottom] in percent of"
+            " the whole picture, such as [50, 0, 100, 40]."
+        ),
+    },
+)
 FORGE_TOOLS = [
     tool(
         "ledger_update",
@@ -1263,6 +1334,20 @@ def drop_thinking(
   return message
 
 
+def pictured(messages: list[dict[str, Any]], album: dict[int, pictures.Picture]) -> list[dict[str, Any]]:
+  """The messages as they go out: the pictures that a message names follow its text."""
+  if not any(m.get("pictures") for m in messages):
+    return messages
+  out = []
+  for m in messages:
+    if "pictures" in m:
+      m = dict(m)
+      parts = [{"type": "image_url", "image_url": {"url": album[n].url}} for n in m.pop("pictures")]
+      m["content"] = [{"type": "text", "text": m["content"]}, *parts]
+    out.append(m)
+  return out
+
+
 def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   """Returns the messages a Chat Completions call sends.
 
@@ -1291,6 +1376,8 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:  # a text and its pictures
+      out[i] = {**m, "content": [*content[:-1], {**content[-1], "cache_control": {"type": "ephemeral"}}]}
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
@@ -1319,7 +1406,11 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           "output": m["content"],
       })
     elif m["role"] != "assistant":
-      items.append({"role": m["role"], "content": m["content"]})
+      content = m["content"]
+      if isinstance(content, list):  # a text and its pictures
+        content = [{"type": "input_text", "text": p["text"]} if p["type"] == "text"
+                   else {"type": "input_image", "image_url": p["image_url"]["url"]} for p in content]
+      items.append({"role": m["role"], "content": content})
     elif "output_items" in m:
       calls = iter(m.get("tool_calls") or [])
       for item in m["output_items"]:
@@ -1379,6 +1470,7 @@ class MCPServer(taskbridge.MCPClient):
     super().__init__(session, spec["url"], client="custom-harness")
     self.name = spec["name"]
     self.tools: list[dict[str, Any]] = []
+    self.pictures: list[str] = []  # those of the last answer, as base64
 
   async def start(self) -> None:
     """Initializes the MCP session and fetches the server's tool list."""
@@ -1395,6 +1487,7 @@ class MCPServer(taskbridge.MCPClient):
     Returns:
       Formatted text output (prefixed with `error: ` if `isError` is set).
     """
+    self.pictures = []
     result = await self.call_tool(name, arguments)
     parts = []
     content = (
@@ -1408,11 +1501,13 @@ class MCPServer(taskbridge.MCPClient):
         parts.append(json.dumps(item.get("resource"))[:TOOL_RESULT_CHARS])
       elif kind == "resource_link":  # its uri, name and mimeType
         parts.append(json.dumps(item)[:TOOL_RESULT_CHARS])
+      elif kind == "image" and isinstance(item.get("data"), str):
+        self.pictures.append(item["data"])  # Agent.mcp_pictures says what became of it
       else:
         parts.append(f"[{kind or 'unknown'} content not shown]")
-    if not parts and result.get("structuredContent") is not None:
+    if not parts and not self.pictures and result.get("structuredContent") is not None:
       parts.append(json.dumps(result["structuredContent"]))
-    text = "\n".join(parts) or "(no content)"
+    text = "\n".join(parts) or ("" if self.pictures else "(no content)")
     return f"error: {text}" if result.get("isError") else text
 
 
@@ -1635,12 +1730,18 @@ class Agent:
 
   def __init__(self, session: taskbridge.Session):
     self.session = session
-    self.tools = list(TOOLS) + list(FORGE_TOOLS)
+    self.sees = VIEW_IMAGES  # whether pictures go to the model; no, once refused
+    self.tools = list(TOOLS) + [VIEW_TOOL] * self.sees + list(FORGE_TOOLS)
+    self.album: dict[int, pictures.Picture] = {}  # the pictures that the messages name in "pictures"
+    self.fresh: list[pictures.Picture] = []  # those the last calls asked for
+    self.shown = 0  # how many went into the conversation so far
+    self.pictures_taken = False  # whether the endpoint ever answered a call with one
     self.ledger = forge.Ledger(workdir=session.workdir or "/")
     self.gates_passed: set[str] = set()
     self.total_time: float | None = None
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
+    self.opened: dict[str, Any] | None = None  # the message with the project's documents
     self.prompt_tokens = 0
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
@@ -1657,6 +1758,9 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.t0 = time.monotonic()
+    self.tokens = 0  # that all model calls took
+    self.spent = 0.0  # the share of the budget for model calls that is gone
+    self.ask_at = RESCUE_AT  # the share of the run from which on missing deliverables are asked for
     # D2: reminders waiting to go out as their own user message, notes for the
     # next tool result, and where a sent reminder sits (merged into the tool
     # result if the endpoint refuses a user message there)
@@ -1711,6 +1815,8 @@ class Agent:
     system = SYSTEM.format(
         workdir=self.session.workdir,
         mcp=mcp,
+        view="view_image, " if self.sees else "",
+        look=LOOK if self.sees else "",
         minutes=int(left / 60) if left else "unlimited",
         draft_min=int(left * DRAFT_BY / 60) if left else 20,
     )
@@ -1742,12 +1848,16 @@ class Agent:
           + ", ".join(self.ledger.deliverables)
           + ". Confirm or correct them with ledger_update."
       )
+    self.messages[-1]["content"] += self.picture_files()
+    if text := await self.opening():
+      self.opened = {"role": "user", "content": text}
+      self.messages.append(self.opened)
     if self.writers_on():
       self.writer_task = asyncio.ensure_future(self.writers())
     try:
       return await self.loop()
     except (BudgetStop, openai.OpenAIError) as exc:
-      if len(self.messages) <= 2 or not (self.ledger.deliverables or self.session.final_message):
+      if len(self.messages) <= 2 + bool(self.opened) or not (self.ledger.deliverables or self.session.final_message):
         raise  # there is nothing to hand in, and the run must not look finished
       await self.session.log(f"the run ends early: {type(exc).__name__}: {str(exc)[:300]}")
       return await self.finish(
@@ -1874,12 +1984,12 @@ class Agent:
       self.waited = bool(batch and batch.waited)
       if late:
         return await self.finish("Time is almost up.")
-      left = self.session.time_left()
-      if left is not None:
-        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if self.session.time_left() is not None:
+        self.messages[-1]["content"] += f"\n[{self.what_is_left()} left]"
       gate = await self.gates()
       if gate:
         self.messages[-1]["content"] += "\n" + gate
+      self.send_pictures()
       self.send_user_notes()
       if self.prompt_tokens > self.compact_at():
         await self.compact()
@@ -1920,7 +2030,7 @@ class Agent:
       self.session.final_message = text
     elif self.idle_stops:
       self.session.final_message = self.stop_text
-    left = self.session.time_left()
+    left = self.plan_left()
     if (self.stops >= UNFINISHED_MAX or self.idle_stops >= 2 or self.budget_stop or not self.ledger.deliverables
         or left is not None and left < REVIEW_FIX_MIN_SEC + self.margin()):
       return ""
@@ -1934,7 +2044,7 @@ class Agent:
       return ""
     self.stops, self.idle_stops, self.stop_text = self.stops + 1, self.idle_stops + 1, self.session.final_message or ""
     trace("unfinished", n=self.stops, idle=self.idle_stops, paths=gone)
-    return UNFINISHED_NOTE.format(paths=", ".join(gone), minutes="many" if left is None else max(1, int(left // 60)))
+    return UNFINISHED_NOTE.format(paths=", ".join(gone), left=self.what_is_left())
 
   async def in_order(self, at: str) -> bool:
     """Whether there are registered deliverables and none has a problem."""
@@ -1970,17 +2080,18 @@ class Agent:
     return report
 
   async def gates(self) -> str:
-    """Applies the phase gates on the shared clock; returns a note or ''.
+    """Applies the phase gates as the run is used up; returns a note or ''.
 
     Reminders go out as their own user message (send_user_notes). No gate
     writes or runs anything in the container: repairs wait for the end.
     """
     note = list(self.harness_notes)
     self.harness_notes.clear()
-    left, total = self.session.time_left(), self.total_time
-    if left is None or not total:
+    if self.session.time_left() is None or not self.total_time:
       return "\n".join(note)
-    used = 1 - left / total
+    used = self.used()
+    if self.spent >= 1:
+      self.last_calls()
     if used >= SCOPE_BY and "scope" not in self.gates_passed:
       self.gates_passed.add("scope")
       set_phase(self.ledger, "gather")
@@ -1996,14 +2107,17 @@ class Agent:
           and used >= max(REMIND2_AT, self.first_remind + (REMIND2_AT - DRAFT_BY))):
       self.gates_passed.add("remind2")
       self.remind("second")
-    if used >= RESCUE_AT and "rescue" not in self.gates_passed:
+    if used >= self.ask_at:
       self.gates_passed.add("rescue")
+      self.ask_at = used + ASK_AGAIN
       report = await self.checked("half")
       missing = [p for p, v in report.items() if v and v[0] in ("missing", "empty")]
       if missing or not report:
-        note.append("[harness] Half the time is gone and these deliverables still do not"
-                    " exist: " + (", ".join(missing) or "none registered")
-                    + ". Write each one now, even if incomplete, then improve it.")
+        self.pending_user.append(
+            f"[harness] {round(100 * used)}% of {self.faster()} is gone and these deliverables still do not exist: "
+            + (", ".join(missing) or "none registered") + ". A file that does not exist scores nothing. Stop reading and"
+            " write each one with your next calls, complete in form and with the best values you have, then improve it"
+            " with what is left.")
     if used >= REVIEW_AT and "review" not in self.gates_passed:
       self.gates_passed.add("review")
       set_phase(self.ledger, "check")
@@ -2031,9 +2145,8 @@ class Agent:
         stem = re.sub(r"\W+", "_", posixpath.basename(path).split(".")[0]) or "deliverable"
         how = f"write_file calc/build_{stem}.py that writes {path}, then run it with bash"
       lines.append(f"- {path}: {how}")
-    pct = round((DRAFT_BY if which == "first" else REMIND2_AT) * 100)
     self.pending_user.append(
-        f"[harness] {pct}% of the time is gone and you have not written any deliverable"
+        f"[harness] {round(100 * self.used())}% of {self.faster()} is gone and you have not written any deliverable"
         " yet. Write a first draft of each one now, even if incomplete, then improve it:\n"
         + ("\n".join(lines) or "- register every deliverable with ledger_update, then write each one")
         + "\nIf you do not write them, the harness will draft them from your own notes.")
@@ -2135,6 +2248,15 @@ class Agent:
     self.evidence.sources.list({p: sig for p, sig in found.items() if p in self.at_start})
     return found
 
+  def picture_files(self) -> str:
+    """A line about the project's files that are pictures, or ""."""
+    root = (self.session.workdir or "/").rstrip("/") + "/"
+    found = sorted(p.removeprefix(root) for p in self.at_start if p.lower().endswith(pictures.TYPES))
+    if not found or not self.sees:
+      return ""
+    return (f"\n\n[harness] {len(found)} of the project's files are pictures: " + ", ".join(found[:30])
+            + (", ..." if len(found) > 30 else "") + ". Look at them with view_image.")
+
   def saw(self, name: str, args: Any, result: str) -> None:
     """Notes what a tool's output showed the model: the proof that a file was read."""
     if self.evidence is None or not isinstance(args, dict):  # arguments that could not be read are no dict
@@ -2145,9 +2267,11 @@ class Agent:
     if name in ("write_file", "edit_file", "ledger_update"):
       return
     try:
-      what = (args.get("command") if name in ("bash", "script") else self.path(str(args.get("path"))) if name == "read_file"
+      what = (args.get("command") if name in ("bash", "script") else self.path(str(args.get("path"))) if name in ("read_file", "view_image")
               else json.dumps(args))
       self.evidence.sources.saw(str(what or ""), result, name)
+      if name == "view_image" and not result.startswith("error") and what.lower().endswith((*pictures.TYPES, ".pdf")):
+        self.evidence.sources.printed.add(what)  # the model saw it itself
     except Exception as exc:  # pylint: disable=broad-except
       trace("evidence", at="tool", error=f"{type(exc).__name__}: {clipped(str(exc), 200)}")
 
@@ -2162,7 +2286,7 @@ class Agent:
   def look_room(self, also: float = 0.0) -> float:
     """The time a comparison may take and still leave a fix round, and what is
     needed `also`, their time."""
-    left = self.session.time_left()
+    left = self.plan_left()
     return EVIDENCE_LOOK_SEC if left is None else min(EVIDENCE_LOOK_SEC, left - REVIEW_FIX_MIN_SEC - self.margin() - also)
 
   def end_room(self) -> float:
@@ -2197,7 +2321,7 @@ class Agent:
       if new and not last and room() > 8:
         said = self.session.instruction + "\n" + "\n".join(files.values())
         new.sort(key=lambda p: (posixpath.basename(p) not in said, int(refs[p].sig.split("|")[0])))
-        texts, _ = await self.extracted(new[:EVIDENCE_SOURCES], room() - 4, "60000,3000000,120000",
+        texts, _ = await self.extracted(new[:EVIDENCE_SOURCES], room() - 4, SOURCE_LIMITS,
                                         TEXT_DIR if self.repairs() else "")
         self.texts.update({p: (refs[p].sig, t) for p, t in texts.items() if not t.startswith("[not extracted: the text")})
       await self.aside(self.evidence.sources.read, {p: self.texts[p][1] for p in refs if p in self.texts}, wait=max(3.0, room()))
@@ -2237,11 +2361,11 @@ class Agent:
       raise TimeoutError(f"the comparison took longer than {wait:.0f} s")
     return task.result()
 
-  def reading_note(self, left: float | None) -> str:
+  def reading_note(self) -> str:
     """The message for a model that hands in its work without having opened the
     project's files: their text, as much as fits, and where the rest is. "" when
     it opened enough, or has the text already and changed its files since."""
-    time_left = "" if left is None else f"About {max(1, int(left // 60))} minutes are left. "
+    time_left = f"About {self.what_is_left()} are left. "
     sigs = {p: self.texts[p][0] for p in self.ledger.deliverables if p in self.texts}
     if self.reads:
       if self.reads >= READ_ROUNDS or sigs != self.read_sigs:
@@ -2254,8 +2378,21 @@ class Agent:
       return ""
     docs = self.evidence.sources.documents()
     opened = sum(not ref.unread() for ref in docs)
+    parts, rest = self.printed(refs, READ_PACK)
+    if not parts:
+      return ""
+    self.reads, self.read_sigs = 1, sigs
+    trace("reading", n=1, opened=opened, of=len(docs), printed=len(parts), chars=sum(map(len, parts)), rest=len(rest))
+    return (READ_NOTE.format(opened="without opening any" if not opened else f"after opening only {opened}", of=len(docs),
+                             folder=TEXT_DIR, time=time_left)
+            + "\n" + "\n\n".join(parts) + ("\n\n=== not printed ===\n" + "\n".join(rest[:80]) if rest else ""))
+
+  def printed(self, refs: list[evidence.SourceRef], room: int) -> tuple[list[str], list[str]]:
+    """(the text of project files for a message, up to `room` characters in all;
+    the names of those that did not fit or have none)."""
+    docs = self.evidence.sources.documents()
     root = (self.session.workdir or "/").rstrip("/") + "/"
-    room, parts, rest = min(READ_PACK, 2 * self.compact_at()), [], []
+    room, parts, rest = min(room, 2 * self.compact_at()), [], []
     for ref in refs:
       text, name = squeezed(self.texts.get(ref.path, ("", ""))[1]), ref.path.removeprefix(root)
       part = text[:min(room, READ_FILE if ref in docs else READ_FORM)]
@@ -2267,13 +2404,37 @@ class Agent:
       parts.append(f"=== {name}" + (f" (the first {len(part)} of {len(text)} characters; all of it: cat {shlex.quote(whole)})"
                                     if len(part) < len(text) else "") + f" ===\n{part}")
       self.evidence.sources.printed.add(ref.path)
+    return parts, rest
+
+  async def opening(self) -> str:
+    """The message with the text of the project's documents that follows the task,
+    those that have most of the task's words first. "" when there is none."""
+    if self.evidence is None or not OPENING_PACK:
+      return ""
+    began, refs = time.monotonic(), self.evidence.sources.refs
+    paths = sorted((p for p in refs if not p.lower().endswith(NO_TEXT_TYPES)), key=lambda p: int(refs[p].sig.split("|")[0]))
+    if not paths:
+      return ""
+    try:
+      texts, _ = await self.extracted(paths[:EVIDENCE_SOURCES], OPENING_SEC, SOURCE_LIMITS, TEXT_DIR)
+      self.texts.update({p: (refs[p].sig, t) for p, t in texts.items() if not t.startswith("[not extracted: the text")})
+      await self.aside(self.evidence.sources.read, texts, wait=15)
+    except Exception as exc:  # pylint: disable=broad-except
+      forge.stop_if_cancelled(self.session, exc)
+      trace("opening", error=f"{type(exc).__name__}: {clipped(str(exc), 300)}")
+      return ""
+    found = [ref for ref in refs.values() if ref.path in self.evidence.sources.readable and ref.how != evidence.TASK_TEXT]
+    parts, rest = self.printed(sorted(found, key=lambda ref: (-ref.score, ref.path)), OPENING_PACK)
     if not parts:
       return ""
-    self.reads, self.read_sigs = 1, sigs
-    trace("reading", n=1, opened=opened, of=len(docs), printed=len(parts), chars=sum(map(len, parts)), rest=len(rest))
-    return (READ_NOTE.format(opened="without opening any" if not opened else f"after opening only {opened}", of=len(docs),
-                             folder=TEXT_DIR, time=time_left)
-            + "\n" + "\n\n".join(parts) + ("\n\n=== not printed ===\n" + "\n".join(rest[:80]) if rest else ""))
+    blank = [p for p in paths if p not in self.evidence.sources.readable and p.lower().endswith((".pdf", ".docx", ".pptx"))]
+    root = (self.session.workdir or "/").rstrip("/") + "/"
+    trace("opening", dur_s=round(time.monotonic() - began, 2), files=len(paths), printed=len(parts), chars=sum(map(len, parts)),
+          rest=len(rest), no_text=len(blank))
+    return (OPENING_NOTE.format(folder=TEXT_DIR) + "\n\n" + "\n\n".join(parts)
+            + ("\n\n=== not printed, there is no room ===\n" + "\n".join(rest[:80]) if rest else "")
+            + ("\n\n=== no text in them" + (": look at them with view_image" if self.sees else "") + " ===\n"
+               + "\n".join(p.removeprefix(root) for p in blank[:80]) if blank else ""))
 
   async def evidence_round(self) -> bool:
     """The one fix round of EVIDENCE_MODE=repair, in place of the reviewer and the
@@ -2288,20 +2449,20 @@ class Agent:
       self.review_effect()
       return await self.look("after the fix", self.look_room() + REVIEW_FIX_MIN_SEC / 2) and self.unchanged()
     fresh = await self.look("answer", self.look_room())
-    left, need = self.session.time_left(), REVIEW_FIX_MIN_SEC + self.margin()
-    why = ("the comparison did not finish, or there was no time for it" if not fresh
-           else "no model call is left" if self.budget_stop else "too little time" if left is not None and left < need else "")
+    left, need = self.plan_left(), REVIEW_FIX_MIN_SEC + self.margin()
+    why = ("no model call is left" if self.budget_stop else f"too little of {self.faster()} is left" if left is not None and left < need
+           else "the comparison did not finish" if not fresh else "")
     note = ""
     if not why and (left is None or left >= 2 * need):
       try:
-        note = self.reading_note(left)
+        note = self.reading_note()
       except Exception as exc:  # pylint: disable=broad-except
         trace("reading", error=f"{type(exc).__name__}: {clipped(str(exc), 300)}")  # costs the note, never the run
     if note:
       self.messages.append({"role": "user", "content": note})
       set_phase(self.ledger, "gather")
       return True
-    message = "" if why else self.evidence.message(None if left is None else max(1, int(left // 60)))
+    message = "" if why else self.evidence.message(self.what_is_left())
     trace("review", round=1, mode="evidence", items=len(self.evidence.sent) if message else 0,
           result=f"skipped: {why or 'nothing to fix'}" if not message else "sent")
     if not message:
@@ -2329,14 +2490,14 @@ class Agent:
   def unchanged(self) -> bool:
     """Within the fix round, once: whether the model says that it is done though no
     file says anything new. Then it is told so, and the loop goes on."""
-    left, points = self.session.time_left(), self.evidence.open_points()
+    left, points = self.plan_left(), self.evidence.open_points()
     if (self.told_unchanged or not points or self.contents() != self.before or self.budget_stop
         or left is not None and left < REVIEW_FIX_MIN_SEC + self.margin()):
       return False
     self.told_unchanged, self.fix_requests = True, 0
     trace("review", round=1, mode="evidence", items=len(points), result="sent back: no file has changed")
     self.messages.append({"role": "user", "content": UNCHANGED_NOTE.format(
-        points="\n".join(f"- {p}" for p in points), time="" if left is None else f"About {max(1, int(left // 60))} minutes are left. ")})
+        points="\n".join(f"- {p}" for p in points), time=f"About {self.what_is_left()} are left. ")})
     return True
 
   # --- the review after an early answer (designs/reviewer_plan_v3.md) ----------
@@ -2418,7 +2579,7 @@ class Agent:
         trace("review", round=n, mode=mode, result="skipped: " + (
             "the last round had no major finding" if not self.review_next else "no deliverable changed"))
         return False
-    left = self.session.time_left()
+    left = self.plan_left()
     cap = 0.0 if mode == "self" else min(REVIEW_CAP_MAX, max(REVIEW_CAP_MIN, 0.08 * self.total_time))
     need = cap + REVIEW_FIX_MIN_SEC + self.margin()
     if left is None or left < need:
@@ -2447,13 +2608,13 @@ class Agent:
     from_reviewer = message is not None
     if message is None:
       # self mode, or the reviewer failed: the fixed self-check, once a run
-      left = self.session.time_left()
+      left = self.plan_left()
       if self.self_checked or left is None or left < REVIEW_FIX_MIN_SEC + self.margin():
         info["result"] = (info.get("result") or "self") + "; no self-check (sent already, or too late)"
         trace("review", round=n, mode=mode, dur_s=round(time.monotonic() - started, 2), **info)
         return False
       self.self_checked = True
-      message = SELF_CHECK.format(minutes=max(1, int(left // 60)))
+      message = SELF_CHECK.format(left=self.what_is_left())
       info["result"] = (info["result"] + "; self-check sent") if info.get("result") else "self-check sent"
     else:
       self.review_next = True
@@ -2582,25 +2743,18 @@ class Agent:
     try:
       response = call.result()
     except openai.APIStatusError as exc:
-      self.refused_for_good(exc)
+      self.no_money(exc, aside=True)
       raise
-    usage = getattr(response, "usage", None)
-    cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None) or 0
-    report = getattr(self.session, "usage", None)
-    if usage is not None and report is not None:
-      await report(MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached)
+    took = await self.report(getattr(response, "usage", None))
     choice = response.choices[0] if response.choices else None
     text = (getattr(choice.message, "content", None) or "") if choice else ""
     text = text_tools.plain(text) or text  # also what it wraps as a call
-    trace("call", reviewer=True, dur_s=round(time.monotonic() - began, 2),
-          prompt_tokens=getattr(usage, "prompt_tokens", None),
-          completion_tokens=getattr(usage, "completion_tokens", None), cached_tokens=cached,
+    trace("call", reviewer=True, dur_s=round(time.monotonic() - began, 2), **took,
           finish=getattr(choice, "finish_reason", None), content=clipped(text, 600))
     return text
 
   def review_message(self, majors: list[dict[str, Any]], minors: list[dict[str, Any]],
                      checker: list[str]) -> str:
-    left = self.session.time_left() or 0.0
     lines = ["[harness] An independent reviewer read the task and your deliverables (it saw neither the"
              " project documents nor your work). Fix these gaps, most important first:"]
     k = 0
@@ -2621,11 +2775,44 @@ class Agent:
     if minors:
       lines.append("Minor, only if time allows: "
                    + " | ".join(str(f.get("problem", ""))[:200] for f in minors))
-    lines.append(REVIEW_RULES.format(minutes=max(1, int(left // 60))))
+    lines.append(REVIEW_RULES.format(left=self.what_is_left()))
     return "\n".join(lines)
 
   def elapsed(self) -> float:
     return time.monotonic() - self.t0
+
+  def used(self) -> float:
+    """The share of the run that is gone: of its time, or of the budget for its
+    model calls when that goes faster."""
+    left = self.session.time_left()
+    return max(self.spent, 1 - left / self.total_time if left is not None and self.total_time else 0.0)
+
+  def faster(self) -> str:
+    """What goes faster, for a message."""
+    return "the budget for model calls" if self.used() == self.spent > 0 else "the time"
+
+  def plan_left(self) -> float | None:
+    """Seconds left to plan more work with: those on the clock, or fewer when the
+    budget for model calls goes faster. None when the run has no limit."""
+    left = self.session.time_left()
+    return left if left is None or not self.total_time else min(left, (1 - self.spent) * self.total_time)
+
+  def what_is_left(self) -> str:
+    """What is left of the time and of the budget for model calls, for a message."""
+    left = self.session.time_left()
+    said = ["many minutes" if left is None else f"{max(1, int(left // 60))} minutes"]
+    if self.spent >= 0.01:
+      said.append(f"{max(1, round(100 * (1 - self.spent)))}% of the budget for model calls")
+    return " and ".join(said)
+
+  def hear(self, answer: Any) -> None:
+    """Notes how much of the money for model calls is gone, where the endpoint
+    says so with an answer or an error."""
+    headers = getattr(getattr(answer, "response", None), "headers", None)
+    try:
+      self.spent = max(self.spent, min(1.0, float(headers[SPENT_HEADER])))
+    except (KeyError, TypeError, ValueError):
+      pass  # most endpoints say nothing of it
 
   def margin(self) -> float:
     """Seconds kept for the finish: 20 s plus the rescue stages with work now."""
@@ -2796,7 +2983,7 @@ class Agent:
       self.seen_trace(path, "model", record)
 
   def writers_on(self) -> bool:
-    return (bool(self.total_time) and 0.05 * self.total_time >= WRITER_MIN_SEC
+    return (bool(self.total_time) and WRITER_SHARE * self.total_time >= WRITER_MIN_SEC
             and not self.responses)
 
   def stop_writers(self) -> None:
@@ -2804,14 +2991,16 @@ class Agent:
       self.writer_task.cancel()
 
   async def writers(self) -> None:
-    """Background timer: W1 at 0.33T and W2 at 0.50T, on the clock, not the rounds."""
+    """In the background: W1 once 0.33 of the run is gone and W2 at 0.50, beside the agent's own work."""
     for at, which in ((W1_AT, "W1"), (W2_AT, "W2")):
-      wait = self.t0 + at * self.total_time - time.monotonic()
-      if wait > 0:
-        await asyncio.sleep(wait)
+      while (wait := self.t0 + at * self.total_time - time.monotonic()) > 0 and self.spent < at:
+        await asyncio.sleep(min(wait, 1.0))
+      if self.spent >= 1:
+        trace("writer", which=which, result="skipped: the budget for model calls is gone")
+        return
       try:
         await asyncio.wait_for(self.write_drafts(which),
-                               min(WRITER_MAX_SEC, 0.05 * self.total_time))
+                               min(WRITER_MAX_SEC, WRITER_SHARE * self.total_time))
       except asyncio.TimeoutError:
         trace("writer", which=which, result="stopped at its time budget")
       except Exception as exc:  # pylint: disable=broad-except
@@ -2892,19 +3081,13 @@ class Agent:
           **{self.token_limit: WRITER_TOKENS},
       )
     except openai.APIStatusError as exc:
-      self.refused_for_good(exc)
+      self.no_money(exc, aside=True)
       raise
-    usage = getattr(response, "usage", None)
-    cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None) or 0
-    report = getattr(self.session, "usage", None)
-    if usage is not None and report is not None:
-      await report(MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached)
+    took = await self.report(getattr(response, "usage", None))
     choice = response.choices[0] if response.choices else None
     text = (getattr(choice.message, "content", None) or "") if choice else ""
     text = text_tools.plain(text) or text
-    trace("call", writer=True, dur_s=round(time.monotonic() - began, 2),
-          prompt_tokens=getattr(usage, "prompt_tokens", None),
-          completion_tokens=getattr(usage, "completion_tokens", None), cached_tokens=cached,
+    trace("call", writer=True, dur_s=round(time.monotonic() - began, 2), **took,
           finish=getattr(choice, "finish_reason", None), content=clipped(text, 600))
     return text
 
@@ -3099,12 +3282,35 @@ class Agent:
     if self.budget_stop:
       raise BudgetStop(self.budget_stop)
 
-  def refused_for_good(self, exc: openai.APIStatusError) -> None:
-    """Raises BudgetStop when `exc` is an HTTP 402; returns for other errors."""
-    if exc.status_code == 402:
+  def no_money(self, exc: openai.APIStatusError, aside: bool = False) -> None:
+    """After an HTTP 402; returns at once for other errors.
+
+    What is left may still cover the call with a lower output limit: then the
+    next one is set (LESS_OUTPUT) for the call to be made again. Otherwise the
+    run gets no more calls: raises BudgetStop. So does a call `aside`, of a backup
+    writer or the reviewer, but the agent may still try its own.
+    """
+    if exc.status_code != 402:
+      return
+    self.spent = 1.0
+    less = [] if aside else [n for n in LESS_OUTPUT if n < self.max_output]
+    if less:
+      self.output_ceiling = less[0]
+      trace("less_output", limit=less[0], message=clipped(str(exc), 300))
+      return
+    if not aside:
       self.budget_stop = clipped(str(exc), 300)
       trace("budget_stop", message=self.budget_stop)
-      raise BudgetStop(self.budget_stop) from exc
+    raise BudgetStop(clipped(str(exc), 300)) from exc
+
+  def last_calls(self) -> None:
+    """Tells the model, once, that its budget is nearly gone."""
+    if "last" in self.gates_passed:
+      return
+    self.gates_passed |= {"last", "scope", "draft", "remind2", "review", "issue"}
+    self.ask_at = 2.0  # this is the last demand
+    set_phase(self.ledger, "issue")
+    self.pending_user.append(LAST_CALLS.format(limit=min(self.output_ceiling, LESS_OUTPUT[0])))
 
   async def complete(
       self,
@@ -3148,6 +3354,7 @@ class Agent:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
+        self.pictures_taken = self.pictures_taken or bool(self.album)
         await self.record(reply)
         usage = reply.usage
         details = getattr(usage, "prompt_tokens_details", None)
@@ -3156,6 +3363,7 @@ class Agent:
               completion_tokens=getattr(usage, "completion_tokens", None),
               cached_tokens=getattr(details, "cached_tokens", None),
               finish=reply.finish, wrap_up=tool_choice == "none", **({"form": FORMS[self.form][0]} if self.form else {}),
+              **({"pictures": len(self.album)} if self.album else {}),
               **({"markup": True} if reply.marked else {}),
               content=clipped(reply.text or ""),
               tool_calls=[{"name": c.get("name"), "args": clipped(c.get("arguments") or "", 400)}
@@ -3163,6 +3371,11 @@ class Agent:
         return reply
       except openai.APIStatusError as exc:
         trace("error", status=exc.status_code, message=clipped(str(exc), 400))
+        if exc.status_code == 402:  # stream() lets one through when less output may fit
+          if tool_choice != "none":
+            self.last_calls()
+            self.send_user_notes()
+          continue
         if exc.status_code in (400, 422) and await self.remedy(str(exc)):
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
@@ -3215,6 +3428,8 @@ class Agent:
       self.reminder_at, self.user_msgs_ok = None, False
       trace("nudge", fallback="appended to the tool result", error=clipped(error, 200))
       return True
+    if not CONTEXT_FULL.search(error) and PICTURE_REFUSED.search(error) and self.without_pictures(error):
+      return True
     if CONTEXT_FULL.search(error):
       # The conversation does not fit. Try in this order:
       # 1. fewer output tokens, when the error shows that alone makes room
@@ -3222,7 +3437,8 @@ class Agent:
       # 2. compact() what the model has already read;
       # 3. fewer output tokens anyway, when the error did not give the
       #    prompt's size;
-      # 4. cut_unread(), the tool results the model has not read yet.
+      # 4. cut_unread(), the tool results the model has not read yet;
+      # 5. the project's documents at the start, which it can open itself.
       sent, measured = self.max_output, self.learn_context(error)
       if (
           measured
@@ -3234,6 +3450,7 @@ class Agent:
           await self.compact(force=True)
           or (not measured and self.output_limit() < sent)
           or self.cut_unread()
+          or self.without_opening()
       )
     return (
         self.use_responses(error)
@@ -3241,7 +3458,41 @@ class Agent:
         or self.drop_effort(error)
         or self.drop_reasoning(error)
         or self.shrink_output(error)
+        or self.without_pictures(error, newest=True)
     )
+
+  def without_opening(self) -> bool:
+    """Takes the text of the project's documents out of the conversation when it
+    does not fit. Returns whether it was there."""
+    if not any(m is self.opened for m in self.messages):
+      return False
+    self.messages = [m for m in self.messages if m is not self.opened]
+    self.opened = None
+    self.prompt_tokens = self.estimate_prompt_tokens()
+    trace("opening", removed=True)
+    return True
+
+  def without_pictures(self, error: str, newest: bool = False) -> bool:
+    """After a refused call with pictures in it: takes out those that no call was
+    answered with yet. When none ever was, the endpoint takes no pictures at all,
+    and the tool goes too.
+
+    Args:
+      error: The error message.
+      newest: Whether the error does not speak of pictures: then only those of
+        the last message may be at fault.
+
+    Returns:
+      Whether pictures were taken out, so that the call can be made again.
+    """
+    holders = [m for m in self.messages if m.get("pictures")]
+    if not holders or (newest or self.pictures_taken) and holders[-1] is not self.messages[-1]:
+      return False
+    if self.pictures_taken or newest:
+      return bool(self.put_away(holders[-1:], f"the model's endpoint refused it: {clipped(error, 120)}"))
+    self.sees = False
+    self.tools = [t for t in self.tools if t is not VIEW_TOOL]
+    return bool(self.put_away(holders, "this model's endpoint takes no pictures; read the file with a script instead"))
 
   def use_responses(self, error: str) -> bool:
     """Switches to the Responses API if a Chat Completions 400 points there.
@@ -3419,6 +3670,7 @@ class Agent:
             for m in self.messages
         )
         // 4
+        + PICTURE_TOKENS * sum(len(m.get("pictures") or []) for m in self.messages)
     )
 
   async def stream(
@@ -3477,7 +3729,7 @@ class Agent:
         reply.add_call(call)
 
     async def chat():
-      sent = text_tools.as_text(messages, tools) if as_text else messages
+      sent = pictured(text_tools.as_text(messages, tools) if as_text else messages, self.album)
       asked = client.chat.completions.create(
           model=MODEL,
           messages=marked(sent),
@@ -3492,7 +3744,9 @@ class Agent:
         take(answer.choices[0].message)
         reply.usage, reply.finish = answer.usage, answer.choices[0].finish_reason or "stop"
         return
-      async for chunk in await asked:
+      answer = await asked
+      self.hear(answer)
+      async for chunk in answer:
         reply.usage = chunk.usage or reply.usage
         if not chunk.choices:
           continue
@@ -3533,7 +3787,7 @@ class Agent:
       raise CutOff(reply) from None
     except openai.APIError as exc:
       if isinstance(exc, openai.APIStatusError):
-        self.refused_for_good(exc)
+        self.no_money(exc)
       # the SDK raises an error sent inside a chat stream as an APIError
       said = {
           "message": getattr(exc, "message", None) or str(exc),
@@ -3586,7 +3840,7 @@ class Agent:
     """
     stream = await client.responses.create(
         model=MODEL,
-        input=response_input(messages),
+        input=response_input(pictured(messages, self.album)),
         tools=[
             {"type": "function", **t["function"], "strict": False}
             for t in tools
@@ -3643,26 +3897,26 @@ class Agent:
       self.prompt_tokens = self.estimate_prompt_tokens()
       return
     self.prompt_tokens = reply.usage.prompt_tokens or 0
-    await self.report(reply)
+    await self.report(reply.usage)
 
-  async def report(self, reply: Reply) -> None:
-    """Reports token usage from `reply` to the evaluator session if present.
+  async def report(self, usage: Any) -> dict[str, Any]:
+    """Counts what a model call took and reports it to the evaluator's session.
 
     Args:
-      reply: Completed `Reply` whose `usage` should be reported.
+      usage: The `usage` of the endpoint's answer, or `None`.
+
+    Returns:
+      The same as fields for a trace.
     """
-    usage = reply.usage
-    if usage is None:
-      return
-    cached = (
-        getattr(
-            getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0
-        )
-        or 0
-    )
-    await self.session.usage(
-        MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
-    )
+    prompt, completion = getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None)
+    cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None)
+    self.tokens += (prompt or 0) + (completion or 0)
+    self.spent = max(self.spent, min(1.0, self.tokens / TOKENS_CAP))
+    report = getattr(self.session, "usage", None)
+    if usage is not None and report is not None:
+      await report(MODEL, prompt or 0, completion or 0, cached or 0)
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "cached_tokens": cached,
+            **({"spent": round(self.spent, 3)} if self.spent else {})}
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output.
@@ -3684,7 +3938,8 @@ class Agent:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
-        return clip(await server.call(t["name"], args))
+        said = await server.call(t["name"], args)
+        return clip(said + await self.mcp_pictures(server, name))
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
       if name == "ledger_update":
@@ -3694,6 +3949,7 @@ class Agent:
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
+          "view_image": self.view_image,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
       }.get(name)
@@ -3799,11 +4055,120 @@ class Agent:
     if self.path(path) not in self.ledger.deliverables:
       self.ledger.input_hashes.add(forge.hashlib.sha256(data).hexdigest())
     if b"\0" in data[:8192]:
+      look = self.sees and path.lower().endswith((*pictures.TYPES, ".pdf"))
       return (
-          f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
-          " (python3, unzip -l, ...)"
+          f"{path} is a binary file ({len(data)} bytes); "
+          + ("look at it with view_image, or " if look else "")
+          + "inspect it with bash (python3, unzip -l, ...)"
       )
     return data.decode("utf-8", "replace") or "(empty file)"
+
+  async def whole_file(self, path: str) -> bytes:
+    """The bytes of a file in the container, in parts when one read does not
+    return all of it."""
+    result = await self.session.read_result(path)
+    if not result.get("ok"):
+      raise taskbridge.TaskError(result.get("error"))
+    data = base64.b64decode(result["content_b64"])
+    size, step = int(result.get("size") or 0), len(data)
+    if not result.get("truncated"):
+      return data
+    if size > PICTURE_FILE or not step:
+      raise taskbridge.TaskError(f"{path} has {size >> 20} MB, too many to show")
+    part = f"{forge.FORGE_DIR}/part_{secrets.token_hex(6)}"
+    q = shlex.quote
+    try:
+      while len(data) < size:
+        done = await forge.run(self.session, f"tail -c +{len(data) + 1} {q(path)} | head -c {step} > {part}", 30)
+        more = await self.session.read_file(part) if done and done.get("exit_code") == 0 else b""
+        if not more:
+          raise taskbridge.TaskError(f"{path} could not be read whole")
+        data += more
+    finally:
+      await forge.run(self.session, f"rm -f {part}", 10)
+    return data
+
+  async def view_image(self, path: str, page: Any = 1, region: Any = None) -> str:
+    """Shows the model a picture: a picture file, a page of a PDF or a picture
+    inside an office file, whole or one region of it.
+
+    Args:
+      path: File path inside the task container.
+      page: Page of the file, or the number of the picture inside it, from 1.
+      region: [left, top, right, bottom] in percent, or None for the whole.
+
+    Returns:
+      What the picture shows and that it follows, or an error. The picture
+      goes out after the results of all calls (send_pictures).
+    """
+    if not self.sees:
+      return "error: this model's endpoint takes no pictures; read the file with a script"
+    if len(self.fresh) >= PICTURES_TURN:
+      return f"error: {PICTURES_TURN} pictures come after this turn already; look at them first, then ask for more"
+    began = time.monotonic()
+    try:
+      picture = await pictures.view(await self.whole_file(self.path(path)), path, page, region)
+    except pictures.Unshown as exc:
+      trace("picture", path=path, page=page, region=region, error=str(exc))
+      return f"error: {path} cannot be shown: {exc}"
+    trace("picture", path=path, page=page, region=region, size=picture.size, kind=picture.mime, chars=len(picture.data),
+          dur_s=round(time.monotonic() - began, 2))
+    if any(picture.data == p.data for p in [*self.album.values(), *self.fresh]):
+      return f"{picture.about}. You have this very picture already, further up."
+    self.fresh.append(picture)
+    return f"{picture.about}. The picture comes right after the results of your calls."
+
+  async def mcp_pictures(self, server: MCPServer, name: str) -> str:
+    """Takes over the pictures in an MCP tool's answer; says so in its text."""
+    said = []
+    for data in server.pictures if self.sees else []:
+      try:
+        if len(self.fresh) >= PICTURES_TURN:
+          raise pictures.Unshown("too many pictures in one turn")
+        self.fresh.append(await pictures.view(base64.b64decode(data), f"from {name}"))
+        said.append("[a picture, which comes right after the results of your calls]")
+      except (pictures.Unshown, ValueError) as exc:
+        said.append(f"[a picture that cannot be shown: {exc}]")
+    if server.pictures and not self.sees:
+      said.append("[image content not shown]")
+    return "\n" * bool(said) + "\n".join(said)
+
+  def send_pictures(self) -> None:
+    """Puts the pictures that the last calls asked for behind their results, as a
+    message of their own: a tool's result can hold only text at many endpoints."""
+    if not self.fresh:
+      return
+    numbers = range(self.shown + 1, self.shown + len(self.fresh) + 1)
+    self.album.update(zip(numbers, self.fresh))
+    self.messages.append({
+        "role": "user",
+        "content": "[harness] What you asked to see, in this order:\n"
+                   + "\n".join(f"Picture {n}: {self.album[n].about}" for n in numbers),
+        "pictures": list(numbers),
+    })
+    self.shown, self.fresh = self.shown + len(self.fresh), []
+    with_some = [m for m in self.messages if m.get("pictures")]
+    room = [PICTURES_KEPT, PICTURE_BYTES]
+    if len(self.album) <= room[0] and sum(len(p.data) for p in self.album.values()) <= room[1]:
+      return
+    # the older ones leave together: whatever a provider has cached behind them is lost
+    for m in with_some[:-1]:
+      self.put_away([m])
+      if len(self.album) <= room[0] // 2 and sum(len(p.data) for p in self.album.values()) <= room[1] // 2:
+        break
+
+  def put_away(self, messages: list[dict[str, Any]], why: str = "removed to save context; call view_image again if needed") -> int:
+    """Takes the pictures out of these messages. What they showed stays in words.
+    Returns how many it took."""
+    count = 0
+    for m in messages:
+      for n in m.pop("pictures", None) or []:
+        self.album.pop(n, None)
+        count += 1
+      m["content"] += f"\n[... {why} ...]"
+    if count:
+      trace("pictures_put_away", count=count, why=why, left=len(self.album))
+    return count
 
   async def write_file(
       self, path: str, content: str, append: bool = False
@@ -3892,18 +4257,23 @@ class Agent:
     cuts, size = [], max(
         self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
     )
+    early = results if force else results[:-KEEP_RECENT_RESULTS]
     old = [
-        (n, m) for n, m in (results if force else results[:-KEEP_RECENT_RESULTS])
+        (n, m) for n, m in early
         if len(m["content"]) > 600 and id(m) not in unread
     ]
+    # the pictures that came with these results
+    last = max((n for n, m in early if id(m) not in unread), default=0)
+    seen = [m for m in self.messages[:last + 2] if m.get("pictures")]
     if not force and INPUT_POLICY != "baseline":
-      gain = sum(len(m["content"]) - 400 for _, m in old) // 4
+      gain = sum(len(m["content"]) - 400 for _, m in old) // 4 + PICTURE_TOKENS * sum(len(m["pictures"]) for m in seen)
       plan = "cut" if gain >= CUT_GAIN * size else "notes" if self.prompt_tokens > max(self.notes_at(), self.notes_after) else "wait"
       trace("input", plan=plan, prompt_tokens=self.prompt_tokens, estimate=size, gain=gain, results=len(old))
       if INPUT_POLICY != "observe":
         if plan == "wait":
           return False
-        old = old if plan == "cut" else []
+        old, seen = (old, seen) if plan == "cut" else ([], [])
+    size -= PICTURE_TOKENS * self.put_away(seen)
     for n, m in old:
       if force and self.context_window and size <= self.compact_at():
         break
@@ -3914,8 +4284,8 @@ class Agent:
           " ...]"
       )
       cuts.append(n)
-    if cuts:
-      await self.session.log(f"context: cut {len(cuts)} old tool results")
+    if cuts or seen:
+      await self.session.log(f"context: cut {len(cuts)} old tool results and the pictures of {len(seen)} turns")
       self.prompt_tokens = self.estimate_prompt_tokens()
       if (
           not force
@@ -3929,12 +4299,12 @@ class Agent:
     while cut > 3 and self.messages[cut]["role"] == "tool":
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
-      return bool(cuts)
+      return bool(cuts or seen)
     text = await self.take_notes(self.messages[:cut])
     if not text:
       await self.session.log("context: no notes, so the turns are kept")
       self.notes_after = self.prompt_tokens * NOTES_AGAIN
-      return bool(cuts)
+      return bool(cuts or seen)
     self.messages = (
         self.messages[:2]
         + [{
@@ -3943,12 +4313,15 @@ class Agent:
                 "Your notes on the work so far (earlier "
                 "turns were removed to save context):\n"
                 + text
+                + (f"\n\nThe text of the project's documents can be read in {TEXT_DIR}, with cat or grep -n." if self.opened else "")
                 + "\n\n"
                 + self.ledger.render()
             ),
         }]
         + self.messages[cut:]
     )
+    named = {n for m in self.messages for n in m.get("pictures") or []}
+    self.album = {n: p for n, p in self.album.items() if n in named}
     await self.session.log(f"context: replaced {cut - 2} messages with notes")
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
@@ -3956,10 +4329,12 @@ class Agent:
   async def take_notes(self, turns: list[dict[str, Any]]) -> str:
     """Returns the model's notes on `turns`, or "" when it gave none.
 
-    The question goes behind the turns, which the provider has in its cache. A
-    model that has only called tools there may answer with nothing (Gemini 3.8
-    Flash did 14 times out of 17). From then on it gets the turns as the text of
-    one message instead, and no tools.
+    The question goes behind the turns, which the provider has in its cache, with
+    the tools still on offer: Gemini renders a prompt without them when no call
+    is allowed, and then finds nothing of it there (5 of 5 such calls in the runs
+    of 22 Dec 2026, a tenfold price). A model that has only called tools may
+    answer with another call, or with nothing. From then on it gets the turns as
+    the text of one message instead, and no tools.
     """
     while True:
       apart, left, began = self.notes_apart, self.session.time_left(), time.monotonic()
@@ -3968,16 +4343,14 @@ class Agent:
         if apart:
           reply = await self.stream([{"role": "user", "content": NOTES_PROMPT % work_log(turns)}], "none", reserve, apart=True)
         else:
-          reply = await self.stream([*turns, {"role": "user", "content": SUMMARY_PROMPT}], "none", reserve)
+          reply = await self.stream([*turns, {"role": "user", "content": SUMMARY_PROMPT + " Answer with the notes alone, as text: call no"
+                                     " tool now."}], "none" if FORMS[self.form][2] else "auto", reserve)
       except (openai.APIError, StreamBadRequest, StreamCut, asyncio.TimeoutError) as exc:
         await self.session.log(f"context: notes failed ({str(exc)[:200] or 'out of time'})")
         return ""
-      await self.report(reply)
-      usage = reply.usage
-      trace("call", notes=True, apart=apart, dur_s=round(time.monotonic() - began, 2),
-            prompt_tokens=getattr(usage, "prompt_tokens", None), completion_tokens=getattr(usage, "completion_tokens", None),
-            cached_tokens=getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None),
-            finish=reply.finish, content=clipped(reply.text, 600))
+      took = await self.report(reply.usage)
+      trace("call", notes=True, apart=apart, dur_s=round(time.monotonic() - began, 2), **took,
+            finish=reply.finish, calls=len(reply.calls), content=clipped(reply.text, 600))
       if reply.finish is None:
         await self.session.log("context: the notes were cut short")
         return ""
@@ -4042,7 +4415,7 @@ async def solve(session: taskbridge.Session) -> str:
   trace("start", model=MODEL, budget_s=session.time_left(), time_cap_s=TIME_CAP_SEC,
         hard_s=None if session.hard_deadline is None else round(session.hard_deadline - time.monotonic()),
         workdir=session.workdir, effort=EFFORT, evidence=EVIDENCE_MODE, input=INPUT_POLICY, review=REVIEW_MODE,
-        compact_at=COMPACT_AT_TOKENS)
+        compact_at=COMPACT_AT_TOKENS, opening=OPENING_PACK, pictures=VIEW_IMAGES, tokens_cap=TOKENS_CAP)
   try:
     answer = await Agent(session).run()
   except BaseException as exc:

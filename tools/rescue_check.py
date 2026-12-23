@@ -6,11 +6,13 @@ Run: python3 tools/rescue_check.py
 """
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import sys
@@ -58,6 +60,8 @@ class RealSession:
   """A task session on this machine: `bash -c` in a folder, as the kit runs it
   (output head and tail past 100 KB, exit 124 on timeout, the whole process
   group stopped then, task requests refused after cancel)."""
+
+  read_most = 10_000_000  # the bytes of a file that one read returns
 
   def __init__(self, workdir, total=1200.0, instruction="", hard=None):
     self.workdir, self.instruction, self.task = workdir, instruction, {}
@@ -109,16 +113,17 @@ class RealSession:
     return {"ok": True, "exit_code": 124 if timed_out else proc.returncode,
             "output": data.decode("utf-8", "replace"), "truncated": cut, "timed_out": timed_out}
 
-  async def read_file(self, path):
+  async def read_result(self, path):
     self._gate("read", path)
     try:
-      size = os.path.getsize(path)
-      if size > 10 * 1024 * 1024:
-        raise taskbridge.TaskError(f"{path} is {size} bytes, over the 10 MB a read returns")
       with open(path, "rb") as f:
-        return f.read()
+        data = f.read(self.read_most)
+      size = os.path.getsize(path)
     except OSError as exc:
-      raise taskbridge.TaskError(f"{path}: no such file ({exc})") from None
+      return {"ok": False, "error": f"{path}: no such file ({exc})"}
+    return {"ok": True, "content_b64": base64.b64encode(data).decode(), "size": size, "truncated": size > len(data)}
+
+  read_file = taskbridge.Session.read_file
 
   async def write_file(self, path, data, append=False):
     self._gate("write", path)
@@ -508,6 +513,10 @@ def writer_answer(path, body):
   return answer
 
 
+# it names the share of the time that is really gone
+FIRST_REMINDER = re.compile(r"\[harness\] [3-9]\d% of the time is gone and you have not written any deliverable yet")
+
+
 async def test_o9_reminders_and_w1():
   harness.WRITER_MIN_SEC = 0
   total = 20.0
@@ -535,7 +544,7 @@ async def test_o9_reminders_and_w1():
   nudges = events("nudge")
   writes = [t for t, kw in fake.requests if not kw.get("stream")]
   seen = events("deliverable_seen", path=p)
-  separate = any(kw["messages"][-1]["role"] == "user" and "30% of the time" in kw["messages"][-1]["content"]
+  separate = any(kw["messages"][-1]["role"] == "user" and FIRST_REMINDER.search(kw["messages"][-1]["content"])
                  for _, kw in fake.requests if kw.get("stream"))
   expect(len(nudges) == 2 and nudges[0]["at"] - t0 >= 0.30 * total and separate,
          "O9 two reminders from 0.30T, the first as a separate user message")
@@ -566,7 +575,7 @@ async def test_o10_user_message_refused():
   agent.t0 = fake.t0 = time.monotonic()
   EVENTS.clear()
   await agent.run()
-  inside = any(m.get("role") == "tool" and "[harness] 30% of the time" in str(m.get("content"))
+  inside = any(m.get("role") == "tool" and FIRST_REMINDER.search(str(m.get("content")))
                for _, kw in fake.requests for m in kw["messages"])
   expect(refused and inside and not agent.user_msgs_ok and events("nudge", fallback="appended to the tool result"),
          "O10 the endpoint refuses the user message: the reminder goes into the tool result, no crash")

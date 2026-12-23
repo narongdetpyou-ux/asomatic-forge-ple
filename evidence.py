@@ -1576,9 +1576,9 @@ class Evidence:
                   else "resolved" if all(x in seen or x.split("::")[0] in seen - set(self.unread) for x in (f.file, *f.others)) else "not_checked")
     return list(self.findings.values())
 
-  def message(self, minutes: int | None, limit: int = SHOWN) -> str:
+  def message(self, left: str = "", limit: int = SHOWN) -> str:
     """The findings for the model, as one short message; "" when nothing is to be
-    fixed. `minutes` is the time left, or None when the run has no limit."""
+    fixed. `left` says what is left of the run, such as "12 minutes"."""
     sure = [f for f in self.findings.values() if f.status == "confirmed" and f.rank <= 4][:limit]
     maybe = [f for f in self.findings.values() if f.status == "uncertain" and f.rank <= 3][:max(0, min(3, limit - len(sure)))]
     if not sure:
@@ -1595,7 +1595,7 @@ class Evidence:
                  + ("Change the files themselves, and leave everything these points do not touch as it is." if files else
                     "Leave what these points do not touch as it is.")
                  + " If a point is mistaken, keep your work and say why in one line."
-                 + (f" About {minutes} minutes are left." if minutes is not None else "")
+                 + (f" About {left} are left." if left else "")
                  + f" Then answer again with your {'summary' if files else 'complete answer'}.")
     self.sent = sure + maybe
     return "\n".join(lines)
