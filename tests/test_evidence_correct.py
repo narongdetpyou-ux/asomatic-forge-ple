@@ -293,7 +293,7 @@ class WordingTest(unittest.TestCase):
     self.assertEqual([r.what for r in evidence.requirements(text, "/app") if r.kind == "part"], ["sheet Loads", "column zone", "column area", "sheet Checks"])
 
   def test_what_a_word_file_is_made_of_is_no_file_to_deliver(self):
-    text = "Deliver pack.zip, which contains memo.docx. Without Word, zip the texts `[Content_Types].xml`, `_rels/.rels` and `word/document.xml` to a .docx."
+    text = "Deliver pack.zip, which contains memo.docx. Without Word, write `[Content_Types].xml`, `_rels/.rels` and `word/document.xml` and zip them to a .docx."
     self.assertEqual([r.file for r in evidence.requirements(text, "/app") if r.kind == "member"], ["memo.docx"])
 
   def test_a_fixed_form_of_the_answer(self):
