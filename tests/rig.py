@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 import zipfile
+from unittest import mock
 from xml.sax.saxutils import escape
 
 # The repository checks (main.yml) run tests/ on a bare Python: there the tests
@@ -32,6 +33,8 @@ for name in [k for k in os.environ if k.lower() in ("http_proxy", "https_proxy",
   del os.environ[name]
 
 import openai  # pylint: disable=g-import-not-at-top
+import bim  # pylint: disable=g-import-not-at-top
+import guards  # pylint: disable=g-import-not-at-top
 import harness  # pylint: disable=g-import-not-at-top
 import kaggle_proxy  # pylint: disable=g-import-not-at-top
 import rescue_check  # pylint: disable=g-import-not-at-top
@@ -54,6 +57,15 @@ def guarded(sock, address):
 
 
 socket.socket.connect = guarded
+
+
+def small_files():
+  """The setUpModule of tests whose papers are a line or two long and whose models
+  have two walls: there none of them counts as next to empty."""
+  for module, name in ((guards, "THIN"), (bim, "FEW")):
+    patch = mock.patch.object(module, name, 0)
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
 
 
 class Rig:

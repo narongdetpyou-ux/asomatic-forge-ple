@@ -5,12 +5,14 @@ about a file (E05). No model, no file and no command runs here."""
 
 import unittest
 
-import rig  # pylint: disable=unused-import
+import rig
 
 import evidence  # pylint: disable=g-bad-import-order
 import forge  # pylint: disable=g-bad-import-order
 from evidence import Evidence, Sources  # pylint: disable=g-bad-import-order
 from quantities import claims, compare, recompute, untrue  # pylint: disable=g-bad-import-order
+
+setUpModule = rig.small_files
 
 MEMO, SUMMARY, TABLE = "/app/output/memo.md", "/app/output/summary.md", "/app/output/table.csv"
 WALL = """The files in `inputs/` are the record of a small retaining wall. Start from inputs/wall_memo.docx and compare it

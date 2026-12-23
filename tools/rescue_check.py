@@ -183,10 +183,10 @@ def chunk(content=None, calls=None, finish=None, usage=None):
 
 class FakeModel:
   """`script(kwargs, elapsed)` gives (delay, text, [(tool, args)]) or an exception;
-  `writer(kwargs)` answers the backup writer's call."""
+  `side(kwargs)` answers a call outside the conversation, the reviewer's."""
 
-  def __init__(self, script, writer=None):
-    self.script, self.writer, self.requests, self.t0 = script, writer, [], time.monotonic()
+  def __init__(self, script, side=None):
+    self.script, self.side, self.requests, self.t0 = script, side, [], time.monotonic()
     self.completions = self
     harness.client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=self))
 
@@ -195,7 +195,7 @@ class FakeModel:
     # the harness passes its live message list: keep it as it was at this request
     self.requests.append((now, {**kw, "messages": [dict(m) for m in kw.get("messages", [])]}))
     if not kw.get("stream"):
-      text = await self.writer(kw) if self.writer else ""
+      text = await self.side(kw) if self.side else ""
       choice = types.SimpleNamespace(message=types.SimpleNamespace(content=text), finish_reason="stop")
       return types.SimpleNamespace(usage=USAGE, choices=[choice])
     step = self.script(kw, now - self.t0)
@@ -483,78 +483,40 @@ async def test_o18_hard_deadline():
   expect(to_grace == to_cut, "O18 kit deadline equal to the cap: no grace")
 
 
-# --- D2: reminders and backup writers ---------------------------------------------
-
-async def test_o19_no_clobber():
-  s, agent, work = await make(deliverables=["output/r.md"])
-  p = os.path.join(work, "output/r.md")
-  write(work, "output/r.md", "agent's own")
-  ok = await agent.no_clobber(p, b"writer draft")
-  expect(not ok and open(p).read() == "agent's own", "O19 the backup writer never replaces a file that is there")
-  os.remove(p)
-  agent.busy, _ = 1, agent.idle.clear()
-  job = asyncio.ensure_future(agent.no_clobber(p, b"writer draft"))
-  await asyncio.sleep(0.2)
-  write(work, "output/r.md", "written while the writer waited")
-  agent.busy = 0
-  agent.idle.set()
-  ok = await job
-  expect(not ok and open(p).read() == "written while the writer waited",
-         "O19 a file the agent writes while the writer waits stays the agent's")
-  os.remove(p)
-  expect(await agent.no_clobber(p, b"writer draft") and open(p).read() == "writer draft",
-         "O19 the draft is made where no file is")
-
-
-def writer_answer(path, body):
-  async def answer(kw):
-    del kw
-    return f"=== FILE: {path} ===\n{body}\n=== END FILE ==="
-  return answer
-
+# --- D2: reminders, and the files as the text of an answer ---------------------------
 
 # it names the share of the time that is really gone
 FIRST_REMINDER = re.compile(r"\[harness\] [3-9]\d% of the time is gone and you have not written any deliverable yet")
 
 
-async def test_o9_reminders_and_w1():
-  harness.WRITER_MIN_SEC = 0
+async def test_o9_reminders_and_text():
   total = 20.0
   s, agent, work = await make(total=total, deliverables=["output/report.md"])
   agent.margin = lambda: 1.0
   p = os.path.join(work, "output/report.md")
-  long_call = {}
 
   def script(kw, t):
     # the shares are of the time that was left when the run's clock started
-    del kw, t
+    del t
     gone = (time.monotonic() - agent.t0) / agent.total_time
-    if gone < 0.29:
-      return (0.2, "", READ)
-    if not long_call:
-      long_call["start"] = time.monotonic()
-      return (3.0, "", READ)
-    if gone < 0.6:
-      return (0.2, "", READ)
-    return (0.05, "Done: the report is at output/report.md.", [])
+    if kw["tool_choice"] == "none":
+      return (0.2, f"=== FILE: {p} ===\n# Report draft\nB1 passes at 450 mm.\n=== END FILE ===", [])
+    return (0.2, "", READ) if gone < 0.6 else (0.05, "Done: the report is at output/report.md.", [])
 
-  fake = FakeModel(script, writer_answer(p, "# Report draft\nB1 passes at 450 mm."))
+  fake = FakeModel(script)
   agent.t0 = fake.t0 = time.monotonic()
   EVENTS.clear()
-  await agent.run()
+  answer = await agent.run()
   t0, total = agent.t0, agent.total_time  # what opening the task took is not in it
   nudges = events("nudge")
-  writes = [t for t, kw in fake.requests if not kw.get("stream")]
   seen = events("deliverable_seen", path=p)
-  separate = any(kw["messages"][-1]["role"] == "user" and FIRST_REMINDER.search(kw["messages"][-1]["content"])
-                 for _, kw in fake.requests if kw.get("stream"))
-  expect(len(nudges) == 2 and nudges[0]["at"] - t0 >= 0.30 * total and separate,
-         "O9 two reminders from 0.30T, the first as a separate user message")
-  w1 = writes[0] - t0 if writes else -1
-  expect(abs(w1 - 0.33 * total) < 0.4 and long_call and long_call["start"] < writes[0] < long_call["start"] + 3,
-         f"O9 W1 starts on the clock at 0.33T ({w1:.2f} s) while the agent's long call is in flight")
-  expect(seen and seen[0]["by"] == "writer" and seen[0]["share"] < 0.40,
-         "O9 a draft exists before 0.40T")
+  separate = any(kw["messages"][-1]["role"] == "user" and FIRST_REMINDER.search(kw["messages"][-1]["content"]) for _, kw in fake.requests)
+  asked = [t - t0 for t, kw in fake.requests if kw["tool_choice"] == "none"]
+  expect([e["which"] for e in nudges] == ["first", "second", "now", "text"] and nudges[0]["at"] - t0 >= 0.30 * total and separate,
+         "O9 two reminders from 0.30T, the first as a separate user message, then two demands")
+  expect(len(asked) == 1 and 0.30 * total < asked[0] < 0.48 * total and seen and seen[0]["share"] < 0.50,
+         f"O9 a model that reads on gives the files as text ({asked[0] if asked else -1:.1f} s of {total:.0f})")
+  expect("NOT FINISHED" in answer and "[complete]" not in answer, "O9 what it never revised is not called complete")
 
 
 async def test_o10_user_message_refused():
@@ -583,22 +545,14 @@ async def test_o10_user_message_refused():
          "O10 the endpoint refuses the user message: the reminder goes into the tool result, no crash")
 
 
-async def test_o6_writer_unusable():
-  harness.WRITER_MIN_SEC = 0
+async def test_o6_text_unusable():
   s, agent, work = await make(total=1200, deliverables=["output/report.json"])
-  calls = []
-
-  async def junk(kw):
-    calls.append(kw)
-    return "I cannot do that."
-
-  FakeModel(lambda kw, t: (0.05, "Done.", []), junk)
   EVENTS.clear()
-  began = time.monotonic()
-  await asyncio.wait_for(agent.write_drafts("W1"), 60)
-  failed = events("writer", which="W1")
-  expect(len(calls) == 2 and failed and failed[0]["failed"] and time.monotonic() - began < 5,
-         "O6 the backup writer answers junk twice: it stops, nothing written, within its budget")
+  told = [await agent.take_blocks(text) for text in ("I cannot do that.", f"=== FILE: {work}/output/report.json ===\n{{broken\n=== END FILE ===")]
+  gone, kept = [e["failed"] for e in events("by_text")]
+  expect("There was no FILE or SCRIPT block" in told[0] and gone == {}, "O6 an answer without a block writes nothing, and the model is told")
+  expect(list(kept.values()) == ["is broken"] and "Not written" in told[1], "O6 a file that does not open is not called written")
+  os.remove(os.path.join(work, "output/report.json"))
   agent.ledger.note_text("Summary. " + "Utilisation 0.82. " * 40)
   text = await agent.finish("Time is almost up.")
   expect("INCOMPLETE" in text and not os.path.exists(os.path.join(work, "output/report.json")),
@@ -659,31 +613,19 @@ async def run_until_cancel(agent, s, at):
 
 async def test_o17_cancel():
   harness.GRACE_SEC = 5
-  harness.WRITER_MIN_SEC = 0
-  cases = {"a model call": (30.0, 1.0, None), "the grace time": (3.0, 2.5, None),
-           "W1": (20.0, 0.33 * 20 + 0.5, "W1"), "W2": (20.0, 0.10 * 20 + 0.5, "W2")}
-  for what, (total, at, writer) in cases.items():
+  cases = {"a model call": (30.0, 1.0, 0), "the grace time": (3.0, 2.5, 0), "a script from an answer's text": (30.0, 3.0, 1)}
+  for what, (total, at, by_text) in cases.items():
     s, agent, work = await make(total=total, deliverables=["output/a.md", "output/b.md"])
     agent.margin = lambda: 1.0
-    if writer == "W2":
-      harness.W1_AT, harness.W2_AT = 0.05, 0.10
-      write(work, "output/a.md", "exists")
-      agent.ledger.deliverables[os.path.join(work, "output/a.md")].state = "ok"
-
-    async def slow(kw):
-      del kw
-      await asyncio.sleep(10)
-      return ""
-
-    fake = FakeModel(lambda kw, t: (30.0, "", READ), slow)
+    agent.by_text = bool(by_text)
+    first = f"=== SCRIPT: {work}/output/a.md ===\nimport time; time.sleep(20)\n=== END SCRIPT ==="
+    fake = FakeModel(lambda kw, t: (0.1, first, []) if kw["tool_choice"] == "none" else (30.0, "", READ))
     agent.t0 = fake.t0 = time.monotonic()
     outcome, took, cancelled_at = await run_until_cancel(agent, s, at)
-    harness.W1_AT, harness.W2_AT = 0.33, 0.50
     after = [c for c in s.calls if c[0] > cancelled_at]
     late_calls = [t for t, _ in fake.requests if t > cancelled_at]
-    writer_ok = writer is None or (fake.requests and any(not kw.get("stream") for _, kw in fake.requests))
-    expect(outcome == "cancelled" and took < 1.0 and not after and not late_calls and writer_ok
-           and (agent.writer_task is None or agent.writer_task.done()),
+    began = not by_text or any("first_a_md.py" in str(c) for c in s.calls)
+    expect(outcome == "cancelled" and took < 1.0 and not after and not late_calls and began,
            f"O17 cancel during {what}: stops in {took:.2f} s, nothing sent after it")
   s, agent, work = await make(deliverables=["output/a.docx"])
   await agent.bash("python3 -c 'print(1)' > /dev/null; sleep 0 && printf junk > output/a.docx")
@@ -768,12 +710,12 @@ async def cleanup():
 def main():
   harness.REVIEW_MODE = "off"  # the review has its own suite
   harness.EVIDENCE_MODE = "observe"  # and the fix round its own tests
-  saved = (harness.GRACE_SEC, harness.WRITER_MIN_SEC, harness.W1_AT, harness.W2_AT)
+  saved = harness.GRACE_SEC
   tests = [test_o7_wrapper, test_o21_background, test_o14_short_final_kept, test_o2_two_step_build,
            test_o1_unrun_script, test_o3_zip, test_o15_pack_bytes, test_o4_notes_only,
            test_o5_rerun_breaks_another, test_o16_rerun_needs_deleted_temp, test_o20_orphan_stopped,
-           test_o8_all_stages, test_o13_margin, test_o18_hard_deadline, test_o19_no_clobber,
-           test_o9_reminders_and_w1, test_o10_user_message_refused, test_o6_writer_unusable,
+           test_o8_all_stages, test_o13_margin, test_o18_hard_deadline,
+           test_o9_reminders_and_text, test_o10_user_message_refused, test_o6_text_unusable,
            test_o11_grace_finishes, test_o12_grace_expires, test_o17_cancel,
            test_r1_no_rerun_over_made_file, test_r2_put_back_after_timeout, test_r3_answer_unchanged,
            test_r6_large_file_put_back]
@@ -786,7 +728,7 @@ def main():
     except Exception as exc:  # pylint: disable=broad-except
       expect(False, f"{test.__name__} raised {type(exc).__name__}: {exc}")
     finally:
-      harness.GRACE_SEC, harness.WRITER_MIN_SEC, harness.W1_AT, harness.W2_AT = saved
+      harness.GRACE_SEC = saved
       asyncio.run(cleanup())
   for d in DIRS:
     shutil.rmtree(d, ignore_errors=True)

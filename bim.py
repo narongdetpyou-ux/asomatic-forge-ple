@@ -29,6 +29,8 @@ import apart
 TYPES = (".ifc",)
 SECONDS, LEAST_SECONDS = 25, 5  # for one look: at most, and below that none begins
 LINES, NAMED = 6, 3  # points of one sort that are told, and examples in each
+PARTS = 120  # elements that the overview lists one by one
+FEW = 3  # a model of fewer elements is no building and no system
 # How a task says that no solid may run into another.
 NO_CLASH = re.compile(r"\b(?:clash|overlap|interfer|collision|collid|intersect)\w*", re.I)
 SOLID = re.compile(r"swept|brep|csg|clipping|tessellation|surface|solid", re.I)  # representations with a surface
@@ -44,6 +46,8 @@ class Report:
   about: str = ""  # its elements and its size
   faults: list[str] = dataclasses.field(default_factory=list)  # what cannot be read or built, or breaks the schema
   overlaps: list[str] = dataclasses.field(default_factory=list)  # solids that run into each other
+  parts: list[str] = dataclasses.field(default_factory=list)  # its elements, each with the box it fills
+  count: int = 0  # how many elements have a shape
   error: str = ""  # why it was not looked at, or not to the end
   begun: int = 0  # 1 when a program has begun with it
   cut: int = 0  # more than 0 when it had no time for a part of it
@@ -64,6 +68,17 @@ class Report:
     if self.faults or self.overlaps:
       lines.append("Correct the script that makes the file and run it again; you will see this report anew when it changes.")
     return "\n".join(lines)
+
+  def stub(self) -> str:
+    """What to say of a model that holds next to nothing, else ""."""
+    if self.error or self.cut or not self.about or self.faults or self.count >= FEW:
+      return ""
+    return f"holds next to nothing: {self.about}. Put in every element that the task asks for"
+
+  def overview(self, name: str) -> str:
+    """The report with the elements one by one, for a reader who cannot open the file."""
+    words = self.words(name)
+    return "\n".join([words, "Its elements, each with the box it fills (from and to, in m):", *self.parts]) if words and self.parts else words
 
 
 _known: dict[str, Report] = {}  # by the content of the file
@@ -248,6 +263,19 @@ def name_of(element: Any) -> str:
   return short(str(getattr(element, "Name", None) or f"#{element.id()}"), 40)
 
 
+def boxes(elements: list[tuple[str, str, Any, Any]]) -> list[str]:
+  """A line for each element (class, name, low and high corner); of a long list
+  the first ones of each class, and how many more there are."""
+  kinds: dict[str, list[Any]] = {}
+  for element in sorted(elements, key=lambda e: e[:2]):
+    kinds.setdefault(element[0], []).append(element)
+  room, lines = max(2, PARTS // max(1, len(kinds))), []
+  for kind, group in kinds.items():
+    lines += [f"{kind} {name}: " + ", ".join(f"{axis} {a:.4g} to {b:.4g}" for axis, a, b in zip("xyz", low, high)) for _, name, low, high in group[:room]]
+    lines += [f"and {len(group) - room} more {kind}"] if len(group) > room else []
+  return lines
+
+
 def build(model: Any, shapes: dict[int, Any], until: float, say: Callable[..., None]) -> None:
   """Puts the solid of each element that has a body into `shapes`, by the element's
   id. Tells what there is, how large it is, and what no shape can be built of."""
@@ -277,7 +305,9 @@ def build(model: Any, shapes: dict[int, Any], until: float, say: Callable[..., N
     low, high = np.min([s.low for s in shapes.values()], axis=0), np.max([s.high for s in shapes.values()], axis=0)
     about += (f" ({several([f'{n} {kind}' for kind, n in counts], 5)}), together " + " x ".join(f"{x:.4g}" for x in high - low)
               + f" m, from z = {low[2]:.4g} to {high[2]:.4g} m")
-  say(about=about + ("; there was no time to build the others" if more else ""), cut=int(bool(more)))
+  say(about=about + ("; there was no time to build the others" if more else ""), cut=int(bool(more)), count=len(shapes))
+  if shapes:
+    say(parts=boxes([(wanted[i].is_a(), name_of(wanted[i]), s.low, s.high) for i, s in shapes.items()]))
   points = unbuilt(ifcopenshell.get_log(), {str(p.GlobalId): f"{p.is_a()} {name_of(p)}" for p in wanted.values()})
   gone = [p for i, p in wanted.items() if i not in shapes]
   if gone and not more:

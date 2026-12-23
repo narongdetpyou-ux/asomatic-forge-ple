@@ -13,6 +13,8 @@ import evidence  # pylint: disable=g-bad-import-order
 import forge  # pylint: disable=g-bad-import-order
 from evidence import Evidence  # pylint: disable=g-bad-import-order
 
+setUpModule = rig.small_files
+
 BOOK, MEMO, PACK = "/app/output/loads.xlsx", "/app/output/memo.docx", "/app/output/submission.zip"
 ROWS = [["Zone", "Area (ft2)", "Load (psf)", "Total (lb)"], ["Lobby", 120, 100, 12000], ["Office", 400, 50, 20000]]
 FORMULAS = [ROWS[0], ["Lobby", 120, 100, ("B2*C2", 12000)], ["Office", 400, 50, ("B3*C3", 20000)]]
@@ -119,6 +121,15 @@ class DocumentTest(unittest.TestCase):
     self.assertEqual(findings(task, {PACK: rig.archive({"memo.docx": full["memo.docx"]})}),
                      [("member", "confirmed", "has no member loads.csv")])
     self.assertEqual(findings(task, {PACK: rig.archive({"final/memo.docx": full["memo.docx"], "final/LOADS.csv": full["loads.csv"]})}), [])
+
+  def test_a_member_named_with_a_letter_for_each_item(self):
+    task = (f"## Deliverable\n\nProduce `{PACK}` containing, for **each** of the two plants P in {{NORTH, SOUTH}}:\n\n1. `CALC_P.csv`, the calculation\n\n"
+            "plus, once for the package:\n\n2. `memo.md`, the memo.")
+    table = "Zone,Load (psf)\nLobby,100\n"
+    self.assertEqual(findings(task, {PACK: rig.archive({"CALC_NORTH.csv": table, "CALC_SOUTH.csv": table, "memo.md": "Stable."})}), [])
+    self.assertEqual(findings(task, {PACK: rig.archive({"CALC_NORTH.txt": table, "memo.md": "Stable."})}), [("member", "confirmed", "has no member CALC_P.csv")])
+    plain = f"Deliver {PACK}, which contains sheet_A.csv and sheet_B.csv at its root."
+    self.assertEqual(findings(plain, {PACK: rig.archive({"sheet_A.csv": table})}), [("member", "confirmed", "has no member sheet_B.csv")], "no letter for something else")
 
   def test_an_archive_with_very_many_members_is_not_called_incomplete(self):
     task = f"Deliver {PACK}, which contains memo.md and loads.csv at its root."

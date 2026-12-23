@@ -180,7 +180,7 @@ _NUM = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:e[-+]?\d{1,2})?"
 VALUE = re.compile(r"(?<![\w.,/#\u00a7-])(\$\s?)?(" + _NUM + r")(?![\d,]*[-/.:]\d)(?:(?:\s*|-)(" + _UNIT
                    + r"|(?i:" + _UNIT_ANY + r")))?(?![\w%])")
 # "3 in the": a preposition, not inches
-_NOT_INCH = re.compile(r"\s+(?:the|a|an|this|that|these|each|any|all|both|which|order|accordance|addition|total|its|our"
+NOT_INCH = re.compile(r"\s+(?:the|a|an|this|that|these|each|any|all|both|which|order|accordance|addition|total|its|our"
                        r"|your|one|two|section|table|figure|zone|line|grid|level|[A-Z][a-z]+)\b")
 _MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?"
           r"|nov(?:ember)?|dec(?:ember)?)")
@@ -383,7 +383,7 @@ def claims(line: str, where: str = "", label: str = "", extra: str = "", unit: s
     kind, end = "USD" if m[1] else unit_of(m[3]), m.end()
     if m.start() < last:
       continue  # "at grid 3" behind the number before
-    if kind == "in" and "." not in m[2] and _NOT_INCH.match(text, end):
+    if kind == "in" and "." not in m[2] and NOT_INCH.match(text, end):
       kind = ""
     if not kind and m.start() in tags or kind in ("W", "L") and re.fullmatch(r"[012](?:\.\d+)?[WL]", m[0]):
       continue  # "Phase 2 peak load is 600 kW", "1.2D + 1.6L"

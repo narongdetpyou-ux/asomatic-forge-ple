@@ -300,6 +300,24 @@ class FolderTest(CampaignCase):
     self.assertEqual((code, list(json.loads(text)["measured"])), (0, [FIRST]))
     self.assertEqual(run("next", self.runs, "--dev-set", self.runs)[0], 1)
 
+  def test_a_campaign_with_tasks_of_its_own(self):
+    own = list(budget.SCHEMES["again"].tasks)
+    def run(command):
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        code = campaign.main([command, self.runs, "--dev-set", self.dev_set, "--scheme", "again"])
+      return code, out.getvalue().strip()
+    self.keep(FIRST)
+    self.keep(own[0], score=0.4)
+    code, text = run("report")
+    state = json.loads(text)
+    self.assertEqual((code, list(state["measured"]), state["missing"], state["other_tasks"]), (0, own[:1], own[1:], [FIRST]))
+    self.assertEqual(run("next"), (0, own[1]))
+    for task in own[1:]:
+      self.keep(task, score=0.4)
+    state = json.loads(run("report")[1])
+    self.assertEqual((state["missing"], state["mean_of_measured"], state["dev_score"]), ([], 0.4, "NOT EVALUATED"), "12 tasks are not the dev set")
+
 
 if __name__ == "__main__":
   unittest.main()

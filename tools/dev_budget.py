@@ -101,14 +101,24 @@ class Scheme(NamedTuple):
   percent: int  # of the plan's limits, for the solver
   judged: int | None  # satang for a judge, where the plan has one; None for the plan's own
   checks_first: bool  # whether the tasks that a program grades go before those with a judge
+  tasks: tuple[str, ...] = ()  # its tasks in their order; none for all of the plan's
 
 
 # The second campaign asks how much of the result is the model's: the same tasks,
 # harness and judge with a smaller model. By the tokens of the main campaign's first
 # tasks it costs 35% of what they cost, so with 35% of a limit it can take as many.
 # Its pool covers the judge's requests at December's price, not at the next year's.
+#
+# `again` asks what a new version of the harness changes: the main campaign's model,
+# judge and limits on 12 of the 24 tasks that it ran on one version. They were
+# fixed before the new version ran, and not by their scores: the eight that a
+# program grades, and every third of the plan's tasks with a rubric.
 SCHEMES = {
     "main": Scheme("gemini-3.8-flash", "gemini-3.8-flash", TOTAL, SHARED, 100, None, False),
+    "again": Scheme("gemini-3.8-flash", "gemini-3.8-flash", 58_400, 0, 100, None, False, (
+        "roof-deck-design", "data-hall-mep-routing-offset", "division-26-specifications", "frame-extension-method", "heat-rejection-life-cycle-cost",
+        "mv-conveyance-study", "seismic-diaphragm-shear", "wind-diaphragm-shear",
+        "engineers-estimate-check", "fire-test-validation-memo", "les-mesh-resolution", "shoring-design-verification")),
     "second": Scheme("gemini-3.1-flash-lite", "gemini-3.8-flash", 52_800, 0, 35, 300, True),
 }
 
@@ -151,6 +161,8 @@ def plan(scheme: Scheme = SCHEMES["main"]) -> dict[str, Task]:
         raise Refused("bad_plan", f"{task} is in the plan twice")
       own = baht(judge)
       tasks[task] = Task(batch, grading, baht(solver) * scheme.percent // 100, own if scheme.judged is None or not own else scheme.judged)
+  if scheme.tasks:
+    return {task: tasks[task] for task in scheme.tasks}
   return dict(sorted(tasks.items(), key=lambda t: t[1].grading != "checks")) if scheme.checks_first else tasks
 
 
@@ -184,7 +196,7 @@ def cost(usage: dict[str, int], price: Price) -> int:
 
 
 def check_plan(dev_set: str, rate: int = RATE, shared: int = 0, scheme: Scheme = SCHEMES["main"]) -> dict[str, Task]:
-  """The scheme's tasks, once the kit's list has the same tasks with the same grading and
+  """The scheme's tasks, once the kit's list has the plan's tasks with the same grading and
   the sums hold. Reads `grading`: `final_message` says nothing of a judge."""
   official: dict[str, str | None] = {}
   task = None
@@ -196,9 +208,9 @@ def check_plan(dev_set: str, rate: int = RATE, shared: int = 0, scheme: Scheme =
       official[task] = None
     elif task and (m := re.match(r"\s+grading:\s*[\"']?([\w-]+)", line)):
       official[task] = m[1]
-  tasks = plan(scheme)
-  if set(official) != set(tasks):
-    raise Refused("bad_tasks", "the kit's list has other tasks: " + ", ".join(sorted(set(official) ^ set(tasks))))
+  every, tasks = plan(), plan(scheme)
+  if set(official) != set(every):
+    raise Refused("bad_tasks", "the kit's list has other tasks: " + ", ".join(sorted(set(official) ^ set(every))))
   for name, t in tasks.items():
     if official[name] not in ("checks", "rubric", "checks-judge") or (official[name] == "checks") != (t.grading == "checks"):
       raise Refused("bad_tasks", f"{name} is graded as {official[name]}, and the plan says {t.grading}")

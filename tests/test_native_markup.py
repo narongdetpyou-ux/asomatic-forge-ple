@@ -466,18 +466,18 @@ class RunTest(unittest.TestCase):
     for form in (0, 2):
       self.assertEqual(r.drive(lambda form=form: turn(form)), [("", 0), (DONE, 0)])
 
-  def test_the_reviewer_and_the_writer_are_read_without_the_markup(self):
+  def test_the_reviewer_is_read_without_the_markup(self):
     r = Rig(lambda body, n: gateway(body, {"content": "<|channel|>analysis<|message|>Hm.<|end|>" + FINAL % '{"findings": []}'}))
     self.addCleanup(r.close)
 
-    async def both():
+    async def review():
       agent = harness.Agent(rig.session(TASK)[0])
       agent.messages = [{"role": "user", "content": "made-up"}]
-      return await agent.review_call("system", "prompt", 20), await agent.writer_call([], "")
+      return await agent.review_call("system", "prompt", 20)
 
-    self.assertEqual(r.drive(both), ('{"findings": []}',) * 2)
+    self.assertEqual(r.drive(review), '{"findings": []}')
     r.mock.script = lambda body, n: gateway(body, {"content": SEEN % '{"findings": []}'})
-    self.assertEqual([harness.parse_findings(text) for text in r.drive(both)], [[], []], "a review sent as a call is read too")
+    self.assertEqual(harness.parse_findings(r.drive(review)), [], "a review sent as a call is read too")
 
   def test_the_form_to_begin_with(self):
     for name, first in (("text", 2), ("", 0), ("nonsense", 0)):

@@ -75,9 +75,9 @@ def docx_bytes(text):
 
 def settings(**env):
   """What a new process finds in harness.py, with these variables and no others of its own."""
-  names = ("TIME_CAP_SEC", "EVIDENCE_MODE", "INPUT_POLICY", "COMPACT_AT_TOKENS", "TRACE")
+  names = ("TIME_CAP_SEC", "EVIDENCE_MODE", "INPUT_POLICY", "COMPACT_AT_TOKENS", "TRACE")  # and MODEL_NAME, which some of them follow
   code = f"import json, harness; print(json.dumps([getattr(harness, name) for name in {names} + ('EFFORT',)]))"
-  clean = {k: v for k, v in os.environ.items() if k not in names + ("REASONING_EFFORT",)}
+  clean = {k: v for k, v in os.environ.items() if k not in names + ("REASONING_EFFORT", "READER_EFFORT", "MODEL_NAME", "MAX_OUTPUT_TOKENS")}
   out = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, env={**clean, **env}, capture_output=True, text=True, check=True)
   return json.loads(out.stdout.splitlines()[-1])
 
@@ -88,7 +88,9 @@ def test_config():
   expect(cfg["model_api"] == "google-cloud/gemini-3.8-flash", "model is gemini-3.8-flash")
   expect("env" not in cfg, "no env block: the settings are the ones in harness.py")
   found = settings()
-  expect(found == [1200, "repair", "compact", 60000, True, "medium"], f"the settings of the dev runs, without a variable: {found}")
+  expect(found == [1200, "repair", "compact", 100000, True, "medium"], f"the settings of the dev runs, without a variable: {found}")
+  found = settings(MODEL_NAME="claude-opus-5-5")
+  expect(found == [18000, "repair", "compact", 160000, True, "high"], f"the settings of the second stage follow the model: {found}")
   found = settings(TIME_CAP_SEC="77", EVIDENCE_MODE="off", INPUT_POLICY="baseline", COMPACT_AT_TOKENS="9", TRACE="0", REASONING_EFFORT="low")
   expect(found == [77, "off", "baseline", 9, False, "low"], f"each of them follows its variable: {found}")
   for f in ("serve.py", "harness.py", "taskbridge.py", "LICENSE", "requirements.txt"):

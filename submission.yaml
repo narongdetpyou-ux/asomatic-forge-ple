@@ -1,8 +1,9 @@
 # Derived from sample_submissions/custom-openai in google-research/ple
 # (Copyright 2026 Google LLC, Apache License 2.0; see LICENSE).
-# The settings live in harness.py (TIME_CAP_SEC 1200 for the dev runs,
-# REASONING_EFFORT medium, EVIDENCE_MODE repair, INPUT_POLICY compact), so a run
-# of these files needs nothing from outside.
+# The settings live in harness.py (EVIDENCE_MODE repair, INPUT_POLICY compact;
+# time, effort and output limit follow the model: 1200 s and medium on Gemini for
+# the dev runs, 18000 s and high on Claude), so a run of these files needs nothing
+# from outside.
 
 name: asomatic-forge
 model_api: google-cloud/gemini-3.8-flash

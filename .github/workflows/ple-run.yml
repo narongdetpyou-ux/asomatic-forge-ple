@@ -98,7 +98,7 @@ jobs:
           print(f"Validated model aliases: {', '.join(sorted(required))}")
           PY
       # No model and no key: the checker, the recorder, the rescue, the
-      # reminders and writers, and the time lines, on real bash (O1-O21).
+      # reminders and demands, and the time lines, on real bash (O1-O21).
       - name: Offline checks of the harness
         working-directory: entry
         run: |
@@ -1477,10 +1477,12 @@ jobs:
   #   run-ple-budget-live  the first task alone on Google
   #   run-ple-budget-rest  the tasks that have not run, once the owner is content
   #                        with the first; also to go on after a stop
-  # The same three with `run-ple-budget-second` in front are for the second
-  # campaign: the same tasks and harness with a smaller model, on an account of its
-  # own (the plan's section 5.3; SCHEMES in tools/dev_budget.py has its money). It
-  # is tried on a task with many pictures, then goes on in its own order.
+  # The same three with `run-ple-budget-second` in front run a smaller model on an
+  # account of its own (the plan's section 5.3). SCHEMES in tools/dev_budget.py has
+  # each campaign's tasks and money. Finished: main-01, all 29 tasks on one budget,
+  # and second-01, the same with the smaller model. Now, with the harness's next
+  # version: main-02 on 12 of the tasks and second-02 on all, each under the
+  # limits that its tasks had before.
   budget-tasks:
     name: PLE budget (what is to do)
     if: >-
@@ -1496,13 +1498,14 @@ jobs:
       tasks: ${{ steps.list.outputs.tasks }}
     env:
       LIVE: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && '--live' || '' }}
-      SCHEME: ${{ contains(github.event.label.name, '-second') && 'second' || 'main' }}
-      # The name of the live campaign stays the same until all 29 tasks are done:
-      # a new name would be a new budget. Each rehearsal has an account of its own.
-      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && (contains(github.event.label.name, '-second') && 'second-01' || 'main-01') || format('rehearsal-{0}', github.run_number) }}
+      SCHEME: ${{ contains(github.event.label.name, '-second') && 'second' || 'again' }}
+      # The name of a live campaign stays the same until all its tasks are done: a
+      # new name is a new budget, which only the owner gives. Each rehearsal has an
+      # account of its own.
+      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && (contains(github.event.label.name, '-second') && 'second-02' || 'main-02') || format('rehearsal-{0}', github.run_number) }}
       # What must have run before. An account that does not know it is not the
       # newest, and with none nothing starts: a deleted artifact gives no money back.
-      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'backfeed-energization-reply' || github.event.label.name == 'run-ple-budget-second-rest' && 'data-hall-mep-routing-offset' || '' }}
+      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'roof-deck-design' || github.event.label.name == 'run-ple-budget-second-rest' && 'data-hall-mep-routing-offset' || '' }}
       RATE: "40.00"
     steps:
       - &entry
@@ -1548,9 +1551,9 @@ jobs:
         id: list
         env:
           ONLY: >-
-            ${{ github.event.label.name == 'run-ple-budget' && 'backfeed-energization-reply roof-deck-design'
-            || github.event.label.name == 'run-ple-budget-live' && 'backfeed-energization-reply'
-            || github.event.label.name == 'run-ple-budget-second' && 'backfeed-energization-reply roof-deck-design'
+            ${{ github.event.label.name == 'run-ple-budget' && 'roof-deck-design les-mesh-resolution'
+            || github.event.label.name == 'run-ple-budget-live' && 'roof-deck-design'
+            || github.event.label.name == 'run-ple-budget-second' && 'roof-deck-design les-mesh-resolution'
             || github.event.label.name == 'run-ple-budget-second-live' && 'data-hall-mep-routing-offset' || '' }}
         run: |
           python3 entry/tools/dev_budget.py todo account.db --only "$ONLY" > tasks.json || { cat tasks.json; exit 1; }
@@ -1576,9 +1579,9 @@ jobs:
     timeout-minutes: 210
     env:  # as above, and the task
       LIVE: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && '--live' || '' }}
-      SCHEME: ${{ contains(github.event.label.name, '-second') && 'second' || 'main' }}
-      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && (contains(github.event.label.name, '-second') && 'second-01' || 'main-01') || format('rehearsal-{0}', github.run_number) }}
-      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'backfeed-energization-reply' || github.event.label.name == 'run-ple-budget-second-rest' && 'data-hall-mep-routing-offset' || '' }}
+      SCHEME: ${{ contains(github.event.label.name, '-second') && 'second' || 'again' }}
+      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && (contains(github.event.label.name, '-second') && 'second-02' || 'main-02') || format('rehearsal-{0}', github.run_number) }}
+      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'roof-deck-design' || github.event.label.name == 'run-ple-budget-second-rest' && 'data-hall-mep-routing-offset' || '' }}
       RATE: "40.00"
       TASK: ${{ matrix.task }}
     steps:

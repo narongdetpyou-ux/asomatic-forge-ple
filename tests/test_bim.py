@@ -7,6 +7,7 @@ each other were handed in as finished. Made-up walls, a scripted model, loopback
 import asyncio
 import importlib.util
 import itertools
+import json
 import os
 import random
 import tempfile
@@ -22,6 +23,8 @@ from test_evidence_run import RunTest, save
 import apart  # pylint: disable=g-bad-import-order
 import bim  # pylint: disable=g-bad-import-order
 import forge  # pylint: disable=g-bad-import-order
+
+setUpModule = rig.small_files
 
 INSTALLED = bool(importlib.util.find_spec("ifcopenshell") and importlib.util.find_spec("numpy"))
 if not INSTALLED and os.environ.get("PLE_KIT"):
@@ -138,6 +141,17 @@ class LookTest(unittest.TestCase):
     report = self.look(APART)
     self.assertEqual((report.faults, report.overlaps, report.error), ([], [], ""))
     self.assertEqual(report.about, "2 elements with a shape (2 IfcWall), together 3 x 0.2 x 3 m, from z = 0 to 3 m")
+    self.assertEqual(report.parts, ["IfcWall A: x 0 to 1, y 0 to 0.2, z 0 to 3", "IfcWall B: x 2 to 3, y 0 to 0.2, z 0 to 3"])
+    self.assertEqual(report.overview("a.ifc"), report.words("a.ifc") + "\nIts elements, each with the box it fills (from and to, in m):\n" + "\n".join(report.parts))
+    empty = self.look(walls())
+    self.assertEqual((empty.parts, empty.overview("a.ifc")), ([], empty.words("a.ifc")))
+
+  def test_a_long_list_of_elements_has_some_of_each_class(self):
+    many = [("IfcPipeSegment", f"P{n:03d}", (n, 0, 0), (n + 1, 0.1, 0.1)) for n in range(200)] + [("IfcBeam", "B", (0, 0, 3), (12.3456, 0.3, 3.5))]
+    lines = bim.boxes(many)
+    self.assertEqual((lines[0], lines[1], lines[60], lines[-1]), ("IfcBeam B: x 0 to 12.35, y 0 to 0.3, z 3 to 3.5", "IfcPipeSegment P000: x 0 to 1, y 0 to 0.1, z 0 to 0.1",
+                                                                  "IfcPipeSegment P059: x 59 to 60, y 0 to 0.1, z 0 to 0.1", "and 140 more IfcPipeSegment"))
+    self.assertEqual(bim.boxes([]), [])
 
   def test_the_whole_of_what_is_wrong_with_lists_nested_too_deep(self):
     report = self.look(NESTED)
@@ -244,7 +258,7 @@ class LookTest(unittest.TestCase):
     with mock.patch("solids.meet", side_effect=MemoryError):
       self.assertEqual(bim.overlaps(model, shapes, time.monotonic() + 20), ([], [], False))
     bim.build(model, {}, 0.0, lambda **found: said.append(found))
-    self.assertEqual(said[-2], {"about": "0 of 2 elements with a body have a shape; there was no time to build the others", "cut": 1})
+    self.assertEqual(said[-2], {"about": "0 of 2 elements with a body have a shape; there was no time to build the others", "cut": 1, "count": 0})
 
   def test_a_file_that_is_no_model(self):
     report = self.look("hello")
@@ -314,6 +328,9 @@ def model_file(text):
 @needs_library
 class AgentTest(RunTest):
 
+  CHECK = staticmethod(lambda body: gateway(body, {"tool_calls": [{"id": "c0", "type": "function", "function": {
+      "name": "check_deliverables", "arguments": "{}"}}]}, finish="tool_calls"))
+
   def reports(self):
     """The reports that came with the results of commands, in order."""
     last = self.model.bodies[-1]["messages"]
@@ -355,6 +372,24 @@ class AgentTest(RunTest):
         if sent:
           self.assertIn("solids run into each other: 1 pair of IfcWall: A and B by 200 mm", self.notes()[0])
 
+  def test_the_second_reader_gets_the_elements_in_place_of_the_lines(self):
+    asked, says = [], "IfcWall A: x 0 to 1, y 0 to 0.2, z 0 to 3"
+
+    def aside(body):
+      asked.append(body["messages"][-1]["content"])
+      return gateway(body, {"content": json.dumps({"points": [{"file": "output/model.ifc", "says": says, "source": "the task", "needs": "Build the model of the two walls and save it as", "verdict": "wrong",
+                                                              "problem": "Wall A is 3 m high.", "fix": "Make it 4 m."}], "rules": []})})
+    self.play(READ, model_file(APART), "The model is saved.", ["true"], "It is right as it is.", task=TASK, SECOND_READER=True, aside=aside)
+    [prompt] = asked
+    self.assertIn(says, prompt)
+    self.assertNotIn("IFCWALL", prompt)
+    told = [m["content"] for m in self.model.bodies[-1]["messages"] if m["role"] == "user"][1:]
+    self.assertIn("Wall A is 3 m high.", "\n".join(told), "its quote is looked up in the report")
+    asked.clear()
+    self.play(READ, model_file(APART), self.CHECK, model_file("no model at all"), "The model is saved.", ["true"], "It is right as it is.",
+              task=TASK, SECOND_READER=True, aside=aside)
+    self.assertNotIn("each with the box it fills", asked[0], "not what was found in the version before")
+
   def test_a_file_cut_off_is_told_at_once(self):
     self.play(READ, model_file(APART[:len(APART) // 2]), model_file("no model"), model_file(APART), "The model is saved.", task=TASK)
     cut, none, right = self.reports()
@@ -363,9 +398,7 @@ class AgentTest(RunTest):
     self.assertNotIn("Not right in it", right)
 
   def test_check_deliverables_says_it_too(self):
-    ask = lambda body: gateway(body, {"tool_calls": [{"id": "c0", "type": "function", "function": {
-        "name": "check_deliverables", "arguments": "{}"}}]}, finish="tool_calls")
-    self.play(READ, model_file(NESTED), ask, "The model is saved.", task=TASK)
+    self.play(READ, model_file(NESTED), self.CHECK, "The model is saved.", task=TASK)
     [said] = {m["content"] for m in self.model.bodies[-1]["messages"] if m["role"] == "tool" and m["content"].startswith("CHECK:")}
     self.assertIn("no shape can be built for 2 of 2 elements", said)
 

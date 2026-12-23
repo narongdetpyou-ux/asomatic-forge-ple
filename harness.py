@@ -22,20 +22,22 @@ calling a tool. That answer becomes the final message. Calls go to the Chat
 Completions API, or to the Responses API for OpenAI's GPT-6 models
 (`RESPONSES_MODELS`).
 
-Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
-`COMPACT_AT_TOKENS` (default `60000`), `INPUT_POLICY` (default `compact`),
-`OPENING_PACK` (default `60000`), `TOKENS_CAP` (default `100000000`),
-`VIEW_IMAGES` (default `1`, for gpt-oss `0`) and `REASONING_EFFORT` (default
-`medium`).
+Optional environment variables: `TIME_CAP_SEC` (default `1200`, for Claude `18000`),
+`REASONING_EFFORT` (default `medium`, for Claude `high`), `MAX_OUTPUT_TOKENS` (default
+`32000`, for Claude `64000`), `COMPACT_AT_TOKENS` (default `100000`, for Claude `160000`),
+`INPUT_POLICY` (default `compact`), `OPENING_PACK` (default `60000`), `TOKENS_CAP` (default
+`100000000`) and `VIEW_IMAGES` (default `1`, for gpt-oss `0`).
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
@@ -51,19 +53,28 @@ import openai
 import bim
 import evidence
 import forge
+import guards
+import owncheck
 import pictures
+import reader
 import taskbridge
 import text_tools
 
 MODEL = os.environ.get("MODEL_NAME", "")
+# The dev runs take place on Gemini, with 20 minutes a task. The second stage runs on
+# Claude and allows a task six hours: there the harness takes five of them, reasons
+# more, and waits longer for a provider that is overloaded. All of that is chosen by
+# the model, so that one version of these files serves both.
+CLAUDE = "claude" in MODEL.lower()
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
 # overrides it.
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 # Set explicitly: the gateway's default is the model's highest level, which costs
 # the most. The fresh-context reviewer uses REVIEW_EFFORT (quick level: REVIEW_QUICK_EFFORT).
-EFFORT = os.environ.get("REASONING_EFFORT") or "medium"
+EFFORT = os.environ.get("REASONING_EFFORT") or ("high" if CLAUDE else "medium")
 REVIEW_EFFORT = os.environ.get("REVIEW_EFFORT") or "high"
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS") or (64_000 if CLAUDE else 32_000))  # of one answer, the reasoning included
 # The quick review's reviewer call: a lower level, since "high" timed out (95 s).
 REVIEW_QUICK_EFFORT = os.environ.get("REVIEW_QUICK_EFFORT") or "medium"
 # The review after an early answer (designs/reviewer_plan_v3.md, quick level).
@@ -75,7 +86,10 @@ REVIEW_CAP_MIN, REVIEW_CAP_MAX = 60.0, 120.0  # the reviewer gets 0.08T within t
 REVIEW_FIX_MIN_SEC = 120.0  # the least time a fix round needs after the review
 REVIEW_CALL_MIN_SEC = 10.0  # the least time worth a reviewer call
 PUT_BACK_SEC = 15.0  # kept at the end for putting back a file a fix round broke
-REVIEW_FIX_REQUESTS = 40  # model requests in a fix round before it must answer
+REVIEW_FIX_REQUESTS = 120 if CLAUDE else 40  # model requests in a fix round before it must answer
+# Fix rounds in a run (EVIDENCE_MODE=repair). The first has all open points; a further
+# one would follow only while the agent's own check counts fewer misses after each.
+FIX_ROUNDS = 1
 REVIEW_MAJORS = 8  # major findings sent back, at most
 REVIEW_TOKENS = 24000
 ENGINEERING_PROMPT = (os.environ.get("ENGINEERING_PROMPT") or "1") != "0"
@@ -85,6 +99,22 @@ ENGINEERING_PROMPT = (os.environ.get("ENGINEERING_PROMPT") or "1") != "0"
 # and the money guard (BudgetStop) does not depend on them.
 EVIDENCE_MODE = (os.environ.get("EVIDENCE_MODE") or "repair").strip().lower()
 EVIDENCE_LOOK_SEC = 45.0  # the most time one comparison may take
+# Each new version of a file is checked by code at once, and what is new goes out with
+# the result of the command that made it. In the 17 live runs of 23 Dec 2026 the first
+# file came after 58% of the money, and the check at the end changed a file in one.
+VERSION_SEC, VERSION_SHARE = 20.0, 0.05  # the most time one such check may take, and all of them of the run
+# the agent's own check of its files (owncheck.py): the time that one run of it gets, at least, as a
+# share of the task's time, and at most; and what all of them may take of the task's time
+OWN_SEC, OWN_SHARE = (60.0, 0.01, 300.0), 0.08
+# The second reader (reader.py): one model call in a fresh context that holds the saved
+# files against the project's documents, at the first answer or from READER_AT of the
+# run on. The live runs lost most where a PASS in a record was believed and where a
+# package broke its own rules, which no check by code can see. "0" switches it off.
+SECOND_READER = (os.environ.get("SECOND_READER") or "1") != "0"
+READER_AT, READER_UNTIL = 0.65, 0.80
+READER_SEC = (60.0, 0.12, 1200.0)  # the call's time: at least, as a share of the run, at most
+READER_EFFORT = os.environ.get("READER_EFFORT") or EFFORT
+READER_TOKENS = 48_000 if CLAUDE else 24_000  # of its answer with the reasoning; half of it once half of the money is gone
 EVIDENCE_SOURCES = 200  # project files read for it, at most
 # In "repair" a run that hands in its work without having opened the project's
 # files gets their text instead, and works on (reading_note).
@@ -98,9 +128,8 @@ SOURCE_LIMITS = "60000,3000000,120000"  # characters taken out of one project fi
 OPENING_PACK = int(os.environ.get("OPENING_PACK") or READ_PACK)
 OPENING_SEC = 30.0  # the most time for taking the text out
 # Our own cap on a task's time, within the evaluator's agent_timeout_sec, and
-# the longest one command may block. 20 minutes are for the dev runs; the commit
-# that is submitted gets the time of the second stage.
-TIME_CAP_SEC = int(os.environ.get("TIME_CAP_SEC", "1200"))
+# the longest one command may block.
+TIME_CAP_SEC = int(os.environ.get("TIME_CAP_SEC") or (18_000 if CLAUDE else 1_200))
 PAUSE_MAX_SEC = int(os.environ.get("PAUSE_MAX_SEC", "600"))
 # One JSON line per event in the harness's own log, which tools/trace_metrics.py
 # reads; TRACE=0 leaves them out. The files of a run say which settings it had.
@@ -158,8 +187,13 @@ RESPONSES_ONLY = re.compile(
 )
 # Claude reuses a cached prompt prefix only where a request marks one
 # (marked()); other models cache on their own.
-CACHE_MARK = "claude" in MODEL.lower()
-COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "60000"))
+CACHE_MARK = CLAUDE
+# 60,000 until 23 Dec 2026. In the 17 live runs of that day the documents then left the
+# conversation in the middle of the work, and what was written after that held
+# quotations and names that stand in none of them; the notes and what they broke of
+# the cache took 15% of the money. Claude reads what it has cached for a twentieth
+# of the price, and loses its earlier reasoning with every cut.
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS") or (160_000 if CACHE_MARK else 100_000))
 # When old tool results leave the conversation. Whatever a provider has cached of it
 # is lost from there on, and the next call pays the full price for the rest, about
 # ten times the cached one. In a run of 19 Dec 2026, 11 of 94 calls did so to be rid
@@ -175,7 +209,7 @@ NOTES_AT = 1.5  # times the limit: from there notes replace the older turns when
 CUT_UNTIL = 0.75
 NOTES_LEAST = 800  # characters: a shorter text beside a tool call is no note, only its announcement
 NOTES_AGAIN = 1.25  # times the prompt: after a call for notes that gave none, the next one waits until then
-NOTES_SEC = 120
+NOTES_SEC = 600 if CLAUDE else 120
 NOTES_TOKENS = 16_000  # for notes that are asked for in a message of their own
 NOTES_CHARS = 150_000  # of the turns in that message
 TOOL_RESULT_CHARS = 8_000
@@ -183,8 +217,9 @@ TOOL_RESULT_CHARS = 8_000
 # until its endpoint refuses a picture. VIEW_IMAGES=0 leaves the tool out.
 VIEW_IMAGES = (os.environ.get("VIEW_IMAGES") or ("0" if "gpt-oss" in MODEL.lower() else "1")) != "0"
 PICTURES_TURN = 8  # pictures after one answer's calls
-PICTURES_KEPT, PICTURE_BYTES = 40, 12 << 20  # in the conversation, before its older half leaves
-PICTURE_TOKENS = 1_500  # about what one takes of the prompt
+PICTURES_KEPT = 40  # in the conversation, before its older half leaves
+PICTURE_BYTES = (18 if CLAUDE else 12) << 20  # the same for all of them together; Google Cloud takes 30 MB in one request to Claude
+PICTURE_TOKENS = 4_000 if CLAUDE else 1_500  # about what one takes of the prompt
 PICTURE_FILE = 64 << 20  # the largest file that is fetched to show a picture from it
 MODELS_SHARE = 0.05  # of the run: the time for opening building models (bim.py) after the agent's commands
 # MCP tools are offered as functions up to this many characters of JSON in all
@@ -199,25 +234,34 @@ KEEP_RECENT_RESULTS = 12
 GRACE_SEC = 90
 LATE_TOOLS_SEC = 30
 TEXT_DIR = forge.FORGE_DIR + "/text"  # the text of the project's documents, for the agent to read
-# D2: a second reminder at 0.315T; backup writers at 0.33T (W1) and 0.50T (W2),
-# each within WRITER_SHARE of T, only when that is 40 s or more. In a dev run of
-# 22 Dec 2026 the only draft was cut off at 12,000 tokens, after 60 s.
-REMIND2_AT, W1_AT, W2_AT = 0.315, 0.33, 0.50
+# D2: a reminder at DRAFT_BY, a second one at REMIND2_AT. When the model passes them over,
+# its own next call has to write the files, and after that its answer itself is taken as
+# the files (WRITE_NOW, WRITE_BLOCKS). Until 23 Dec 2026 a writer in the background drafted
+# them instead. It saw the task, the ledger and the last results, 1,900 to 6,700 tokens
+# where the conversation held about 90,000: in one of 17 live runs such a draft, with
+# made-up amounts, was what was handed in.
+REMIND2_AT = 0.315
 ASK_AGAIN = 0.10  # of the run: between two demands for a deliverable that does not exist
-WRITER_SHARE, WRITER_MIN_SEC, WRITER_MAX_SEC, WRITER_TOKENS = 0.075, 40, 300, 16_000
-WRITER_SYSTEM = """You write first drafts of an engineering task's deliverables from the work done so far. \
-Use only the task text, the notes and the results given; where a value is not known yet, state a clearly labelled \
-assumption. Answer only with blocks in this exact form, one per file:
+PASSED_OVER, NOT_WRITTEN = 3, 5  # model calls since the first reminder until WRITE_NOW, and until WRITE_BLOCKS
+PASSED_SHARE = 0.08  # of the run: as long at most, each, for a model whose calls take long
+BY_TEXT_MAX = 2  # answers of that kind in a run
+WRITE_NOW = ("[harness] {gone} is gone and none of the deliverables exists yet: {paths}. Do not read on: write their first version"
+             " with your next call, from what you have read and computed so far. {open} Then go on with the work and write them again.")
+WRITE_OPEN = ("Where a value is not worked out yet, write [OPEN: what it still needs] in its place, never a made-up or provisional"
+              " number.")
+WRITE_BLOCKS = """[harness] {gone} is gone and none of the deliverables exists yet. No tool can be called now: this answer itself is \
+taken as the files, and you go on with the work after it. Answer only with blocks in this exact form, one for each of these: {paths}
 === FILE: /absolute/path ===
 <the complete content>
 === END FILE ===
-For .md .txt .csv .json and other text formats give the file's exact content. For .docx and .pdf give Markdown, and \
-for .xlsx one table row per line with cells separated by |: the harness converts them. For any other format (.zip \
-.pptx .dwg ...) give instead a Python 3 script, standard library only, that writes the file at that path:
+For .md .txt .csv .json and other text formats give the file's exact content. For .docx and .pdf give Markdown, and for .xlsx \
+one table row per line with cells separated by |: the harness converts them. For any other format, or where the layout matters, \
+give a Python 3 script instead that writes the file at that path:
 === SCRIPT: /absolute/path ===
 <the script>
-=== END SCRIPT ==="""
-RETRY_WAITS = (5, 15, 30, 60, 120)
+=== END SCRIPT ===
+Take every value from what you have read and computed in this conversation. {open}"""
+RETRY_WAITS = (5, 15, 30, 60, 120) + ((300,) * 8 if CLAUDE else ())  # in seconds; on Claude 44 minutes in all
 # How answers are asked for: name, as one piece rather than a stream, with the
 # tools as text. The next form is tried when answers arrive empty (Agent.blank).
 FORMS = (("stream", False, False), ("whole", True, False), ("text", False, True), ("text, whole", True, True))
@@ -228,9 +272,41 @@ UNFINISHED_MAX = 8  # answers sent back in a run because files that the task nam
 UNFINISHED_NOTE = ("[harness] You stopped, but these files are missing or empty: {paths}. About {left} are left. Go"
                    " on with the next step now: read what you still need, then write each file. If the task does not ask for"
                    " one of them, or it cannot be made, say so in your summary. Answer without a call only when you are done.")
+# In 12 runs of a small model on 23 Dec 2026 it stopped after 27 to 185 of 1,200 seconds: papers of a title and
+# headings, tables of one row. It had written "I cannot realistically model everything in the time remaining".
+HOLLOW_MAX = 3  # answers sent back in a run because the files hold next to nothing, each after a change of the files
+HOLLOW_NOTE = ("[harness] You stopped, but most of the work is not in the files yet:\n{points}\nAbout {left} are left. Use them: work these"
+               " parts out from the documents and write them into the files, every item and every section that the task asks for. Then answer"
+               " again with your complete summary; where one of these points is right as it is, say why in it.")
+UNRUN = "{name} has not been run since it was last changed: run it the way the task says, and look at what it makes"
+PROGRAMS = (".py", ".sh", ".js", ".r", ".jl", ".m")
+# what a model says that it does next, unlike the "let me highlight" of a finished answer
+_STEPS = (r"(?:re-?|double-?\s?|cross-?\s?)?(?:check|verify|validate|run|read|write|build|calculate|compute|open|create|generate|test|examine|plot|draw(?!\s+(?:your|the reader|attention)))(?:ing)?|confirm|execute|look|see|view|inspect"
+          r"|review|analy[sz]e|investigate|explore|search|find|locate|list|extract|parse|load|get|gather|collect|pull|fetch|work|figure|determine|identify|define|design|draft|produce"
+          r"|make(?!\s+(?:it\s+|this\s+)?(?:clear|plain|explicit|an?\s+(?:note|remark)|one\s+(?:note|remark|point)))|tabulate|append|insert|attach|fill|expand|extend"
+          r"|prepare|model|implement|add(?!\s+(?:that|one|an?)\b)|update|fix|correct|adjust|refine|improve|complete|finish|finali[sz]e|save|export|package|zip|copy|set(?!\s+(?:out|forth))|start|begin|proceed|continue"
+          r"|move|go|try|use|(?:re-?)?do|take|convert|compare|count|measure|map|print|install|think|plan|assemble|compile|edit|modify|revise|replace|remove|clean|put|dig|scan|render|(?:re-?)?(?:format|organi[sz]e|arrange|structure)"
+          r"|combine|merge|reconcile|trace|evaluate|size|select|choose|pick|apply|address|handle|resolve|solve|perform|conduct|ensure|iterate|optimi[sz]e|simulate|study")
+# what waits for somebody else, "once you confirm" or "if required.", and not "once the numbers are in" or "let me check if the supply is enough"
+_IF = r"(?<!check )(?<!see )(?<!verify )(?<!determine )(?<!test )(?<!confirm )(?<!examine )(?<!find out )if"
+_BY_OTHERS = r"(?:confirmed|approved|provided|received|issued|available|requested|instructed|directed|authori[sz]ed|clarified|agreed|answered)"
+_WHEN_OTHERS = (r"(?:once|unless|as soon as|until|when|after|" + _IF + r")\s+(?:(?:the\s+|your\s+|an?\s+)?(?:you|owner|client|reviewer|contractor|architect|engineer|authority|utility|vendor"
+                r"|supplier|manufacturer|surveyor|lab(?:oratory)?|others?|someone)\b|(?:we|I)\s+(?:receive|hear|get\s+(?:your|the\s+\w+['\u2019]s))\b|" + _BY_OTHERS + r"\b"
+                r"|[^\n.]{0,80}?\b(?:(?:is|are|was|were|be|been|gets?)\s+(?:\w+\s+)?" + _BY_OTHERS + r"|arrives?|arrived|responds?|responded|approval|confirmation|authori[sz]ation"
+                r"|clarification|objections?|instructions?)\b)"
+                r"|" + _IF + r"\s+(?:no\b|(?:needed|required|requested|necessary|desired)\b(?=\s*(?:[.,;:)]|\Z)))")
+# an answer that ends with what its writer does next: "I am now proceeding with the analysis.", "Next, I'll check the loads:"
+GOES_ON = re.compile(r"(?:\A|\n|(?<=[.!?:*)])\s)[\s*#>-]{0,12}(?:(?P<step>now|next|then|first)[,:]?\s+|(?:so|ok(?:ay)?|great|good|finally)[,.!]?\s+)?"
+                     r"(?:I(?:\s+am|['\u2019]m)\s+(?:now\s+|currently\s+)?(?:proceeding|moving on|continuing|starting|beginning|about to|going to)\b"
+                     r"|I(?:\s+will|['\u2019]ll)\s+(?:now|next|then|continue(?!\s+to\s+(?:assume|use|treat|regard|hold|rely|recommend|carry|monitor))|proceed|start|begin)\b|(?(step)I(?:\s+will|['\u2019]ll|\s+need to|\s+have to)\b|(?!))"
+                     r"|let(?:\s+me|\s+us|['\u2019]s)\s+(?:(?:now|next|first|then|also|just|quickly|briefly|carefully|start by|begin by)\s+){0,3}(?:" + _STEPS + r")\b)"
+                     r"(?=(?:(?![.!?]\s)[^\n:]){0,240}:?\Z)(?:[^\n:]{0,240}:|(?![^\n]{0,240}\b(?:" + _WHEN_OTHERS + r")))", re.I)  # what ends with ":" has its step still to come
+GOES_ON_NOTE = ("[harness] Your answer says what you do next, but it came without a tool call, and such an answer ends the run. About {left} are"
+                " left: go on now with a tool call. Answer without one only when you are done.")
+PACE = 10  # the last steps that tell how many more the time and the budget are enough for
 LAST_CALLS = ("[harness] The budget for model calls is nearly gone: only a few short answers are left, each under {limit} tokens. If a"
-              " deliverable is missing or not finished, complete it now with one command, from what you know. Otherwise answer now"
-              " with your summary of what you delivered and the key results.")
+              " deliverable is missing or not finished, complete it now with one command, from what you have worked out; say in it what is"
+              " still open. Otherwise answer now with your summary of what you delivered and the key results.")
 BLANK_NOTE = ("[harness] Your last answer arrived empty: neither text nor a tool call came through. If it was a tool call,"
               " make it again. If the task is done, answer with your summary of the deliverables.")
 BLANK_LONG_NOTE = ("[harness] Your last answer reached the output limit while you were still thinking, so nothing came"
@@ -253,6 +329,10 @@ calculation.
 OPENING_NOTE = """[harness] The text of the project's documents, so that you need not open them one by one. A script took it out: \
 pictures, drawings and layout are not in it, so open a file itself where these matter. All of the text can be read in {folder} \
 too, with cat or grep -n. A long document is printed only in part."""
+FEWER_NOTE = """[harness] {script} counted {before} in the saved files before this round, and {now} now{other}. Still open: {shown}
+Go on with these in the same way: work each out from its own inputs, correct the script that writes the files and run it, and leave \
+alone what already passes. About {left} are left. Answer again with your summary when no miss is left; where one cannot be met, say \
+which and why, in the file and in your summary."""
 UNCHANGED_NOTE = """[harness] Not accepted yet: the saved files say exactly what they said when these points were sent, so no \
 correction that your answer names is in them. Still open:
 {points}
@@ -332,7 +412,7 @@ client = openai.AsyncOpenAI(
     base_url=os.environ.get("MODEL_BASE_URL"),
     api_key=os.environ.get("MODEL_API_KEY") or "none",
     max_retries=0,
-    timeout=900,
+    timeout=1750 if CLAUDE else 900,  # the gateway may send nothing while Claude thinks, and gives up after 1800
 )
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
@@ -350,6 +430,8 @@ container, so they are real files of that format.
 - You have about {minutes} minutes in total and a limited budget for model calls; what is left of them is shown after \
 the results of your tools. Each answer of yours sends the whole conversation again, and that is what costs most: put \
 all calls that do not depend on each other into one answer, for example to read several files or look at several pictures.
+- Nobody answers questions or approves a step during the run. Where something is unclear, take the reading that the \
+documents support best, state it in the deliverable, and go on.
 
 Work like a licensed engineer, in phases: Scope (list every deliverable, its path and format, and the hard \
 requirements) -> Gather (read the inputs once) -> Basis (codes, criteria, assumptions) -> Compute (scripts in \
@@ -357,14 +439,15 @@ calc/ that write their results to JSON; numbers in deliverables come from those 
 - Build each non-text deliverable (docx, xlsx, pdf, pptx, zip, CAD, ...) with a script, such as \
 calc/build_report.py, and register its command as the deliverable's build in ledger_update: if the file is missing \
 or broken at the deadline, the harness reruns that command.
-- Keep the ledger current with ledger_update: register deliverables and requirements first, record a one-line digest \
-of each input you read, key results and assumptions as facts, and the text of each text deliverable as a draft. The \
-ledger is kept when old turns are removed, and it is used to finish the task if time runs out.
+- Keep the ledger current with ledger_update: register deliverables and requirements first, then record a one-line \
+digest of each input you read, and key results and assumptions as facts. The ledger is kept when old turns are \
+removed, and it is used to finish the task if time runs out.
 - Have a real first draft of every deliverable on disk by {draft_min} minutes. check_deliverables shows which are \
 missing, empty, invalid or still contain placeholder text.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
-and the key results. That answer is graded together with your files."""
+and the key results. That answer is graded together with your files, and it ends the run: give it only when every item \
+and every section that the task asks for is worked out in them, not after a first version."""
 
 # The parts of the system message for a model that can look at pictures.
 LOOK = """
@@ -377,6 +460,9 @@ CONTAINER_TOOLS = """
 - Two more commands are in the container: apply_patch changes text files as a patch says (*** Begin Patch ...), and \
 recalc FILE.xlsx computes the formulas of a workbook, saves their values in it and lists those that give an error. A \
 workbook made with code holds no values, so run recalc on it each time you have saved it."""
+# Python modules that agents reach for: which of them there are goes into the system message as well
+MODULES = ("openpyxl", "xlsxwriter", "docx", "pptx", "reportlab", "fitz", "pypdf", "pdfplumber", "numpy", "scipy", "pandas", "matplotlib", "PIL", "ezdxf",
+           "ifcopenshell", "shapely", "networkx", "sympy", "lxml", "yaml")
 
 ENGINEERING = """
 
@@ -386,7 +472,39 @@ Engineering discipline:
 combination, demand, capacity, ratio, result.
 - Use the latest revision of each input; when documents disagree, record the conflict, the reading you took and why.
 - State the assumptions that govern a result.
-- Check each key result against a rough independent estimate (order of magnitude and sign)."""
+- Check each key result against a rough independent estimate (order of magnitude and sign).
+- One quantity has one value in all files: take it from the calculation at full precision and round only where it is \
+printed. Totals and counts come from formulas or from the script, never typed in.
+
+An honest record:
+- Never fill a gap with something made up. Write [OPEN: what it needs] where a value, a date or a result is not known \
+yet, and close it later. What the documents do not give at all, the deliverable says so.
+- Never sign, seal, approve or record a review, a test or a site visit for anybody. Leave that place blank and say who \
+has to fill it. Leave out names, licence numbers and dates that no document gives.
+- Quote only words that you have in front of you, exactly, with their document and clause.
+- A PASS, an OK or a signature in a document is a claim. Before the work rests on it, hold it against the words that \
+define it: which quantity, where, at what moment and for how long, in which state, and what it depends on then.
+
+Two short records go with the work. A program looks up each quote in the document that its line names and tells you \
+which are not there.
+- calc/inputs.csv with the columns quantity,value,unit,document,quote: a line for each value you take from a document, \
+written before you compute with it. The quote is the few exact words around the value. A value that no document gives \
+has OPEN as its value, or ASSUMED as its document.
+- calc/conditions.csv with the columns verdict,requirement,document,evidence,evidence_document,holds, when a deliverable \
+says that something passes, complies or is ready: a line for each condition of that verdict. The requirement and the \
+evidence are exact words of their documents, and holds is yes, no or OPEN. A deliverable says that something passes only \
+when every line of it says yes.
+
+A design with many items, such as a schedule, a layout or a model whose parts each have to meet requirements:
+- Look first for what the task says of how the result is judged. Where an item counts only when it meets every hard \
+requirement, one that is missed costs the item most of its worth, and one that is not on your list counts as not applied.
+- Before you size or choose anything, go through each governing document from beginning to end, with its notes, tables and \
+addenda, and list every binding requirement: document, clause, value, unit and the items it binds.
+- Write calc/check.py early. It opens the saved deliverables, not the data they were made from, holds every item against \
+every requirement by the documents' own method, prints a line for each miss (item, requirement, value, limit) and ends with \
+MISSES <number>, and TOTAL <value> where the task wants something as low as possible. It is run for you whenever the files \
+change, and you see what it prints.
+- First bring the misses to zero. Then lower the total, and keep a change only while the misses stay at zero."""
 
 REVIEW_SYSTEM = """You are an independent senior engineer reviewing another engineer's deliverables before \
 they are issued. You see the task, the text extracted from each deliverable, the engineer's summary and the names \
@@ -556,6 +674,7 @@ S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 C = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
+M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 
 
 def clip(text, cap):
@@ -584,8 +703,16 @@ def media(z):
     return "[the file holds %d images and %d charts; their content is not extracted]" % (images, charts)
 
 
-def para(p):
-    t = "".join(x.text or "" for x in p.iter(W + "t"))
+def para(p, line="\n"):
+    t = ""
+    for x in p.iter():
+        if x.tag in (W + "t", M + "t"):
+            t += x.text or ""
+        elif x.tag == W + "tab" and not x.attrib:  # with attributes it sets a tab stop
+            t += " "
+        elif x.tag in (W + "br", W + "cr"):
+            t += line
+    t = t.strip()
     marks = ""
     for r in p.iter(W + "r"):
         if any(e.tag in (W + "drawing", W + "pict") for e in r):
@@ -609,7 +736,7 @@ def blocks(parent, out, size):
         if child.tag == W + "p":
             t = para(child)
         elif child.tag == W + "tbl":
-            t = "\n".join("| " + " | ".join(" ".join(para(p) for p in tc.iter(W + "p")).strip()
+            t = "\n".join("| " + " | ".join(" ".join(para(p, " ") for p in tc.iter(W + "p")).strip()
                                             for tc in tr.findall(W + "tc")) + " |"
                           for tr in child.findall(W + "tr"))
         else:
@@ -646,7 +773,7 @@ def docx_text(data):
         if not m:
             continue
         try:
-            t = " / ".join(x for x in (para(p) for p in ET.fromstring(part(z, n)).iter(W + "p")) if x.strip())
+            t = " / ".join(x for x in (para(p, " ") for p in ET.fromstring(part(z, n)).iter(W + "p")) if x.strip())
         except (ET.ParseError, ValueError):
             continue
         if t:
@@ -938,7 +1065,9 @@ to run it.
 
 SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
 continue without them: what the task requires, what you found in the files, every file you created or changed (with \
-its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+its path and state), the numbers and decisions so far, and what remains to do. Be specific. Copy names, numbers with their \
+units, dates and clauses exactly, each with its document: whatever is not in the notes has to be read again before it is \
+used or quoted."""
 NOTES_PROMPT = """Below is the log of your work on a task: the task, what you wrote, your tool calls and their outputs. \
 Long parts are shortened.
 
@@ -1027,7 +1156,7 @@ VIEW_TOOL = tool(
     "view_image",
     "Look at a picture file (PNG, JPEG, TIFF, ...: a drawing, a scan, a photo, a"
     " chart), at one page of a PDF, or at a picture inside a .docx, .xlsx or .pptx."
-    " It comes right after the results of your calls, scaled to about 1900 pixels."
+    f" It comes right after the results of your calls, scaled down to {pictures.LONG} pixels where its long side is longer."
     " For small text, dimensions or counting symbols, view one region at a time.",
     ["path"],
     path={"type": "string"},
@@ -1052,7 +1181,8 @@ FORGE_TOOLS = [
         "ledger_update",
         "Record task state that must survive: deliverables (path and what),"
         " requirements, facts (key results and assumptions), read (input path"
-        " and a one-line digest), drafts (deliverable path and its full text).",
+        " and a one-line digest), drafts (path and full text of a text deliverable"
+        " that cannot be written to its file yet).",
         [],
         deliverables={
             "type": "array",
@@ -1812,7 +1942,7 @@ class Agent:
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
     # when the context window has less room beside the prompt.
-    self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+    self.output_ceiling = MAX_OUTPUT_TOKENS
     self.context_window: int | None = None  # learned from a context-full error
     self.max_output = self.output_ceiling  # the limit the last call asked for
     self.output_once: int | None = None  # a lower limit for the next call alone
@@ -1836,6 +1966,12 @@ class Agent:
     self.pending_user: list[str] = []
     self.harness_notes: list[str] = []
     self.models_told: dict[str, str] = {}  # what the agent heard last about a building model
+    self.changed: set[str] = set()  # deliverables that were made or changed since the last check of versions
+    self.versions_sec = 0.0  # what those checks took
+    self.own = owncheck.OwnCheck()  # the agent's own check of its files
+    self.own_sec = 0.0  # what running it took
+    self.records_at: dict[str, tuple[str, str]] = {}  # a record of the agent -> (its path, its version) when it was read
+    self.read_at = ""  # when the second reader read the files: "run" or "answer"
     self.models_sec = 0.0  # that opening them took
     self.reminder_at: int | None = None
     self.user_msgs_ok = True
@@ -1847,10 +1983,15 @@ class Agent:
     self.review_sigs: dict[str, str | None] = {}
     self.before: dict[str, str] | None = None  # what the deliverables said when the fix round began
     self.told_unchanged = False
+    self.missed: int | None = None  # misses that the agent's own check counted when the fix round began
+    self.missed_by = 0  # which version of the check that was
     self.fix_requests: int | None = None  # model requests since the review message
     self.self_checked = False
     self.prefix: dict[str, str] = {}  # deliverable -> its copy from before a fix round
-    self.writer_task: asyncio.Future | None = None
+    self.passed = 0  # model calls since the first reminder without a file
+    self.write_now = False  # WRITE_NOW went out
+    self.by_text = False  # the next answer is taken as the files (WRITE_BLOCKS)
+    self.by_texts = 0  # how many were asked for
     self.evidence: evidence.Evidence | None = None  # None when off, or when it failed at the start
     self.texts: dict[str, tuple[str, str]] = {}  # file -> (version, the text a script extracted)
     self.at_start: set[str] = set()  # the project's own files
@@ -1867,11 +2008,12 @@ class Agent:
     self.stops = 0  # answers sent back because files were not there
     self.idle_stops = 0  # those in a row without a call in between
     self.stop_text = ""  # the answer sent back last
+    self.hollows = 0  # answers sent back because the files held next to nothing
+    self.hollow_files: dict[str, str] = {}  # what the files said at the last of them
+    self.ran: dict[str, str | None] = {}  # deliverables that are programs: their version when a command ran them last
+    self.pace: collections.deque[tuple[float, float]] = collections.deque(maxlen=PACE + 1)  # time and share of the budget at each of the last steps
     self.reads = 0  # messages with the text of project files that were never opened
     self.read_sigs: dict[str, str] = {}  # the saved files at the first of them
-    self.busy = 0  # the agent's commands in flight; a writer waits for none
-    self.idle = asyncio.Event()
-    self.idle.set()
     # after a reply that ended in the grace time, its tools may run until this
     self.tools_until: float | None = None
 
@@ -1929,8 +2071,6 @@ class Agent:
     if text := await self.opening():
       self.opened = {"role": "user", "content": text}
       self.messages.append(self.opened)
-    if self.writers_on():
-      self.writer_task = asyncio.ensure_future(self.writers())
     try:
       return await self.loop()
     except (BudgetStop, openai.OpenAIError) as exc:
@@ -1940,8 +2080,6 @@ class Agent:
       return await self.finish(
           "The budget for model calls is used up." if isinstance(exc, BudgetStop)
           else "The model does not answer any more.")
-    finally:
-      self.stop_writers()
 
   async def loop(self) -> str:
     """The tool-calling loop. Returns the final answer."""
@@ -1954,6 +2092,7 @@ class Agent:
       asked, left = time.monotonic(), self.session.time_left()
       try:
         reply = await self.complete(
+            tool_choice="none" if self.by_text else "auto",
             head=head,
             reserve=None if to_grace is None else left - to_grace,
             start_reserve=None if to_cut is None else left - to_cut,
@@ -1967,6 +2106,7 @@ class Agent:
         await self.salvage(cut.reply, head)
         return await self.finish("Time is almost up.")
       self.reminder_at = None
+      by_text, self.by_text = self.by_text, False
       if self.fix_requests is not None:
         self.fix_requests += 1
         if self.fix_requests == REVIEW_FIX_REQUESTS:
@@ -1991,7 +2131,7 @@ class Agent:
         if not self.keep_reasoning:
           self.messages[-1].pop("reasoning_content", None)
       text = visible(head + reply.text)
-      if text:
+      if text and not by_text:
         self.session.final_message = text
         self.ledger.note_text(text)
       self.recent.append(not reply.calls and not visible(reply.text))
@@ -2002,17 +2142,22 @@ class Agent:
           return await self.finish("Time is almost up.", answered=bool(visible(reply.text)))
         if visible(reply.text) and reply.finish == "length":
           # cut off at the output limit: ask for the rest
-          head += reply.text
+          head, self.by_text = head + reply.text, by_text
           self.messages.append({
               "role": "user",
               "content": (
                   f"Your reply was cut off at the {self.max_output}-token"
-                  " output limit. Continue where it stopped, and put long"
-                  " content in files with write_file rather than in a reply."
+                  " output limit. Continue where it stopped"
+                  + (", with nothing before it." if by_text else
+                     ", and put long content in files with write_file rather than in a reply.")
               ),
           })
           continue
         empty = self.recent[-1]
+        if by_text and not empty:
+          head = ""
+          self.messages.append({"role": "user", "content": await self.take_blocks(text)})
+          continue
         note = await (self.blank(reply) if empty else self.unfinished(text))
         if note:
           head = head if empty else ""
@@ -2028,6 +2173,7 @@ class Agent:
                                    answered=bool(self.session.final_message) and not self.review_answer)
         return await self.finish("The model answered.", answered=True)
       head, self.idle_stops = "", 0
+      self.pace.append((time.monotonic(), self.spent))
       # only calls written as text come with nothing seen in between; others are the model's to run side by side
       batch = text_tools.Batch(self.unread_files, wait=not self.waited) if FORMS[self.form][2] else None
       for call, args in zip(reply.calls.values(), arguments):
@@ -2065,6 +2211,9 @@ class Agent:
         return await self.finish("Time is almost up.")
       if self.session.time_left() is not None:
         self.messages[-1]["content"] += f"\n[{self.what_is_left()} left]"
+      await self.check_version()
+      await self.own_check()
+      await self.read_midway()
       gate = await self.gates()
       if gate:
         self.messages[-1]["content"] += "\n" + gate
@@ -2101,14 +2250,13 @@ class Agent:
     return BLANK_TEXT_NOTE if FORMS[self.form][2] else BLANK_NOTE
 
   async def unfinished(self, text: str) -> str:
-    """When the model stops early while files that the task names are not there:
-    the message that sends it back to work, or "" when its answer may stand."""
-    if self.idle_stops and text not in self.stop_text:
-      # it did nothing since, so what it said before still holds as well
-      text += "" if self.stop_text in text else "\n\n" + self.stop_text
-      self.session.final_message = text
-    elif self.idle_stops:
-      self.session.final_message = self.stop_text
+    """When the model stops early while files that the task names are not there, or
+    with words on what it does next: the message that sends it back to work, or ""
+    when its answer may stand."""
+    goes_on, before = GOES_ON.search(text.rstrip()), self.stop_text
+    both = lambda new: before if new in before else new if before in new else f"{new}\n\n{before}"
+    if self.idle_stops:  # it did nothing since, so what it said before still holds as well
+      self.session.final_message = both(text)
     left = self.plan_left()
     if (self.stops >= UNFINISHED_MAX or self.idle_stops >= 2 or self.budget_stop or not self.ledger.deliverables
         or left is not None and left < REVIEW_FIX_MIN_SEC + self.margin()):
@@ -2119,11 +2267,35 @@ class Agent:
     if guessed:  # a name without its folder: it may be saved elsewhere, rightly
       there = await self.named(guessed)
       gone = [p for p in gone if p not in guessed or posixpath.basename(p) not in there]
-    if not gone:
+    if not gone and not goes_on:
       return ""
-    self.stops, self.idle_stops, self.stop_text = self.stops + 1, self.idle_stops + 1, self.session.final_message or ""
-    trace("unfinished", n=self.stops, idle=self.idle_stops, paths=gone)
-    return UNFINISHED_NOTE.format(paths=", ".join(gone), left=self.what_is_left())
+    said = text if gone else text[:goes_on.start()].rstrip()  # not the words on a step that it then takes
+    self.stops, self.idle_stops, self.stop_text = self.stops + 1, self.idle_stops + 1, both(said) if self.idle_stops else said
+    trace("unfinished", n=self.stops, idle=self.idle_stops, paths=gone, goes_on=bool(goes_on))
+    return UNFINISHED_NOTE.format(paths=", ".join(gone), left=self.what_is_left()) if gone else GOES_ON_NOTE.format(left=self.what_is_left())
+
+  def hollow(self) -> str:
+    """The message for a model that stops with files that are as good as missing: papers
+    of headings, tables of one row, a program that nobody ran. "" when there are none,
+    or when no file has changed since the last such message."""
+    points = self.evidence.hollow() + [UNRUN.format(name=posixpath.basename(p)) for p, d in self.ledger.deliverables.items()
+                                       if self.ledger.stat_ok and p.lower().endswith(PROGRAMS) and d.sig and self.ran.get(p) != d.sig]
+    files = self.contents()
+    if not points or self.hollows >= HOLLOW_MAX or self.hollows and files == self.hollow_files:
+      return ""
+    self.hollows, self.hollow_files = self.hollows + 1, files
+    trace("hollow", n=self.hollows, points=[clipped(p, 200) for p in points])
+    return HOLLOW_NOTE.format(points="\n".join(f"- {p}" for p in points[:8]), left=self.what_is_left())
+
+  def note_run(self, command: str, sigs: dict[str, Any]) -> None:
+    """Notes which of the deliverables that are programs a command ran, and in which version."""
+    for path in self.ledger.deliverables:
+      name, stem = re.escape(posixpath.basename(path)), re.escape(posixpath.splitext(posixpath.basename(path))[0])
+      if path.lower().endswith(PROGRAMS) and re.search(
+          rf"(?m)\b(?:python[\d.]*|pytest|bash|sh|source|node|Rscript|octave|julia)(?=\s)(?!\s+-m\s+py_compile)[^\n;|&]{{0,300}}?(?<![\w.-]){name}(?![\w.-])"
+          rf"|\bpython[\d.]*\s[^\n;|&]{{0,99}}?-m\s+(?:\w+\.)*{stem}\b|(?:^[ \t]*|\bpython[\d.]*\s[^\n;|&]{{0,99}}?-c\s+[\"'](?:[^\n\"']{{0,300}}?[;\s])??)(?:from\s+(?:\w+\.)*{stem}\s+import|import\s[^\n#]{{0,300}}?\b{stem}\b|from\s+[\w.]+\s+import\s[^\n#]{{0,300}}?\b{stem}\b)"
+          rf"|\brun_path\([^\n)]{{0,300}}?{name}|(?:^|[;&|(])[ \t]*[\w.${{}}~/-]*/{name}(?![\w.-])", command):
+        self.ran[path] = sigs.get(path)
 
   async def in_order(self, at: str) -> bool:
     """Whether there are registered deliverables and none has a problem."""
@@ -2154,6 +2326,8 @@ class Agent:
       if path in self.ledger.deliverables and not (problems and problems[0].startswith("unreadable")):
         self.ledger.deliverables[path].state = (
             "missing" if problems[:1] == ["missing"] else "broken" if forge.broken(problems) else "ok")
+        if not problems and forge.unrevised(self.ledger.deliverables[path]):
+          problems.append(forge.UNREVISED)
     trace("deliverables", at=at, declared=len(report),
           items=[["present" if not v else ("missing" if v[0] == "missing" else "problem"),
                   p, "; ".join(v) or "ok"] for p, v in report.items()])
@@ -2165,10 +2339,19 @@ class Agent:
     only where the task speaks of that. After `until` no model is opened, but
     what is known of one counts."""
     for path, problems in report.items():
-      if not path.lower().endswith(bim.TYPES) or forge.broken(problems) or problems and problems[0].startswith("unreadable"):
+      if not path.lower().endswith(bim.TYPES):
+        continue
+      if self.evidence is not None:
+        self.evidence.reports.pop(path, None)
+        self.evidence.stubs.pop(path, None)
+      if forge.broken(problems) or problems and problems[0].startswith("unreadable"):
         continue
       try:
         found = await bim.look(await self.session.read_file(path), until - time.monotonic())
+        if self.evidence is not None:
+          self.evidence.reports[path] = found.overview(posixpath.basename(path))
+          if said := found.stub():
+            self.evidence.stubs[path] = said
       except Exception as exc:  # pylint: disable=broad-except
         forge.stop_if_cancelled(self.session, exc)
         continue
@@ -2237,20 +2420,26 @@ class Agent:
         self.pending_user.append(
             f"[harness] {round(100 * used)}% of {self.faster()} is gone and these deliverables still do not exist: "
             + (", ".join(missing) or "none registered") + ". A file that does not exist scores nothing. Stop reading and"
-            " write each one with your next calls, complete in form and with the best values you have, then improve it"
-            " with what is left.")
+            f" write each one with your next calls, with every part it has to have. {WRITE_OPEN} Then finish them with what is left.")
     if used >= REVIEW_AT and "review" not in self.gates_passed:
       self.gates_passed.add("review")
       set_phase(self.ledger, "check")
       if not self.review_rounds:  # a review round brings its own instructions
-        note.append("[harness] CHECK phase: run check_deliverables, recompute the key"
-                    " numbers from calc/ and compare them with each deliverable.")
+        note.append("[harness] CHECK phase: " + (f"bring the misses of {owncheck.SCRIPT} to zero first. Then run" if self.own.there else "run")
+                    + " check_deliverables, recompute the key numbers from calc/ and compare them with each deliverable.")
     if used >= FIX_UNTIL and "issue" not in self.gates_passed:
       self.gates_passed.add("issue")
       set_phase(self.ledger, "issue")
-      note.append("[harness] ISSUE phase: stop new work. Make sure every deliverable"
-                  " is complete and saved, update the ledger facts, then answer"
-                  " with your summary.")
+      open_ = self.evidence.standing_points() if self.repairs() else []
+      open_ += [f"{p} is still the draft that the harness made from your text" for p, d in self.ledger.deliverables.items() if forge.unrevised(d)]
+      note.append("[harness] ISSUE phase: stop new work. " + (
+          "These points are still open in the saved files. Settle them now with one or two commands, or say in the file what is open:\n"
+          + "\n".join(f"- {p}" for p in open_) + "\nThen make" if open_ else "Make") + " sure every deliverable"
+          " is complete and saved, update the ledger facts, then answer"
+          " with your summary.")
+      if open_:
+        trace("issue", points=len(open_), text=clipped("\n".join(open_), 1200))
+    await self.press(used)
     return "\n".join(note)
 
   def remind(self, which: str) -> None:
@@ -2270,8 +2459,71 @@ class Agent:
         f"[harness] {round(100 * self.used())}% of {self.faster()} is gone and you have not written any deliverable"
         " yet. Write a first draft of each one now, even if incomplete, then improve it:\n"
         + ("\n".join(lines) or "- register every deliverable with ledger_update, then write each one")
-        + "\nIf you do not write them, the harness will draft them from your own notes.")
+        + f"\n{WRITE_OPEN}")
     trace("nudge", which=which, paths=list(self.ledger.deliverables))
+
+  async def press(self, used: float) -> None:
+    """When the model goes on without a file after the first reminder: asks for the
+    files with its next call, and in the end as the text of its answer."""
+    if ("draft" not in self.gates_passed or "last" in self.gates_passed or not self.ledger.deliverables
+        or any(d.model_t is not None or d.seen is not None for d in self.ledger.deliverables.values())):
+      return
+    self.passed += 1
+    calls, share = self.passed - 1, used - self.first_remind  # the reminder itself goes out with this call's results
+    text = calls >= NOT_WRITTEN * (1 + self.by_texts) or share >= 2 * PASSED_SHARE * (1 + self.by_texts)
+    if not text and (self.write_now or calls < PASSED_OVER and share < PASSED_SHARE) or text and self.by_texts >= BY_TEXT_MAX:
+      return
+    guessed = [p for p, d in self.ledger.deliverables.items() if d.source in ("bare", "path")]
+    if guessed and {posixpath.basename(p) for p in guessed} & await self.named(guessed):
+      return  # a name without its folder: it is saved elsewhere, rightly
+    self.write_now, self.by_text = True, text
+    self.by_texts += text
+    # it goes out alone: another reminder beside it would ask for something else
+    self.pending_user = [(WRITE_BLOCKS if text else WRITE_NOW).format(
+        gone=f"{round(100 * used)}% of {self.faster()}", paths=", ".join(self.ledger.deliverables), open=WRITE_OPEN)]
+    trace("nudge", which="text" if text else "now", calls=calls)
+
+  async def take_blocks(self, text: str) -> str:
+    """Writes the files that an answer to WRITE_BLOCKS holds, never over a file that
+    is there, and returns what to tell the model."""
+    files, scripts = forge.parse_drafts(text, self.ledger)
+    written, failed, calc = [], {}, self.path("calc")
+    folders = sorted({posixpath.dirname(p) for p in files} | ({calc} if scripts else set()))
+    await forge.run(self.session, "mkdir -p " + " ".join(map(shlex.quote, folders or [calc])), 10)
+    there = {p for p in [*files, *scripts] if await forge.exists(self.session, p) is not False}
+    for path in dict.fromkeys([*files, *scripts]):
+      if path in there:
+        failed[path] = "a file is there already: it was left as it is"
+        continue
+      made = ""
+      if path in scripts:
+        script = f"{calc}/first_{re.sub(r'[^A-Za-z0-9]+', '_', posixpath.basename(path))}.py"
+        for name, args in (("write_file", {"path": script, "content": scripts[path]}), ("bash", {"command": f"python3 {shlex.quote(script)}"})):
+          made = await self.run_tool(name, args)
+          self.saw(name, args, made)
+      elif (data := forge.draft_bytes(path, files[path])) is None:
+        failed[path] = "this format needs a SCRIPT block"
+        continue
+      else:
+        try:
+          await self.session.write_file(path, data)
+          await self.after_write(path)
+        except taskbridge.TaskError as exc:
+          made = str(exc)
+      forge.stop_if_cancelled(self.session)
+      state, data, _ = await forge.look(self.session, path, self.ledger.input_hashes)
+      if state == "ok":
+        written.append(path)
+        if path in self.ledger.deliverables:
+          self.ledger.deliverables[path].first = hashlib.sha256(data or b"").hexdigest()
+      else:
+        failed[path] = f"is {state}; {clip(made, 1500)}" if made else f"is {state}"
+    trace("by_text", n=self.by_texts, chars=len(text), written=written, failed=failed)
+    return ("[harness] " + ("" if files or scripts else "There was no FILE or SCRIPT block in your answer, so nothing was written. ")
+            + ("Written from your answer: " + ", ".join(written) + ". This is a first version, and it is not finished: go on with the work now,"
+               " work out what still says OPEN, and write the files again from your results. " if written else "")
+            + "".join(f"Not written: {p}: {why}. " for p, why in failed.items())
+            + ("" if written else "Write the files with your next call.")).strip()
 
   def send_user_notes(self) -> None:
     """Sends reminders as their own user message, or appends them to the tool
@@ -2291,7 +2543,6 @@ class Agent:
     Without registered deliverables the model writes the summary, unless it
     has answered already. After a kit cancel nothing runs: it propagates.
     """
-    self.stop_writers()
     forge.stop_if_cancelled(self.session)
     if self.review_rounds:
       self.review_effect()
@@ -2323,11 +2574,11 @@ class Agent:
     if self.repairs() and self.evidence.fixed_format and model_text:
       return model_text  # the task fixes the answer's form: nothing is added to it
     # points of an older look may be of files that have changed since: they are not told
-    points = self.evidence.open_points() if self.repairs() and fresh else []
+    points = self.evidence.open_points(end=True) if self.repairs() and fresh else []
     points = "\n\nPoints the harness still finds open in the saved files:\n- " + "\n- ".join(points) if points else ""
     if points and self.before is not None and self.contents() == self.before:
       points += "\n" + UNCHANGED_END
-    if answered and model_text and not actions and not any(report.values()):
+    if answered and model_text and not actions and not any(report.values()) and not any(map(forge.unrevised, self.ledger.deliverables.values())):
       self.session.final_message = model_text + points
       return self.session.final_message  # the model's own answer when all is in order
     note = ("Repairs made by the agent harness at the end: " + "; ".join(actions) + ".") if actions else ""
@@ -2382,6 +2633,9 @@ class Agent:
     """Notes what a tool's output showed the model: the proof that a file was read."""
     if self.evidence is None or not isinstance(args, dict):  # arguments that could not be read are no dict
       return
+    said = str(args.get("command") or args.get("path") or "")
+    self.changed.update(name for name in guards.RECORDS if name in said)
+    self.own.saw(said, result, name)
     if name == "write_file" and str(args.get("path")).lower().endswith(evidence.SCRIPTS):  # a script may read the files that it names
       name = "bash" if str(args["path"]).lower().endswith(evidence.SHELLS) else "script"
       args, result = {"command": args.get("content")}, ""
@@ -2427,9 +2681,11 @@ class Agent:
     began = time.monotonic()
     room = lambda: seconds - (time.monotonic() - began)
     try:
+      quick = at == "version"  # what was read of the project's files is compared later
       now = await self.list_files()
       if self.repairs() and not last:
         self.take_from_folders(now)
+      await self.read_records(now)
       report = await self.checked("evidence", 0 if last else room() - 8)
       sigs = await forge.stat_paths(self.session, list(report)) or {}
       stale = [p for p in sigs if p not in self.texts or self.texts[p][0] != sigs[p]]
@@ -2439,15 +2695,17 @@ class Agent:
       files = {p: self.texts[p][1] for p in sigs}
       refs = self.evidence.sources.refs
       new = [p for p, ref in refs.items() if (p not in self.texts or self.texts[p][0] != ref.sig) and not p.lower().endswith(NO_TEXT_TYPES)]
-      if new and not last and room() > 8:
+      if new and not last and not quick and room() > 8:
         said = self.session.instruction + "\n" + "\n".join(files.values())
         new.sort(key=lambda p: (posixpath.basename(p) not in said, int(refs[p].sig.split("|")[0])))
         texts, _ = await self.extracted(new[:EVIDENCE_SOURCES], room() - 4, SOURCE_LIMITS,
                                         TEXT_DIR if self.repairs() else "")
         self.texts.update({p: (refs[p].sig, t) for p, t in texts.items() if not t.startswith("[not extracted: the text")})
-      await self.aside(self.evidence.sources.read, {p: self.texts[p][1] for p in refs if p in self.texts}, wait=max(3.0, room()))
+      if not quick:
+        await self.aside(self.evidence.sources.read, {p: self.texts[p][1] for p in refs if p in self.texts}, wait=max(3.0, room()))
       guessed = {p for p, d in self.ledger.deliverables.items() if d.source in ("bare", "path")}
-      await self.aside(self.evidence.check, files, report, self.session.final_message or "", sigs, guessed, wait=max(3.0, room()))
+      final = "" if at in ("version", "whole") else self.session.final_message or ""  # what it says between two commands is no answer
+      await self.aside(self.evidence.check, files, report, final, sigs, guessed, quick, wait=max(3.0, room()))
       told = self.evidence.summary()
     except Exception as exc:  # pylint: disable=broad-except
       forge.stop_if_cancelled(self.session, exc)
@@ -2456,6 +2714,124 @@ class Agent:
       return False
     trace("evidence", at=at, mode=EVIDENCE_MODE, dur_s=round(time.monotonic() - began, 2), **told)
     return True
+
+  async def read_records(self, now: dict[str, str]) -> None:
+    """The agent's own records of its inputs and conditions, where they changed. Its
+    calc/ may be in the project's folder rather than in the working folder."""
+    for name in guards.RECORDS:
+      path = max((p for p in now if p.endswith("/" + name) and p not in self.at_start), key=lambda p: float(now[p].split("|")[1]), default="")
+      if not path:
+        self.records_at.pop(name, None)
+        self.evidence.records.pop(name, None)
+      elif self.records_at.get(name) != (path, now[path]) and int(now[path].split("|")[0]) < 1 << 20:
+        self.evidence.records[name] = (await self.session.read_file(path)).decode("utf-8", "replace")
+        self.records_at[name] = path, now[path]
+
+  async def check_version(self) -> None:
+    """After commands that made or changed a deliverable: what code finds in it now,
+    as a note with their result. From REVIEW_AT on also what is still missing."""
+    whole = self.used() >= REVIEW_AT and any(d.model_t is not None for d in self.ledger.deliverables.values())
+    if not self.changed and not (whole and "whole" not in self.gates_passed) or not self.repairs():
+      return
+    room = self.tool_room()
+    seconds = VERSION_SEC if room is None else min(VERSION_SEC, room - REVIEW_FIX_MIN_SEC)
+    if seconds < 5 or self.total_time and self.versions_sec > VERSION_SHARE * self.total_time:
+      return
+    self.changed.clear()
+    if whole:
+      self.gates_passed.add("whole")
+    began = time.monotonic()
+    fresh = await self.look("whole" if whole else "version", seconds)
+    self.versions_sec += time.monotonic() - began
+    try:
+      note = self.evidence.news(whole) if fresh else ""
+    except Exception as exc:  # pylint: disable=broad-except
+      trace("evidence", at="news", error=f"{type(exc).__name__}: {clipped(str(exc), 300)}")
+      return
+    if note:
+      trace("news", points=note.count("\n- "), chars=len(note), text=clipped(note, 1500))
+      self.harness_notes.append(note)
+
+  async def own_check(self) -> None:
+    """Runs the check that the agent wrote for its files (owncheck.py), once one of them
+    or the script has changed. Its count goes back with the command's result."""
+    if not self.repairs():
+      return
+    self.take_own()  # the agent may have run it itself, or changed a file since
+    room, total = self.tool_room(), self.total_time or 0.0
+    if not self.own.there:
+      if (not self.own.asked and self.used() < REVIEW_AT and any(d.model_t is not None and p.lower().endswith(owncheck.TABLES) and not forge.unrevised(d)
+                                                                 for p, d in self.ledger.deliverables.items())):
+        self.own.asked = True
+        self.harness_notes.append(owncheck.ASK)
+      return
+    seconds = min(OWN_SEC[2], max(OWN_SEC[0], OWN_SEC[1] * total))
+    if room is not None:
+      seconds = min(seconds, room - REVIEW_FIX_MIN_SEC)
+    if not self.own.due or self.own.slow or seconds < 5 or total and self.own_sec > OWN_SHARE * total:
+      return
+    began, token, paths = time.monotonic(), secrets.token_hex(8), list(self.ledger.deliverables)
+    command = owncheck.command(self.session.workdir or "/", int(seconds), forge.START_MARK)
+    wrapped = forge.wrap(command, paths, token) if self.ledger.stat_ok else None
+    result = await forge.run(self.session, wrapped or f"FORGE_RUN={token} {forge.WITH_BIN} bash -c {shlex.quote(command)}", seconds + 15)
+    output, pre, post = forge.unwrap((result or {}).get("output") or "", token)
+    self.own_sec += time.monotonic() - began
+    run = owncheck.read(output, int(seconds))
+    changed = [p for p in paths if pre is not None and post is not None and pre.get(p) != post.get(p)]
+    if changed:
+      await self.recorded(paths, pre, post, f"python3 {owncheck.SCRIPT}")
+    note = self.own.take(run, ", ".join(map(posixpath.basename, changed[:4])))
+    self.take_own()
+    trace("own", dur_s=round(time.monotonic() - began, 2), there=run.there, misses=run.misses, total=run.total, failed=run.failed, text=clipped(run.text, 600),
+          changed=changed)
+    if note:
+      self.harness_notes.append(note)
+
+  def take_own(self) -> None:
+    """What the agent's own check still finds joins the points that are open."""
+    self.evidence.take_own(self.own.open())
+
+  async def read_midway(self) -> None:
+    """The second reader for a model that is still at work from READER_AT on: its
+    points come while there is time to act on them."""
+    if (not SECOND_READER or self.read_at or "reader" in self.gates_passed or not self.repairs() or not READER_AT <= self.used() < READER_UNTIL
+        or self.fix_requests is not None or not any(d.model_t is not None and not forge.unrevised(d) for d in self.ledger.deliverables.values())):
+      return
+    self.gates_passed.add("reader")
+    if await self.look("reader", self.look_room()) and await self.read_over("run"):
+      self.pending_user.append(self.evidence.reading(self.what_is_left()))
+
+  async def read_over(self, at: str) -> bool:
+    """The second reader (reader.py), once a run: a fresh model call holds the saved
+    files against the task and the project's documents. What of it stands the check
+    by code joins the findings. Returns whether there is something to tell; a failure
+    costs the points, never the run."""
+    left = self.plan_left()
+    cap = max(READER_SEC[0], min(READER_SEC[2], READER_SEC[1] * (self.total_time or math.inf)))
+    files = {p: self.evidence.reports.get(p) or self.texts[p][1] for p in self.ledger.deliverables
+             if p in self.texts and not evidence.no_text(self.texts[p][1])}  # a program's words on a building model say more than its lines
+    if (not SECOND_READER or self.read_at or self.budget_stop or self.responses or not files
+        or left is not None and left < cap + REVIEW_FIX_MIN_SEC + self.margin()):
+      return False
+    self.read_at, began, info = at, time.monotonic(), {}
+    root = (self.session.workdir or "/").rstrip("/") + "/"
+    try:
+      refs = sorted(self.evidence.sources.documents(), key=lambda ref: (not ref.cited_in, ref.unread(), -ref.score, ref.path))
+      docs = {ref.path.removeprefix(root): squeezed(self.texts[ref.path][1]) for ref in refs if ref.path in self.texts}
+      docs.update({p.removeprefix(root): "" for p in self.evidence.sources.refs if p not in self.evidence.sources.readable})
+      scarce = self.spent > 0.5
+      prompt = await asyncio.to_thread(reader.prompt, self.session.instruction, self.session.final_message if at == "answer" else "",
+                                       docs, files, reader.DOCS * 3 // 5 if scarce else reader.DOCS)
+      info = {"chars": len(prompt), "documents": len(docs), "files": len(files)}
+      text = await self.review_call(reader.SYSTEM, prompt, cap - (time.monotonic() - began), READER_EFFORT, READER_TOKENS // 2 if scarce else READER_TOKENS)
+      said = reader.read(text)
+      cut = [path for path, share in reader.shares(files).items() if share < len(files[path])]
+      info.update({"result": "its answer is not JSON", "answer": clipped(text, 300)} if said is None else self.evidence.take_reading(*said, cut))
+    except Exception as exc:  # pylint: disable=broad-except
+      forge.stop_if_cancelled(self.session, exc)
+      info["result"] = f"failed: {type(exc).__name__}: {clipped(str(exc), 300)}"
+    trace("reader", at=at, dur_s=round(time.monotonic() - began, 2), **info)
+    return bool(self.evidence.second())
 
   def take_from_folders(self, now: dict[str, str]) -> None:
     """Files the agent saved in a folder the task wants files in are deliverables."""
@@ -2563,12 +2939,12 @@ class Agent:
     and the loop goes on.
 
     After it only the changed files and the new summary are compared again; what
-    is still open is reported, not sent back a second time.
+    is still open is reported, not sent back a second time (FIX_ROUNDS).
     """
     self.ledger.review = ""
     if self.review_rounds:
       self.review_effect()
-      return await self.look("after the fix", self.look_room() + REVIEW_FIX_MIN_SEC / 2) and self.unchanged()
+      return await self.look("after the fix", self.look_room() + REVIEW_FIX_MIN_SEC / 2) and (self.sent_back() or self.unchanged() or await self.fewer())
     fresh = await self.look("answer", self.look_room())
     left, need = self.plan_left(), REVIEW_FIX_MIN_SEC + self.margin()
     why = ("no model call is left" if self.budget_stop else f"too little of {self.faster()} is left" if left is not None and left < need
@@ -2583,12 +2959,25 @@ class Agent:
       self.messages.append({"role": "user", "content": note})
       set_phase(self.ledger, "gather")
       return True
-    message = "" if why else self.evidence.message(self.what_is_left())
+    if not why and self.sent_back():
+      return True
+    if not why and (note := self.own.lower(self.used(), self.what_is_left())):
+      trace("lower", round=len(self.own.rounds), total=self.own.rounds[-1])
+      self.messages.append({"role": "user", "content": note})
+      set_phase(self.ledger, "compute")
+      return True
+    if not why:
+      await self.read_over("answer")
+      left = self.plan_left()
+      why = ("no model call is left" if self.budget_stop else f"too little of {self.faster()} is left after the second reader"
+             if left is not None and left < need else "")
+    # files that it left as they were when told that they hold next to nothing: it has said why
+    told = evidence.HOLLOW if self.hollows and self.contents() == self.hollow_files else ()
+    message = "" if why else self.evidence.message(self.what_is_left(), without=told)
     trace("review", round=1, mode="evidence", items=len(self.evidence.sent) if message else 0,
           result=f"skipped: {why or 'nothing to fix'}" if not message else "sent")
     if not message:
       return False
-    self.stop_writers()
     self.review_rounds, self.review_next, self.fix_requests = 1, False, 0
     self.review_answer = self.session.final_message or None
     self.review_sigs = {p: d.sig for p, d in self.ledger.deliverables.items()}
@@ -2596,8 +2985,35 @@ class Agent:
     set_phase(self.ledger, "check")
     await self.keep_prefix()
     self.ledger.review = message.rsplit("\n", 1)[0][:2500]
-    self.before = self.contents()
+    self.before, (self.missed, _), self.missed_by = self.contents(), self.own.open() or (None, ""), self.own.version
     self.messages.append({"role": "user", "content": message})
+    return True
+
+  async def fewer(self) -> bool:
+    """After a fix round that left fewer misses in the agent's own check than it began
+    with: whether the loop goes on with the rest of them."""
+    left, (now, shown) = self.plan_left(), self.own.open() or (None, "")
+    if (self.review_rounds >= FIX_ROUNDS or not now or not self.missed or now >= self.missed or self.budget_stop
+        or left is not None and left < REVIEW_FIX_MIN_SEC + self.margin()):
+      return False
+    misses = lambda n: f"{n} miss{'es' * (n != 1)}"
+    other = "" if self.missed_by == self.own.version else ", but it is another script by now"
+    note = FEWER_NOTE.format(script=owncheck.SCRIPT, before=misses(self.missed), now=misses(now), other=other, shown=shown, left=self.what_is_left())
+    self.review_rounds, self.missed, self.missed_by, self.fix_requests = self.review_rounds + 1, now, self.own.version, 0
+    trace("review", round=self.review_rounds, mode="evidence", items=now, result="sent: fewer misses")
+    self.review_sigs, self.before = {p: d.sig for p, d in self.ledger.deliverables.items()}, self.contents()
+    await self.keep_prefix()
+    self.messages.append({"role": "user", "content": note})
+    return True
+
+  def sent_back(self) -> bool:
+    """Whether the model goes on because its files hold next to nothing."""
+    left = self.plan_left()
+    if self.budget_stop or left is not None and left < REVIEW_FIX_MIN_SEC + self.margin() or not (note := self.hollow()):
+      return False
+    self.messages.append({"role": "user", "content": note})
+    self.fix_requests = 0 if self.review_rounds else None
+    set_phase(self.ledger, "compute")
     return True
 
   def contents(self) -> dict[str, str]:
@@ -2611,7 +3027,7 @@ class Agent:
   def unchanged(self) -> bool:
     """Within the fix round, once: whether the model says that it is done though no
     file says anything new. Then it is told so, and the loop goes on."""
-    left, points = self.plan_left(), self.evidence.open_points()
+    left, points = self.plan_left(), self.evidence.open_points(second=True)
     if (self.told_unchanged or not points or self.contents() != self.before or self.budget_stop
         or left is not None and left < REVIEW_FIX_MIN_SEC + self.margin()):
       return False
@@ -2707,7 +3123,6 @@ class Agent:
       trace("review", round=n, mode=mode, result="skipped: too little time",
             left_s=None if left is None else round(left), need_s=round(need))
       return False
-    self.stop_writers()
     self.review_rounds, self.review_next = n, False
     self.review_answer = self.session.final_message or None
     self.review_sigs = {p: d.sig for p, d in self.ledger.deliverables.items()}
@@ -2834,16 +3249,16 @@ class Agent:
       parts += ["", f"### {path}", text]
     return "\n".join(parts)
 
-  async def review_call(self, system: str, prompt: str, budget: float) -> str:
+  async def review_call(self, system: str, prompt: str, budget: float, level: str = REVIEW_QUICK_EFFORT, limit: int = REVIEW_TOKENS) -> str:
     """One model call without tools; stops at the budget or a kit cancel."""
     self.may_call()
     began = time.monotonic()
-    effort = self.asking(REVIEW_QUICK_EFFORT)
+    effort = self.asking(level)
     call = asyncio.ensure_future(client.chat.completions.create(
         model=MODEL,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
         **effort,
-        **{self.token_limit: REVIEW_TOKENS},
+        **{self.token_limit: limit},
     ))
     flag = getattr(self.session, "cancelled", None)
     waiter = asyncio.ensure_future(flag.wait()) if flag is not None else None
@@ -2929,7 +3344,19 @@ class Agent:
     said = ["many minutes" if left is None else f"{max(1, int(left // 60))} minutes"]
     if self.spent >= 0.01:
       said.append(f"{max(1, round(100 * (1 - self.spent)))}% of the budget for model calls")
-    return " and ".join(said)
+    steps = self.steps_left()
+    return " and ".join(said) + (f" (about {steps} more steps at your pace)" if steps else "")
+
+  def steps_left(self) -> int:
+    """How many more steps like the last ones the time and the budget are enough
+    for, to one digit; 0 when that cannot be told yet. A model has no feeling for
+    how much work a time is."""
+    left = self.session.time_left()
+    if left is None or len(self.pace) < PACE / 2:
+      return 0
+    (began, had), (now, has), n = self.pace[0], self.pace[-1], len(self.pace) - 1
+    many = min(max(left, 0.0) / max((now - began) / n, 0.5), (1 - has) / ((has - had) / n) if has > had else math.inf)
+    return int(float(f"{many:.0e}"))
 
   def hear(self, answer: Any) -> bool:
     """Notes how much of the money for model calls is gone, where the endpoint
@@ -3045,20 +3472,32 @@ class Agent:
   async def install_commands(self) -> None:
     """Puts the commands of container/ where the agent's commands find them. Without them the run goes on as it is."""
     folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "container")
+    modules: list[str] = []
     try:
       names = sorted(name[:-3] for name in os.listdir(folder) if name.endswith(".py"))
       for name in names:
         with open(os.path.join(folder, name + ".py"), encoding="utf-8") as f:
           await self.session.write_file(f"{forge.BIN}/{name}", f.read())
+      await self.session.write_file(f"{forge.SITE}/sitecustomize.py", forge.SITE_CODE)
+      ask = f"import importlib.util as u; print('__FORGE_MODULES', *[m for m in {' '.join(MODULES)!r}.split() if u.find_spec(m)])"
       result = await forge.run(self.session, f"cd {forge.BIN} && chmod 755 {' '.join(names)} && "
-                               + " && ".join(f"./{name} --help >/dev/null" for name in names) + " && echo __FORGE_TOOLS", 20)
-      self.commands = names if "__FORGE_TOOLS" in ((result or {}).get("output") or "") else []
+                               + " && ".join(f"./{name} --help >/dev/null" for name in names) + " && echo __FORGE_TOOLS; "
+                               + f"python3 -c {shlex.quote(ask)}", 20)
+      output = (result or {}).get("output") or ""
+      self.commands = names if "__FORGE_TOOLS" in output else []
+      found = re.search(r"(?m)^__FORGE_MODULES(.*)$", output)
+      modules = found[1].split() if found else []
     except Exception as exc:  # pylint: disable=broad-except
       forge.stop_if_cancelled(self.session, exc)
       await self.session.log(f"the container's commands could not be installed: {type(exc).__name__}: {str(exc)[:200]}")
-    trace("commands", installed=self.commands)
+    trace("commands", installed=self.commands, modules=modules)
+    more = CONTAINER_TOOLS if self.commands else ""
+    if modules:
+      none = [m for m in MODULES if m not in modules]
+      more += f"\n- Of the usual modules, Python has {', '.join(modules)} here" + (f", and it has no {', '.join(none)}." if none else ".")
+    if more:
+      self.messages[0]["content"] = self.messages[0]["content"].replace(MADE_WITH_CODE, MADE_WITH_CODE + more, 1)
     if self.commands:
-      self.messages[0]["content"] = self.messages[0]["content"].replace(MADE_WITH_CODE, MADE_WITH_CODE + CONTAINER_TOOLS, 1)
       if self.evidence is not None:
         self.evidence.recalc = "recalc"
 
@@ -3092,6 +3531,9 @@ class Agent:
             command=clipped(command, 300) if path in by_cmd else None)
       if record.get("first"):
         self.seen_trace(path, "model", record)
+      if post.get(path):
+        self.changed.add(path)
+      self.own.changed()
       await self.tell_model(path)
 
   async def after_write(self, path: str) -> None:
@@ -3107,159 +3549,11 @@ class Agent:
       d.model_t = now
     record = await forge.remember(self.session, self.ledger, path, "model", now)
     trace("autobuild", path=path, tool="write_file", state=d.state, kept=d.good is not None)
+    self.changed.add(path)
+    self.own.changed()
     if record.get("first"):
       self.seen_trace(path, "model", record)
     await self.tell_model(path)
-
-  def writers_on(self) -> bool:
-    return (bool(self.total_time) and WRITER_SHARE * self.total_time >= WRITER_MIN_SEC
-            and not self.responses)
-
-  def stop_writers(self) -> None:
-    if self.writer_task is not None and not self.writer_task.done():
-      self.writer_task.cancel()
-
-  async def writers(self) -> None:
-    """In the background: W1 once 0.33 of the run is gone and W2 at 0.50, beside the agent's own work."""
-    for at, which in ((W1_AT, "W1"), (W2_AT, "W2")):
-      while (wait := self.t0 + at * self.total_time - time.monotonic()) > 0 and self.spent < at:
-        await asyncio.sleep(min(wait, 1.0))
-      if self.spent >= 1:
-        trace("writer", which=which, result="skipped: the budget for model calls is gone")
-        return
-      try:
-        await asyncio.wait_for(self.write_drafts(which),
-                               min(WRITER_MAX_SEC, WRITER_SHARE * self.total_time))
-      except asyncio.TimeoutError:
-        trace("writer", which=which, result="stopped at its time budget")
-      except Exception as exc:  # pylint: disable=broad-except
-        if type(exc).__name__ == "Cancelled":
-          return
-        trace("writer", which=which, result=f"error: {type(exc).__name__}: {str(exc)[:300]}")
-
-  async def write_drafts(self, which: str) -> None:
-    """One backup writer pass: drafts the deliverables that are missing or broken.
-
-    W1 runs only while no deliverable exists. One model call without tools,
-    and one more with the problems if any. Text and converted files are made
-    only where no file is (bash noclobber, which opens with O_EXCL), after the
-    agent's command in flight; a script for another format waits for the end.
-    """
-    began = time.monotonic()
-    states = {}
-    for p in list(self.ledger.deliverables):
-      states[p] = (await forge.look(self.session, p, self.ledger.input_hashes))[0]
-      if states[p] != "unknown":
-        self.ledger.deliverables[p].state = states[p]
-    targets = [p for p, s in states.items() if s in ("missing", "broken")]
-    skip = ("no deliverable registered" if not states else
-            "a deliverable exists" if which == "W1" and "ok" in states.values() else
-            "nothing missing" if not targets else "")
-    if skip:
-      trace("writer", which=which, result="skipped: " + skip)
-      return
-    written, kept, scripts, problems, error = [], [], [], {}, ""
-    for _ in range(2):
-      files, codes = forge.parse_drafts(await self.writer_call(targets, error), self.ledger)
-      problems = {}
-      for p in targets:
-        if p not in files and p in codes and forge.draft_bytes(p, "x") is None:
-          self.ledger.writer_scripts[p] = codes[p]
-          scripts.append(p)
-          continue
-        if p not in files:
-          problems[p] = "your answer has no FILE block for this path"
-          continue
-        data = forge.draft_bytes(p, files[p])
-        if data is None:
-          problems[p] = "this format needs a SCRIPT block (Python 3, standard library), not text"
-          continue
-        found = forge.file_problems(p, data, set())
-        if forge.broken(found):
-          problems[p] = "; ".join(found)
-          continue
-        self.ledger.deliverables[p].draft = files[p]
-        if await self.no_clobber(p, data):
-          self.ledger.deliverables[p].sig = None
-          record = await forge.remember(self.session, self.ledger, p, "writer", self.elapsed())
-          written.append(p)
-          if record.get("first"):
-            self.seen_trace(p, "writer", record)
-          self.harness_notes.append(
-              f"[harness] The backup writer drafted {p} from your notes and results. Open it,"
-              " then correct and complete it with your own work.")
-        else:
-          kept.append(p)  # a file got there first: it stays, the draft waits for the end
-      if not problems:
-        break
-      targets = list(problems)
-      error = "\n".join(f"- {p}: {why}" for p, why in problems.items())
-    trace("writer", which=which, dur_s=round(time.monotonic() - began, 2), written=written,
-          kept_for_end=kept, scripts_for_end=scripts, failed=problems)
-
-  async def writer_call(self, targets: list[str], error: str) -> str:
-    """The backup writer's model call, without tools. Returns its text."""
-    prompt = await self.writer_prompt(targets, error)
-    self.may_call()
-    began = time.monotonic()
-    try:
-      response = await client.chat.completions.create(
-          model=MODEL,
-          messages=[{"role": "system", "content": WRITER_SYSTEM}, {"role": "user", "content": prompt}],
-          **self.effort,
-          **{self.token_limit: WRITER_TOKENS},
-      )
-    except openai.APIStatusError as exc:
-      self.no_money(exc, aside=True)
-      raise
-    took = await self.report(getattr(response, "usage", None))
-    choice = response.choices[0] if response.choices else None
-    text = (getattr(choice.message, "content", None) or "") if choice else ""
-    text = text_tools.plain(text) or text
-    trace("call", writer=True, dur_s=round(time.monotonic() - began, 2), **took,
-          finish=getattr(choice, "finish_reason", None), content=clipped(text, 600))
-    return text
-
-  async def writer_prompt(self, targets: list[str], error: str) -> str:
-    files = await forge.new_files(self.session, self.ledger, forge.work_dirs(self.ledger), 8)
-    results = [m["content"] for m in self.messages
-               if m.get("role") == "tool" and isinstance(m.get("content"), str)][-8:]
-    lines = ["Task:", self.session.instruction[:12000], "", self.ledger.render(4000), "",
-             "Files written so far: " + (", ".join(sorted(files)[:60]) or "none"), "",
-             "Latest tool results:", *[clip(r, 1500) for r in results], "",
-             "The agent's notes:", self.notes_text()[:6000] or "(none)", "",
-             "Write these deliverables now:"]
-    for p in targets:
-      if forge.draft_bytes(p, "x") is None:
-        how = "a SCRIPT block: Python 3, standard library only, that writes this file"
-      elif p.lower().endswith(tuple(forge.GENERATORS)):
-        how = "a FILE block in Markdown (converted to this format)"
-      else:
-        how = "a FILE block with the file's exact content"
-      lines.append(f"- {p}: {how}")
-    if error:
-      lines += ["", "Your previous answer had these problems; fix them:", error]
-    return "\n".join(lines)
-
-  async def no_clobber(self, path: str, data: bytes) -> bool:
-    """Creates `path` only if no file is there, in one command: bash noclobber
-    opens it with O_EXCL, so a file the agent writes first is never replaced."""
-    tmp = f"{forge.FORGE_DIR}/draft_{secrets.token_hex(6)}"
-    try:
-      await self.session.write_file(tmp, data)
-    except Exception as exc:  # pylint: disable=broad-except
-      forge.stop_if_cancelled(self.session, exc)
-      return False
-    try:
-      await asyncio.wait_for(self.idle.wait(), 20)  # after the agent's command in flight
-    except asyncio.TimeoutError:
-      pass
-    q = shlex.quote
-    result = await forge.run(
-        self.session,
-        f"mkdir -p {q(posixpath.dirname(path))} && set -o noclobber && cat {q(tmp)} > {q(path)};"
-        f" rc=$?; rm -f {q(tmp)}; exit $rc", 20)
-    return bool(result) and result.get("exit_code") == 0
 
   async def pause(self, seconds: float) -> None:
     """Sleeps, but stops at once when the kit cancels the task."""
@@ -3419,8 +3713,8 @@ class Agent:
     call alone when the endpoint says that there is money for others like the last
     ones: a prompt whose beginning has changed costs more than they did. Otherwise
     it holds from now on. With no lower limit left the run gets no more calls:
-    raises BudgetStop. So does a refused call `aside`, of a backup writer or the
-    reviewer, but the agent may still try its own.
+    raises BudgetStop. So does a refused call `aside`, of the reviewer, but the
+    agent may still try its own.
     """
     if exc.status_code != 402:
       return
@@ -4197,7 +4491,7 @@ class Agent:
     pre = post = None
     if self.ledger.stat_ok and wrapped is None and paths:
       pre = await forge.stat_paths(self.session, paths)
-    result = await self.exec_tracked(wrapped or command, timeout)
+    result = await self.session.exec(wrapped or command, timeout)
     output = result.get("output") or ""
     if wrapped is not None:
       if f"__FORGE_{token}_NOREAD" in output:  # nothing ran: run it as it is
@@ -4211,22 +4505,12 @@ class Agent:
         post = await forge.stat_paths(self.session, paths)
       if post is not None:
         await self.recorded(paths, pre, post, command)
+        self.note_run(command, post)
     note = " (timed out)" if result.get("timed_out") else ""
     return (
         "exit code"
         f" {result['exit_code']}{note}\n{output or '(no output)'}"
     )
-
-  async def exec_tracked(self, command: str, timeout: int) -> dict[str, Any]:
-    """session.exec for the agent's own commands; a writer waits for none in flight."""
-    self.busy += 1
-    self.idle.clear()
-    try:
-      return await self.session.exec(command, timeout)
-    finally:
-      self.busy -= 1
-      if not self.busy:
-        self.idle.set()
 
   async def read_file(self, path: str) -> str:
     """Reads a UTF-8 text file from `path` in the task container.
@@ -4452,7 +4736,9 @@ class Agent:
     seen = [m for m in self.messages[:last + 2] if m.get("pictures")]
     if not force and INPUT_POLICY != "baseline":
       gain = sum(len(m["content"]) - 400 for _, m in old) // 4 + PICTURE_TOKENS * sum(len(m["pictures"]) for m in seen)
-      plan = ("late" if self.money >= CUT_UNTIL else "cut" if gain >= CUT_GAIN * size
+      # until the files have a first version the documents stay in view, up to the notes
+      begun = self.prompt_tokens > self.notes_at() or any(d.model_t is not None for d in self.ledger.deliverables.values())
+      plan = ("late" if self.money >= CUT_UNTIL else "cut" if begun and gain >= CUT_GAIN * size
               else "notes" if self.prompt_tokens > max(self.notes_at(), self.notes_after) else "wait")
       trace("input", plan=plan, prompt_tokens=self.prompt_tokens, estimate=size, gain=gain, results=len(old))
       if INPUT_POLICY != "observe":
@@ -4491,8 +4777,10 @@ class Agent:
       await self.session.log("context: no notes, so the turns are kept")
       self.notes_after = self.prompt_tokens * NOTES_AGAIN
       return bool(cuts or seen)
+    # the documents of the opening stay, and with them what the provider has cached
+    keep = 3 if self.opened and self.messages[2] is self.opened and not force else 2
     self.messages = (
-        self.messages[:2]
+        self.messages[:keep]
         + [{
             "role": "user",
             "content": (
@@ -4508,7 +4796,7 @@ class Agent:
     )
     named = {n for m in self.messages for n in m.get("pictures") or []}
     self.album = {n: p for n, p in self.album.items() if n in named}
-    await self.session.log(f"context: replaced {cut - 2} messages with notes")
+    await self.session.log(f"context: replaced {cut - keep} messages with notes")
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
 

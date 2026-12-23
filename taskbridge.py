@@ -300,7 +300,7 @@ class Session:
     path = _text("write_file: the path", path)
     if not isinstance(data, (bytes, bytearray, str)):
       raise TaskError("write_file: the data is bytes or text")
-    data = data.encode() if isinstance(data, str) else bytes(data)
+    data = data.encode("utf-8", "replace") if isinstance(data, str) else bytes(data)
     size = 0
     for start in range(0, max(len(data), 1), WRITE_CHUNK):
       chunk = data[start : start + WRITE_CHUNK]

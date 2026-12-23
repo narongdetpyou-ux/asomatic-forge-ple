@@ -89,10 +89,12 @@ class OpeningTest(RunTest):
     late = lambda agent: 40 if len(agent.messages) > 12 else 60_000
     with mock.patch.multiple(harness.Agent, compact_at=late, take_notes=notes):
       self.play(*[["echo step"]] * 6, WORK, DONE)
-    self.assertTrue(seen[0], "the first notes are made with the documents in view")
-    self.assertIsNone(self.opening(-1))
-    last = "\n".join(str(m["content"]) for m in self.model.bodies[-1]["messages"])
-    self.assertIn(f"can be read in {harness.TEXT_DIR}, with cat or grep -n.", last)
+    self.assertTrue(seen[0], "the notes are made with the documents in view")
+    self.assertEqual(self.opening(-1), self.opening(), "and these stay, as the provider has them in its cache")
+    first, last = (self.model.bodies[n]["messages"] for n in (0, -1))
+    self.assertEqual(last[:3], first)
+    self.assertIn("Beam B1 holds.", last[3]["content"])
+    self.assertIn(f"can be read in {harness.TEXT_DIR}, with cat or grep -n.", last[3]["content"])
 
 
 if __name__ == "__main__":

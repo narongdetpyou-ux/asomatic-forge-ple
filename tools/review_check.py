@@ -159,7 +159,7 @@ async def test_v4_reviewer_fails():
 
 
 async def test_v5_filter():
-  task = "Issue the memo to Adrian Vance. Give the settlement at the corner footing."
+  task = "Issue the memo to Dana Example. Give the settlement at the corner footing."
   corpus = "Memo\nSettlement at  the corner\nfooting: 42 mm (limit 25 mm).\n| Check | 0.82 |"
   f = [
       {"check": "E8", "severity": "major", "task_quote": "give the settlement at the corner footing",
@@ -350,7 +350,7 @@ async def test_v10_modes():
   system = stream_requests(fake)[0]["messages"][0]["content"]
   expect(final == "Done." and not review_events() and len(fake.requests) == 2,
          "V10 REVIEW_MODE=off: the run ends at the model's answer, as in T1")
-  expect("Engineering discipline" in system and system.rstrip().endswith("graded together with your files."),
+  expect("Engineering discipline" in system and system.rstrip().endswith("worked out in them, not after a first version."),
          "V10 the engineering discipline is in the system prompt, before its last paragraph")
   harness.REVIEW_MODE, harness.ENGINEERING_PROMPT = "self", False
   s, agent, work = await make(instruction=TASK, deliverables=["output/report.docx"])

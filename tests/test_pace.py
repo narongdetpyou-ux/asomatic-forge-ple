@@ -16,10 +16,10 @@ import harness  # pylint: disable=g-bad-import-order
 
 httpx, openai = rig.rescue_check.httpx, harness.openai
 BOTH = [save("output/memo.md", MEMO), save("output/table.csv", TABLE.format("0.057"))]
-LOOK = ["cat inputs/soil_report.txt"]
+LOOK, READ = ["cat inputs/soil_report.txt"], ["cat inputs/soil_report.txt inputs/survey_log.txt"]
 
 
-class PaceTest(RunTest):
+class PaceRun(RunTest):
 
   def spend(self, shares, *turns, **more):
     """A run whose n-th answer says that this share of the money is gone; the last share holds from then on."""
@@ -43,6 +43,38 @@ class PaceTest(RunTest):
           out.setdefault(found[0], n)
     return out
 
+
+class IssueTest(PaceRun):
+  """The last gate: what is still open in the files is said while there is money for one more command."""
+
+  OPEN = save("output/memo.md", MEMO + "\nThe drift at grid B is [OPEN: the survey of grid B].\n")
+  CLOSED = save("output/memo.md", MEMO + "\nThe drift at grid B was not measured.\n")
+
+  def gate(self):
+    [(told, n)] = self.told(r"(?s)\[harness\] ISSUE phase: .*?with your summary\.").items()
+    return told.replace(self.work, "/app"), n
+
+  def test_it_names_the_open_points(self):
+    self.spend([0.1, 0.2, 0.9], READ, [self.OPEN, BOTH[1]], LOOK, [self.CLOSED], DONE)
+    told, n = self.gate()
+    self.assertEqual(n, 3)
+    self.assertRegex(told, r"stop new work\. These points are still open in the saved files\. Settle them now with one or two commands, or say in the file what is"
+                           r" open:\n- /app/output/memo\.md still says OPEN in 1 place \(the survey of grid B\).*\nThen make sure every deliverable is complete")
+    self.assertEqual([e["points"] for e in rig.rescue_check.events("issue")], [1])
+
+  def test_it_is_short_when_nothing_is_open(self):
+    self.spend([0.1, 0.2, 0.9], READ, BOTH, LOOK, DONE)
+    self.assertIn("stop new work. Make sure every deliverable is complete and saved, update the ledger facts", self.gate()[0])
+    self.assertEqual(rig.rescue_check.events("issue"), [])
+
+  def test_a_draft_of_the_harness_is_named(self):
+    with mock.patch.object(harness.forge, "unrevised", lambda d: d.path.endswith("table.csv")):
+      self.spend([0.1, 0.2, 0.9], READ, BOTH, LOOK, DONE)
+    self.assertIn("- /app/output/table.csv is still the draft that the harness made from your text\nThen make sure", self.gate()[0])
+
+
+class PaceTest(PaceRun):
+
   def test_what_is_left_is_said_after_each_result(self):
     self.spend([0.0, 0.12, 0.31], LOOK, LOOK, BOTH, DONE)
     self.assertEqual(self.told(r"\n\[.* left\]"), {
@@ -56,29 +88,19 @@ class PaceTest(RunTest):
     self.assertEqual(self.told(r"is gone"), {})
 
   def test_the_files_are_asked_for_by_the_money(self):
-    shares = [0.10, 0.29, 0.31, 0.32, 0.45, 0.51, 0.55, 0.62, 0.62]
-    self.spend(shares, *[LOOK] * len(shares), BOTH, DONE)
-    self.assertEqual(self.told(r"\d+% of the budget for model calls is gone and .{0,40}"), {
+    shares = [0.10, 0.29, 0.31, 0.32, 0.36, 0.37, 0.38, 0.39, 0.40, 0.51, 0.55, 0.62, 0.62]
+    with mock.patch.object(harness, "BY_TEXT_MAX", 0):
+      self.spend(shares, *[LOOK] * len(shares), BOTH, DONE)
+    self.assertEqual(self.told(r"\d+% of the budget for model calls is gone and (?:\w+ )+\w+"), {
         "31% of the budget for model calls is gone and you have not written any deliverable yet": 3,
-        "45% of the budget for model calls is gone and you have not written any deliverable yet": 5,
-        "51% of the budget for model calls is gone and these deliverables still do not exist: /": 6,
-        "62% of the budget for model calls is gone and these deliverables still do not exist: /": 8})
+        "36% of the budget for model calls is gone and you have not written any deliverable yet": 5,
+        "37% of the budget for model calls is gone and none of the deliverables exists yet": 6,
+        "51% of the budget for model calls is gone and these deliverables still do not exist": 10,
+        "62% of the budget for model calls is gone and these deliverables still do not exist": 12})
 
   def test_no_demand_once_the_files_are_there(self):
     self.spend([0.10, 0.35, 0.55, 0.62, 0.72], BOTH, LOOK, LOOK, LOOK, LOOK, DONE)
     self.assertEqual(self.told(r"is gone and"), {})
-
-  def test_the_backup_writer_starts_by_the_money(self):
-    drafts = []
-
-    def aside(body):
-      drafts.append(len(self.model.bodies))
-      return gateway(body, {"content": f"=== FILE: {self.path('output/memo.md')} ===\n{MEMO}\n=== END FILE ==="})
-
-    slow = lambda body: gateway(body, calls("sleep 2.5"), finish="tool_calls")
-    self.spend([0.10, 0.34], LOOK, slow, slow, BOTH, DONE, aside=aside)
-    self.assertEqual(drafts[:1], [2], "after the answer that told of 34%, not after 0.33 of 1,200 seconds")
-    self.assertEqual([e["which"] for e in rig.rescue_check.events("writer")][:1], ["W1"])
 
   def test_no_fix_round_without_the_money_for_it(self):
     wrong = [save("output/memo.md", MEMO), save("output/table.csv", TABLE.format("0.896"))]
@@ -107,6 +129,114 @@ class PaceTest(RunTest):
       with self.subTest(share):
         self.spend([0.10, share], *[long] * 12, BOTH, DONE, COMPACT_AT_TOKENS=60, NOTES_AT=1e6, KEEP_RECENT_RESULTS=4)
         self.assertEqual("removed to save context" in self.said(self.model.bodies[-1]), cut)
+
+
+class FirstVersionTest(PaceRun):
+  """A model that goes on without a file has to write the first version from the
+  conversation it is in: with a call, and then as the text of its answer."""
+
+  EARLY = [0.10, 0.31, 0.32, 0.33, 0.34, 0.35, 0.36, 0.37]  # the share of the money that is gone after each answer
+
+  def blocks(self, *files):
+    """An answer that holds the files as blocks."""
+    return lambda body: gateway(body, {"content": "Here they are.\n" + "\n".join(
+        f"=== {kind} {self.path(rel)} ===\n{text}\n=== END {kind[:-1]} ===" for kind, rel, text in files)})
+
+  def test_passed_over_it_writes_them_as_text(self):
+    memo = "# Memo\n\nBeam B1: utilisation [OPEN: needs the survey log].\n"
+    answer = self.spend(self.EARLY, *[READ] * 7, self.blocks(("FILE:", "output/memo.md", memo), ("FILE:", "output/table.csv", TABLE.format("0.896"))),
+                        BOTH, DONE)
+    asked = [b.get("tool_choice") for b in self.model.bodies]
+    self.assertEqual(asked, ["auto"] * 7 + ["none"] + ["auto"] * 2, "one answer without a call, after five calls past the reminder")
+    self.assertEqual([e["which"] for e in rig.rescue_check.events("nudge")], ["first", "second", "now", "text"])
+    last = self.model.bodies[7]["messages"][-1]
+    self.assertEqual(last["role"], "user")
+    self.assertTrue(last["content"].startswith("[harness] 36% of the budget for model calls is gone and none of the deliverables exists yet. No tool can"))
+    self.assertIn("[OPEN: what it still needs]", last["content"])
+    told = self.model.bodies[8]["messages"][-1]["content"]
+    self.assertTrue(told.startswith("[harness] Written from your answer: "))
+    self.assertIn("work out what still says OPEN", told)
+    self.assertEqual(rig.rescue_check.events("by_text")[0]["failed"], {})
+    self.assertEqual((self.read("output/memo.md"), self.read("output/table.csv")), (MEMO, TABLE.format("0.057")), "then its own files replace them")
+    self.assertEqual(answer, DONE)
+
+  def test_a_reminder_that_is_followed_is_the_only_one(self):
+    self.spend(self.EARLY, READ, READ, BOTH, READ, READ, READ, READ, READ, DONE)
+    self.assertEqual([e["which"] for e in rig.rescue_check.events("nudge")], ["first"])
+    self.assertNotIn("none", [b.get("tool_choice") for b in self.model.bodies])
+
+  def test_one_file_of_two_is_enough(self):
+    self.spend(self.EARLY, READ, READ, [save("output/memo.md", MEMO)], *[READ] * 6, BOTH, DONE)
+    self.assertEqual([e["which"] for e in rig.rescue_check.events("nudge")], ["first"])
+
+  def test_a_first_version_that_stays_is_not_called_finished(self):
+    first = self.blocks(("FILE:", "output/memo.md", MEMO), ("FILE:", "output/table.csv", TABLE.format("0.057")))
+    answer = self.spend(self.EARLY, *[READ] * 7, first, DONE, DONE)
+    note, = self.notes()
+    self.assertIn("memo.md has this problem: it is still the first version, written before the work was done", note)
+    self.assertIn("memo.md: deliverable [NOT FINISHED (it is still the first version, written before the work was done)]", answer)
+    self.assertNotIn("[complete]", answer)
+
+  def test_half_a_character_in_the_answer(self):
+    self.spend(self.EARLY, *[READ] * 7, self.blocks(("FILE:", "output/memo.md", MEMO + "\nhalf of one \ud83d here"), ("FILE:", "output/table.csv", TABLE.format("0.057"))),
+               DONE, DONE)
+    self.assertEqual(self.read("output/memo.md"), MEMO + "\nhalf of one ? here")
+    self.assertEqual(rig.rescue_check.events("by_text")[0]["failed"], {})
+
+  def test_a_script_is_run_and_what_fails_is_said(self):
+    good = f"open({'output/table.csv'!r}, 'w').write({TABLE.format('0.057')!r})\n"
+    self.spend(self.EARLY, *[READ] * 7, self.blocks(("SCRIPT:", "output/table.csv", good), ("SCRIPT:", "output/memo.md", "print('no'); raise SystemExit(3)")),
+               BOTH, DONE)
+    self.assertEqual(self.read("calc/first_table_csv.py"), good)
+    self.assertIn("Not written: /app/output/memo.md: is missing; exit code 3\\nno", self.said(self.model.bodies[8]))
+    self.assertEqual(self.read("output/table.csv"), TABLE.format("0.057"))
+
+  def test_a_script_that_makes_both_files(self):
+    good = f"open('output/table.csv', 'w').write({TABLE.format('0.057')!r})\nopen('output/memo.md', 'w').write({MEMO!r})\n"
+    self.spend(self.EARLY, *[READ] * 7, self.blocks(("SCRIPT:", "output/table.csv", good), ("SCRIPT:", "output/memo.md", good)), BOTH, DONE)
+    self.assertEqual(rig.rescue_check.events("by_text")[0]["written"], [self.path("output/table.csv"), self.path("output/memo.md")])
+
+  def test_a_file_that_is_there_stays(self):
+    late = [f"cp inputs/soil_report.txt {'output/table.csv'}"]
+    said = []
+
+    def first(body):
+      with open(self.path("output/memo.md"), "w", encoding="utf-8") as f:
+        f.write("made meanwhile")  # by a process that the model left running
+      said.append(1)
+      return self.blocks(("FILE:", "output/memo.md", "other words"))(body)
+    self.spend(self.EARLY, *[READ] * 7, first, late, DONE, DONE)
+    self.assertEqual((said, self.read("output/memo.md")), ([1], "made meanwhile"))
+    self.assertIn("a file is there already: it was left as it is", self.said(self.model.bodies[8]))
+
+  def test_no_block_and_twice_at_most(self):
+    self.spend([0.10] + [round(0.31 + n / 1000, 3) for n in range(40)], *[READ] * 7, "I would rather read on.", *[READ] * 20, BOTH, DONE)
+    asked = [n for n, b in enumerate(self.model.bodies) if b.get("tool_choice") == "none"]
+    self.assertEqual(len(asked), 2)
+    self.assertIn("There was no FILE or SCRIPT block in your answer, so nothing was written. Write the files with your next call.",
+                  self.said(self.model.bodies[8]))
+
+  def test_a_call_in_place_of_the_blocks_is_run(self):
+    self.spend(self.EARLY, *[READ] * 7, BOTH, DONE)
+    self.assertEqual(self.read("output/memo.md"), MEMO)
+    self.assertEqual([b.get("tool_choice") for b in self.model.bodies][7:], ["none", "auto"])
+
+  def test_blocks_cut_off_go_on(self):
+    whole = f"=== FILE: %s ===\n{MEMO}\n=== END FILE ==="
+    cut = len(whole) // 2
+    self.spend(self.EARLY, *[READ] * 7, lambda body: gateway(body, {"content": (whole % self.path("output/memo.md"))[:cut]}, finish="length"),
+               lambda body: gateway(body, {"content": (whole % self.path("output/memo.md"))[cut:]}), BOTH, DONE)
+    self.assertEqual([b.get("tool_choice") for b in self.model.bodies][7:10], ["none", "none", "auto"])
+    self.assertEqual(rig.rescue_check.events("by_text")[0]["written"], [self.path("output/memo.md")])
+
+  def test_long_calls_count_by_the_share_of_the_run(self):
+    self.spend([0.10, 0.31, 0.40, 0.48, 0.49], *[READ] * 4, self.blocks(("FILE:", "output/memo.md", MEMO)), BOTH, DONE)
+    self.assertEqual([e["which"] for e in rig.rescue_check.events("nudge")], ["first", "second", "now", "text"])
+
+  def test_a_file_saved_elsewhere_counts(self):
+    elsewhere = [f"mkdir -p report && printf 'B1 passes at 0.82. %.0s' 1 2 3 4 > report/memo.md"]
+    self.spend(self.EARLY, READ, elsewhere, *[READ] * 7, DONE, DONE, task="Check beam B1 from the files in inputs/. Save the memo as memo.md.")
+    self.assertEqual([e["which"] for e in rig.rescue_check.events("nudge") if e["which"] in ("now", "text")], [])
 
 
 def refusal(share=None):
@@ -146,7 +276,7 @@ class RefusedTest(unittest.TestCase):
       self.agent.no_money(refusal(1.0))
     self.assertTrue(self.agent.budget_stop)
 
-  def test_a_refused_writer_leaves_the_agent_its_calls(self):
+  def test_a_refused_reviewer_leaves_the_agent_its_calls(self):
     for share, spent in ((0.60, 0.60), (None, 1.0)):
       with self.subTest(share), self.assertRaises(harness.BudgetStop):
         self.agent.no_money(refusal(share), aside=True)

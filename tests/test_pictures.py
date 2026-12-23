@@ -9,6 +9,7 @@ import base64
 import importlib.util
 import io
 import json
+import math
 import os
 import unittest
 import zipfile
@@ -78,6 +79,28 @@ class ViewTest(unittest.TestCase):
         self.alike(looked(part)[1], colour)
         self.assertIn("the region ", part.about)
         self.assertEqual("scaled down" in part.about, colour == WHITE, "half a sheet is still 3,400 pixels wide")
+
+  def test_a_picture_is_as_large_as_the_model_reads_it(self):
+    """Claude reads more of a drawing than Gemini: a token for each 28 x 28 pixels, up to
+    4,784 tokens and 2,576 pixels on the long side. What is larger it shrinks once more."""
+    spec = importlib.util.spec_from_file_location("pictures_for_claude", pictures.__file__)
+    claude = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(os.environ, {"MODEL_NAME": "claude-opus-5-5"}):
+      spec.loader.exec_module(claude)
+    self.assertEqual([(m.LONG, m.AREA) for m in (pictures, claude)], [(1920, 2_600_000), (2576, 3_630_000)])
+    for w, h in ((6800, 4400), (5000, 5000), (2577, 2000), (9000, 4990), (9000, 5030), (800, 12_000), (2000, 1900), (1950, 1950)):
+      with self.subTest((w, h)):
+        size = [round(x * min(1, claude.scale_of(w, h, (claude.LONG, claude.AREA)))) for x in (w, h)]
+        self.assertLessEqual(max(size), 2576)
+        self.assertLessEqual(math.prod(-(-x // 28) for x in size), 4784)
+    sheets = sheet(6800, 4400), sheet(1600, 1100)
+    self.assertEqual([asyncio.run(claude.view(s, "a.file")).size for s in sheets], [(2369, 1533), (1600, 1100)])
+    first, out = Image.new("RGB", (1700, 2200), WHITE), io.BytesIO()
+    first.save(out, "PDF", resolution=200)
+    self.assertEqual([asyncio.run(m.view(out.getvalue(), "a.pdf")).size for m in (pictures, claude)], [(1418, 1835), (1675, 2168)])
+    wide = io.BytesIO()
+    Image.new("RGB", (2349, 485), WHITE).save(wide, "PDF", resolution=72)
+    self.assertEqual(asyncio.run(claude.view(wide.getvalue(), "a.pdf")).size, (2576, 532), "a page is rounded up")
 
   def test_a_small_region_is_enlarged(self):
     self.assertEqual(self.view(sheet(400, 200)).size, (1200, 600))

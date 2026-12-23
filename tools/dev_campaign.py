@@ -29,7 +29,7 @@ import shutil
 import sys
 from typing import Any, NamedTuple
 
-from dev_budget import NUSD, Price, Refused, check_plan, cost
+from dev_budget import NUSD, SCHEMES, Price, Refused, check_plan, cost
 
 NOT_EVALUATED = "NOT EVALUATED"
 # The prices at which the competition compares costs, whatever a run was billed:
@@ -219,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     p = commands.add_parser(name)
     p.add_argument("runs")
     p.add_argument("--dev-set", required=True)
+    p.add_argument("--scheme", choices=SCHEMES, default="main", help="whose tasks belong to the campaign")
   p = commands.add_parser("account")
   p.add_argument("artifacts")
   p.add_argument("--campaign", required=True)
@@ -233,7 +234,9 @@ def main(argv: list[str] | None = None) -> int:
       print("" if found is None else found)
       return 0
     with open(args.dev_set, encoding="utf-8") as f:
-      state = report(gather(args.runs), list(check_plan(f.read())))
+      state = report(gather(args.runs), list(check_plan(f.read(), scheme=SCHEMES[args.scheme])))
+    if SCHEMES[args.scheme].tasks:
+      state["dev_score"] = NOT_EVALUATED  # some of the tasks have a mean, and not the score of the set
     print(json.dumps(state, indent=2) if args.command == "report" else next_task(state))
   except (Refused, OSError, ValueError, KeyError) as exc:
     print(f"::error::{exc}", file=sys.stderr if args.command == "account" else sys.stdout, flush=True)

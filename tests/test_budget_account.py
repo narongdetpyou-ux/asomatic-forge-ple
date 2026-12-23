@@ -201,6 +201,30 @@ class SecondTest(AccountCase):
     self.assertEqual((there.report(), there.models()), (account.report(), {"solver": "gemini-3.8-flash", "judge": "gemini-3.8-flash"}))
 
 
+class AgainTest(AccountCase):
+  """The campaign that measures a new version of the harness."""
+
+  SCHEME = budget.SCHEMES["again"]
+
+  def test_the_same_limits_on_tasks_that_were_fixed_beforehand(self):
+    tasks, rubric = budget.check_plan(dev_set(), shared=0, scheme=self.SCHEME), [n for n, t in PLAN.items() if t.grading == "rubric"]
+    old = {"backfeed-energization-reply", "cooling-water-flush-plan", "data-center-site-model", "data-hall-device-takeoff", "data-hall-mep-routing"}  # on an older version
+    self.assertEqual({n for n in tasks if PLAN[n].grading == "checks"}, {n for n, t in PLAN.items() if t.grading == "checks"} - old)
+    self.assertEqual([n for n in tasks if PLAN[n].grading != "checks"], rubric[2::3], "every third")
+    self.assertFalse(old & set(tasks))
+    for name, t in tasks.items():
+      self.assertEqual((t.solver, t.grading, t.judge), (PLAN[name].solver, PLAN[name].grading, PLAN[name].judge), name)
+    self.assertEqual(self.SCHEME[:2], budget.SCHEMES["main"][:2], "the same models")
+    account = Account.create(self.path, "main-02", "aistudio", self.SCHEME.model, tasks, shared=self.SCHEME.shared, judge=self.SCHEME.judge, total=self.SCHEME.total, clock=lambda: self.now)
+    self.assertEqual((account.todo(), account.report()["total"]), (list(tasks), 58_400))
+    main = budget.SCHEMES["main"]
+    self.assertGreaterEqual(account.report()["pool"], main.total - main.shared - sum(t.solver + t.judge for t in PLAN.values()), "what the main campaign had for 17 judges")
+
+  def test_the_kits_list_still_has_all_tasks(self):
+    self.refused("bad_tasks", budget.check_plan, dev_set().replace("les-mesh-resolution", "another-task"), scheme=self.SCHEME)
+    self.refused("bad_tasks", budget.check_plan, dev_set().replace("backfeed-energization-reply", "another-task"), scheme=self.SCHEME)
+
+
 class PriceTest(AccountCase):
   """B02: rates, shared costs, missing prices, and money moved from the pool once."""
 

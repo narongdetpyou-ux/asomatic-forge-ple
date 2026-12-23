@@ -125,7 +125,7 @@ def bare_paths(instruction: str, workdir: str) -> list[str]:
 class Deliverable:
   path: str
   what: str = ""
-  draft: str = ""  # latest text content for the rescue (ledger or backup writer)
+  draft: str = ""  # latest text content for the rescue, from the ledger
   build: str = ""  # the model's own command that (re)builds this file, any format
   source: str = "model"  # "scope" when found by regex
   cmds: list[str] = field(default_factory=list)  # commands that made or changed it
@@ -133,10 +133,11 @@ class Deliverable:
   sig: str | None = None  # last stat "inode|size|mtime"; "" absent; None unknown
   state: str = "unknown"  # unknown, missing, broken or ok
   seen: float | None = None  # seconds into the run when a version that opens existed
-  by: str = ""  # who made that first version: model, writer, harness or start
+  by: str = ""  # who made that first version: model, harness or start
   model_t: float | None = None  # when the model itself first changed it
   good: bytes | None = None  # the latest version that opened, kept in memory
   harness_made: bool = False  # the harness packed or generated the current file
+  first: str = ""  # the digest of a version taken from the text of an answer that was asked for it
 
 
 @dataclass
@@ -156,7 +157,6 @@ class Ledger:
   wrapped: bool = False  # a wrapped command ran: marked processes may be left
   kept_bytes: int = 0
   t0: float = 0.0  # time.monotonic() at the start of the run
-  writer_scripts: dict[str, str] = field(default_factory=dict)  # path -> script
 
   def norm(self, path: str) -> str:
     path = str(path).strip()
@@ -634,7 +634,7 @@ def draft_bytes(path: str, draft: str) -> bytes | None:
   format. Any other format (zip, pptx, dwg, ...) is left to the model's own
   commands and scripts, and is reported as incomplete if those fail too.
   """
-  low = path.lower()
+  low, draft = path.lower(), draft.encode("utf-8", "replace").decode()  # half a surrogate pair cannot be written
   if low.endswith(TEXT_TYPES):
     return draft.encode()
   for ext, make in GENERATORS.items():
@@ -652,12 +652,22 @@ def render_check(report: dict[str, list[str]]) -> str:
   return "\n".join(lines)
 
 
+UNREVISED = "it is still the first version, written before the work was done"
+
+
+def unrevised(d: Deliverable) -> bool:
+  """Whether a file is as an answer gave it that had to hold the files before the work was done."""
+  return bool(d.first and d.good is not None and hashlib.sha256(d.good).hexdigest() == d.first)
+
+
 def final_message(ledger: Ledger, report: dict[str, list[str]], note: str = "") -> str:
   """Builds the final answer from the ledger and checker, without a model."""
   lines = ["Deliverables:"]
   for path, d in ledger.deliverables.items():
     problems = report.get(path, [])
-    state = "complete" if not problems else "INCOMPLETE (" + "; ".join(problems) + ")"
+    state = "INCOMPLETE (" + "; ".join(problems) + ")" if problems else "complete"
+    if not problems and unrevised(d):
+      state = "NOT FINISHED (" + UNREVISED + ")"
     lines.append(f"- {path}: {d.what or 'deliverable'} [{state}]")
   if ledger.facts:
     lines.append("Key results and assumptions:")
@@ -674,7 +684,26 @@ STAT_LINE = re.compile(r"^(/[^|\n]*)\|(\d+)\|(\d+)\|(\d{4}-\d\d-\d\d [^|\n]+)$",
 FORGE_DIR = "/tmp/.forge"
 START_MARK = FORGE_DIR + "/start"
 BIN = FORGE_DIR + "/bin"  # the harness's own commands for the agent (container/), last on the PATH
-WITH_BIN = f'PATH="$PATH:{BIN}"'
+# A script in calc/ finds the folder that a command runs in, for "from calc.x import y": last of
+# all, so that no file there takes the place of one of Python's own modules. The container's own
+# sitecustomize, which this one stands before, runs first.
+SITE = FORGE_DIR + "/py"
+SITE_CODE = """import os, sys
+for _p in sys.path:
+  _f = os.path.join(_p, "sitecustomize.py")
+  if os.path.dirname(os.path.abspath(_f)) != os.path.dirname(os.path.abspath(__file__)) and os.path.isfile(_f):
+    try:
+      with open(_f, encoding="utf-8") as _s:
+        exec(compile(_s.read(), _f, "exec"), {"__name__": "sitecustomize", "__file__": _f})
+    except Exception:
+      pass
+    break
+try:
+  sys.path += [p for p in dict.fromkeys([os.getcwd(), os.environ.get("FORGE_WORK", "")]) if p and p not in sys.path]
+except OSError:
+  pass
+"""
+WITH_BIN = f'PATH="$PATH:{BIN}" FORGE_WORK="$PWD" PYTHONPATH="{SITE}${{PYTHONPATH:+:$PYTHONPATH}}"'
 # The kit stages longer commands through a file, but `bash -c "$cmd"` passes the
 # command as one argument, which Linux caps at 128 KiB.
 MAX_WRAP_BYTES = 100_000
@@ -758,7 +787,7 @@ async def stat_paths(session: Any, paths: list[str]) -> dict[str, str] | None:
 async def mark_start(session: Any, ledger: Ledger) -> None:
   """Marks the run's start in the container and checks that stat works there."""
   ledger.t0 = ledger.t0 or time.monotonic()
-  result = await run(session, f"mkdir -p {BIN} && touch {START_MARK} && "
+  result = await run(session, f"mkdir -p {BIN} {SITE} && touch {START_MARK} && "
                      f"{stat_command([START_MARK])} && echo __FORGE_OK", 20)
   out = (result or {}).get("output") or ""
   ledger.stat_ok = "__FORGE_OK" in out and START_MARK in parse_stat(out)
@@ -970,7 +999,7 @@ def refreshed(archive: bytes, updates: dict[str, bytes]) -> bytes:
 
 
 def parse_drafts(text: str, ledger: Ledger) -> tuple[dict[str, str], dict[str, str]]:
-  """The backup writer's answer: ({path: file content}, {path: script})."""
+  """The files that an answer holds as blocks: ({path: file content}, {path: script})."""
   files: dict[str, str] = {}
   scripts: dict[str, str] = {}
   for kind, path, body in DRAFT_BLOCK.findall(text or ""):
@@ -1286,8 +1315,7 @@ class Rescue:
     return [line for line in out.splitlines() if line.startswith("/")]
 
   async def do_scripts(self) -> str:
-    """At most two scripts in all, each picked for what is still broken: the
-    backup writer's script for that file first, then the agent's own."""
+    """At most two of the agent's scripts, each picked for what is still broken."""
     out: list[str] = []
     ran: set[str] = set()
     await self.see_all()
@@ -1296,21 +1324,11 @@ class Rescue:
         todo = self.bad()
         if not todo or self.run_room() < 1:
           break
-        pick = None
-        for p in todo:
-          code = self.ledger.writer_scripts.get(p)
-          path = f"{FORGE_DIR}/w2_{hashlib.sha256(p.encode()).hexdigest()[:10]}.py"
-          if code and path not in ran and await self.put(path, code.encode()):
-            pick = (path, f"python3 {shlex.quote(path)}", f"the backup writer's script for {p}")
-            break
-        if pick is None:
-          found = [f for f in await self.find_scripts(todo) if f not in ran]
-          if not found:
-            break
-          pick = (found[0], ("bash " if found[0].endswith(".sh") else "python3 ") + shlex.quote(found[0]),
-                  f"the agent's script {found[0]}")
-        key, command, label = pick
-        ran.add(key)
+        found = [f for f in await self.find_scripts(todo) if f not in ran]
+        if not found:
+          break
+        command, label = ("bash " if found[0].endswith(".sh") else "python3 ") + shlex.quote(found[0]), f"the agent's script {found[0]}"
+        ran.add(found[0])
         snap = await self.snapshot(set(todo))
         result, back = None, []
         try:

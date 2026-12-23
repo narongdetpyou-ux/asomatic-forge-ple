@@ -92,21 +92,6 @@ class BudgetStopTest(unittest.TestCase):
     self.assertIn("BudgetStop", review["result"], "the refused call was the reviewer's")
     self.assertNotIn("self-check sent", review["result"], "nothing more is asked of the model")
 
-  def test_at_a_backup_writer_the_work_goes_on_until_its_next_call(self):
-    drafts = harness.Agent.write_drafts
-
-    async def during_a_command(agent, which):
-      while not agent.busy:
-        await asyncio.sleep(0.02)
-      await drafts(agent, which)
-
-    with (mock.patch.multiple(harness, WRITER_MIN_SEC=0, W1_AT=0),
-          mock.patch.object(harness.Agent, "write_drafts", during_a_command)):
-      answer, path = self.play(lambda p: tool("bash", command=f"sleep 2; printf '{MEMO[:60]}' > {p}"), refused=4)
-    self.assertEqual(self.content(path), MEMO[:60], "the command in flight finished")
-    self.assertIn(path, answer)
-    self.assertTrue([e for e in rig.rescue_check.events("writer") if "BudgetStop" in e["result"]])
-
   def test_at_the_notes_call_of_a_long_run(self):
     with mock.patch.object(harness, "COMPACT_AT_TOKENS", 40):  # NOTES_AT times this is below the 72 each answer reports
       answer, path = self.play(lambda p: tool("write_file", path=p, content=MEMO),

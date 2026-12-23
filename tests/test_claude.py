@@ -8,6 +8,9 @@ loopback only."""
 import base64
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -105,6 +108,23 @@ class Claude:
                         finish=message.get("finish") or ("tool_calls" if message.get("tool_calls") else "stop"),
                         usage={**rig.USAGE, "prompt_tokens": 5000})
     return play
+
+
+class SettingsTest(unittest.TestCase):
+  """What follows from the model, as a new process finds it."""
+
+  def settings(self, model):
+    code = ("import json, harness as h; print(json.dumps([h.TIME_CAP_SEC, h.EFFORT, h.READER_EFFORT, h.MAX_OUTPUT_TOKENS, h.READER_TOKENS, h.NOTES_SEC,"
+            " h.client.timeout, sum(h.RETRY_WAITS), h.REVIEW_FIX_REQUESTS, h.CACHE_MARK, h.pictures.LONG, h.PICTURE_BYTES >> 20, h.PICTURE_TOKENS]))")
+    own = ("TIME_CAP_SEC", "REASONING_EFFORT", "READER_EFFORT", "MAX_OUTPUT_TOKENS", "COMPACT_AT_TOKENS")
+    out = subprocess.run([sys.executable, "-B", "-c", code], cwd=os.path.dirname(harness.__file__), capture_output=True, text=True, check=True,
+                         env={**{k: v for k, v in os.environ.items() if k not in own}, "MODEL_NAME": model})
+    return json.loads(out.stdout.splitlines()[-1])
+
+  def test_the_second_stage_and_the_dev_runs(self):
+    self.assertEqual(self.settings("claude-opus-5-5"), [18000, "high", "high", 64000, 48000, 600, 1750, 2630, 120, True, 2576, 18, 4000])
+    for model in ("gemini-3.8-flash", "gemini-3.1-flash-lite", ""):
+      self.assertEqual(self.settings(model), [1200, "medium", "medium", 32000, 24000, 120, 900, 230, 40, False, 1920, 12, 1500], model)
 
 
 class ClaudeTest(RunTest):

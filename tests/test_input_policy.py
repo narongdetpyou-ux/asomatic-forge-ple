@@ -18,6 +18,13 @@ import harness  # pylint: disable=g-bad-import-order
 CUT = "[... removed to save context"
 
 
+def written(agent):
+  """A first version of a file is there: from then on old results may leave."""
+  agent.ledger.add_deliverable("/app/output/memo.md")
+  agent.ledger.deliverables["/app/output/memo.md"].model_t = 1.0
+  return agent
+
+
 def talk(agent, results):
   """The conversation after these tool results, none of which is unread."""
   agent.messages = [{"role": "system", "content": "made-up rules"}, {"role": "user", "content": "made-up task"}]
@@ -37,7 +44,7 @@ def step(agent, n, text, own=""):
 class PolicyTest(unittest.TestCase):
 
   def setUp(self):
-    self.agent = harness.Agent(rig.session("made-up task")[0])
+    self.agent = written(harness.Agent(rig.session("made-up task")[0]))
     self.asked = []  # the calls for notes: how many messages each one got
     rig.rescue_check.EVENTS.clear()
 
@@ -49,9 +56,9 @@ class PolicyTest(unittest.TestCase):
       reply.text, reply.finish = "made-up notes", "stop"
       return reply
 
-    patch = mock.patch.object(harness.Agent, "stream", notes)
-    patch.start()
-    self.addCleanup(patch.stop)
+    for patch in (mock.patch.object(harness.Agent, "stream", notes), mock.patch.object(harness, "COMPACT_AT_TOKENS", 60_000)):
+      patch.start()
+      self.addCleanup(patch.stop)
 
   def compact(self, policy="compact", force=False):
     with mock.patch.object(harness, "INPUT_POLICY", policy):
@@ -86,6 +93,30 @@ class PolicyTest(unittest.TestCase):
     self.assertFalse(self.compact())
     self.assertEqual(self.agent.messages, after, "a second cut finds nothing")
     self.assertEqual((self.plans(), self.asked), (["cut", "wait"], []))
+
+  def test_until_a_first_version_is_there_nothing_leaves_before_the_notes(self):
+    self.agent.ledger.deliverables["/app/output/memo.md"].model_t = None
+    talk(self.agent, ["x" * 8_000] * 40)
+    whole = copy.deepcopy(self.agent.messages)
+    self.assertFalse(self.compact())
+    self.assertEqual((self.agent.messages, self.plans(), self.asked), (whole, ["wait"], []))
+    self.agent.prompt_tokens = 90_001
+    self.assertTrue(self.compact())
+    self.assertEqual((self.plans(), len(self.cut())), (["wait", "cut"], 28), "then the window is what counts")
+
+  def test_the_documents_of_the_opening_stay_in_front_of_the_notes(self):
+    for full in (False, True):
+      with self.subTest(full=full):
+        talk(self.agent, ["x" * 20_000] * 14)
+        self.agent.opened = {"role": "user", "content": "[harness] The text of the project's documents: made up"}
+        self.agent.messages.insert(2, self.agent.opened)
+        self.agent.prompt_tokens, before = 90_001, self.agent.messages[:3]
+        self.agent.context_window = 1_000 if full else None
+        self.assertTrue(self.compact(force=full))
+        now = self.agent.messages
+        self.assertEqual(now[:3] == before, not full, "they leave only when the window is full")
+        self.assertIn("made-up notes", now[2 if full else 3]["content"])
+        self.assertIn(f"can be read in {harness.TEXT_DIR}", now[2 if full else 3]["content"])
 
   def test_an_unread_result_is_never_cut(self):
     talk(self.agent, ["x" * 900] * 3)
@@ -182,7 +213,7 @@ class NotesTest(unittest.TestCase):
       return (200, "text/event-stream", [answer]) if isinstance(answer, bytes) else gateway(body, {"content": answer})
 
     async def run():
-      agent = harness.Agent(rig.session("made-up task")[0])
+      agent = written(harness.Agent(rig.session("made-up task")[0]))
       talk(agent, ["x" * 20_000] * 14)
       done = []
       for size in steps:
@@ -194,7 +225,8 @@ class NotesTest(unittest.TestCase):
 
     r = rig.Rig(script)
     self.addCleanup(r.close)
-    return r.drive(run)
+    with mock.patch.object(harness, "COMPACT_AT_TOKENS", 60_000):
+      return r.drive(run)
 
   def forms(self):
     return ["with tools" if "tools" in body else "apart" for body in self.bodies]

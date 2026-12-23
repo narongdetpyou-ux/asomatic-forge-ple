@@ -5,10 +5,12 @@ All cases are made up."""
 
 import unittest
 
-import rig  # pylint: disable=unused-import  # skips on a bare Python
+import rig  # skips on a bare Python
 import evidence  # pylint: disable=g-bad-import-order
 from evidence import Evidence  # pylint: disable=g-bad-import-order
 from quantities import claims, recompute  # pylint: disable=g-bad-import-order
+
+setUpModule = rig.small_files
 
 MEMO, TABLE = "/app/memo.md", "/app/calc.csv"
 TASK = "Review the design. Write memo.md and calc.csv."
@@ -279,6 +281,20 @@ class WordingTest(unittest.TestCase):
     text = "Write r.csv and memo.docx. The register must have the columns `tag` and `rating`. Add a sheet `Loads` to b.xlsx. Write c.xlsx."
     self.assertEqual([(r.what, r.file) for r in evidence.requirements(text, "/app") if r.kind == "part"],
                      [("column tag", "r.csv"), ("column rating", "r.csv"), ("sheet Loads", "b.xlsx")])
+
+  def test_columns_between_one_pair_of_marks(self):
+    text = "Deliver r.csv with the columns `id, clause, items_bound`. Write c.xlsx with the sheets `Loads, live` and `Checks`."
+    self.assertEqual([(r.what, r.file) for r in evidence.requirements(text, "/app") if r.kind == "part"],
+                     [("column id", "r.csv"), ("column clause", "r.csv"), ("column items_bound", "r.csv"), ("sheet Loads, live", "c.xlsx"), ("sheet Checks", "c.xlsx")])
+
+  def test_an_item_in_bold_is_a_sheet_only_as_a_heading(self):
+    text = ("## Deliverable\n\nWrite c.xlsx. It must have these sheets:\n\n* **Loads**: `zone`, `area`\n* **`Checks`**: one row for each check\n\nWhat two of the"
+            " names mean, for everybody who reads the book:\n\n* **`Demand_kW`** is the largest demand of the pumps.\n* **`Loads` gives what was found** in the field\n")
+    self.assertEqual([r.what for r in evidence.requirements(text, "/app") if r.kind == "part"], ["sheet Loads", "column zone", "column area", "sheet Checks"])
+
+  def test_what_a_word_file_is_made_of_is_no_file_to_deliver(self):
+    text = "Deliver pack.zip, which contains memo.docx. Without Word, zip the texts `[Content_Types].xml`, `_rels/.rels` and `word/document.xml` to a .docx."
+    self.assertEqual([r.file for r in evidence.requirements(text, "/app") if r.kind == "member"], ["memo.docx"])
 
   def test_a_fixed_form_of_the_answer(self):
     for texts, want in ((FORMS, True), (FREE, False)):

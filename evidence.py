@@ -25,10 +25,14 @@ import posixpath
 import re
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
-from typing import Any, Iterator
+from typing import Any, Collection, Iterator
 
 import crosscheck
 import forge
+import guards
+import owncheck
+import reader
+from guards import xl_cells as _xl_cells
 from quantities import (NOT_OK, VALUE, WORD, Claim, about, apart, case, claims, clean, comparable, compare, dims, key_unit, key_words,
                         measure, number, recompute, ridden, unit_of, untrue)
 
@@ -164,7 +168,8 @@ _PART = [(kind, re.compile(r"\b(?:" + words + r")\b(?:\s+(?!per\b|as\b|from\b|in
           re.compile(r"\b(?i:" + words + r")\b[^.:\ue001]{0,30}:\s*((?:[A-Z][A-Z0-9_\-]+|[a-z]+(?:_[a-z0-9]+)+)"
                      r"(?:,\s*(?:and\s+)?(?:[A-Z][A-Z0-9_\-]+|[a-z][a-z0-9_]+))+)"))
          for kind, words in _KIND_WORDS.items()]
-_BOLD_ITEM = re.compile(r"\W{0,6}(\ue001\ue002*)\s*:?\s*" + _LIST + "?")
+_BOLD_ITEM = re.compile(r"\W{0,6}(\ue001\ue002*)(?=\s*(?:[:(\u2013\u2014-]|\ue001|$))\s*:?\s*" + _LIST + "?")
+_OF_FORMAT = re.compile(r"\[Content_Types\]|(?:.*/)?_rels/|(?:word|xl|ppt|docProps)/")  # what a .docx, .xlsx or .pptx is made of
 _PART_FILES = {"sheet": ("xlsx", "xlsm", "xls"), "column": ("xlsx", "xlsm", "xls", "csv", "tsv", "docx", "md", "pdf"),
                "section": ("docx", "md", "pdf", "txt", "html", "tex"), "layer": ("dxf", "dwg", "ifc", "geojson"),
                "key": ("json", "geojson", "yaml", "yml", "xlsx", "csv")}
@@ -337,7 +342,7 @@ def named(text: str) -> tuple[Named, ...]:
     for m, folder in sorted(spots, key=lambda x: x[0].start()):
       group = next(i for i, g in enumerate(m.groups(), 1) if g)
       name, start, end = m[group].strip(), m.start(group), m.end(group)
-      if re.match(r"(?i)https?:|www\.", name) or re.search(r"[<>{}*?\u2026]|\.\.\.", name):
+      if re.match(r"(?i)https?:|www\.", name) or re.search(r"[<>{}*?\u2026]|\.\.\.", name) or _OF_FORMAT.match(name):
         continue
       # the sentence around the name, as far as it can matter
       before = b.text[max([start - 600, 0] + [x for _, x in stops if x <= start]):start]
@@ -467,7 +472,18 @@ def _parts(b: _Block, book: bool) -> list[tuple[str, str, int, int, int, int]]:
       for one in re.finditer(r"[\w\-]+", m[1]):
         if one[0] != "and":
           out.append((kind, one[0], m.start(1) + one.start(), m.start(1) + one.end(), *m.span()))
-  return [p for p in out if not _FILE.fullmatch(p[1]) and "/" not in p[1] and WORD.search(p[1])]
+  # `id, document, clause` between one pair of marks are three columns
+  out = [(kind, one.strip(" `"), *more) for kind, name, *more in out for one in (name.split(",") if kind in ("column", "key") else [name])]
+  return [p for p in out if not _FILE.fullmatch(p[1]) and not re.search("[/`]", p[1]) and WORD.search(p[1]) and (p[0] != "sheet" or len(p[1]) <= 31)]
+
+
+@functools.lru_cache(maxsize=256)
+def _pattern(name: str, text: str) -> str:
+  """The file names that a name in the task stands for: in LOADS_W.xlsx "for each
+  wing W" the W is another word in each file."""
+  plain = re.sub(r"[*`]", "", text)
+  each = lambda word: re.fullmatch(r"[A-Z]|N+|X+|ID|NAME", word) and re.search(rf"\b(?:each|every|per|all|any)\b[^.\n]{{0,80}}?(?<![\w.-]){word}(?![\w.-])", plain)
+  return "".join(r"[\w\-]+" if each(word) else re.escape(word) for word in re.split(r"([^A-Za-z0-9]+)", posixpath.basename(name)))
 
 
 def requirements(text: str, workdir: str = "/", more: list[dict[str, Any]] | None = None) -> list[Requirement]:
@@ -634,23 +650,6 @@ def _grams(text: str) -> list[int]:
   return [hash(tuple(words[i:i + RUN])) for i in range(len(words) - RUN + 1)]
 
 
-def _xl_cells(row: str) -> list[tuple[str, str, str, bool]]:
-  """The cells of one workbook row as the text extraction writes it: (column,
-  value, formula, whether the formula has no saved value)."""
-  marks, last, out = [], 0, []
-  for m in re.finditer(r"(?:^|; )([A-Z]{1,3})=", row):
-    col = 0
-    for letter in m[1]:
-      col = col * 26 + ord(letter) - 64
-    if col > last:  # "; V=0.5" inside a cell's text is not the next cell
-      marks, last = marks + [m], col
-  for m, after in zip(marks, marks[1:] + [None]):
-    body = row[m.end():after.start() if after else len(row)]
-    f = re.search(r"\s*\[=(.*?)(, no saved value)?\]$", body)
-    out.append((m[1], body[:f.start()] if f else body, f[1] if f else "", bool(f and f[2])))
-  return out
-
-
 def _sections(text: str) -> list[tuple[str, str]]:
   """An extracted text by member, sheet, page or slide: (its name, its text)."""
   marks = list(_PART_MARK.finditer(text))
@@ -727,7 +726,12 @@ def uses(command: str, script: bool = False) -> list[str]:
   return out
 
 
-TASK_TEXT = "the task itself"  # its file holds the same words as the instruction
+def _long_lines(text: str) -> frozenset[int]:
+  """The lines of a text that have enough words to be known again, each as a hash."""
+  return frozenset(hash(tuple(found)) for found in (guards.words(line)[:40] for line in text.split("\n") if len(line) >= 60) if len(found) >= 12)
+
+
+TASK_TEXT = reader.TASK  # its file holds the same words as the instruction
 
 
 class Sources:
@@ -745,6 +749,8 @@ class Sources:
     self.words: dict[str, int] = {}  # a word or number -> the same
     self.heads: set[str] = set()  # the files whose names an output puts before their text
     self.readable: set[str] = set()  # the sources whose text could be compared
+    self.texts: dict[str, str] = {}  # what `read` was given last
+    self.shown: list[tuple[frozenset[int], list[float]]] = []  # of each output: its long lines, as hashes, and its numbers
     self.printed: set[str] = set()  # those whose text the harness itself gave the model
     self.named: set[str] = set()  # those that a command names as something to read, of `used` as far as `counted`
     self.counted = 0
@@ -777,6 +783,7 @@ class Sources:
     if not parts:
       return  # a listing: its names are in the text of an index or a transmittal too
     self.heads.update(_PREFIX.findall(output))
+    self.shown.append((_long_lines(output), sorted(set(guards.numbers(output)))[:5000]))
     for gram in _grams(output):
       self.seen.setdefault(gram, n)
     for word in _words(output):
@@ -808,6 +815,7 @@ class Sources:
     """Sets each source's state from its own text (as a script extracted it) and
     what the tools showed. A source without a text is judged by the commands."""
     marks, first, bags, given, turn = {}, {}, {}, set(), self.turn
+    self.texts = texts
     for path, text in texts.items():
       self.go_on(turn)
       if path not in self.refs or _NO_TEXT.match(text):
@@ -956,6 +964,11 @@ class Unit:
   @property
   def ext(self) -> str:
     return posixpath.splitext(self.name)[1].lower().lstrip(".")
+
+
+def no_text(text: str) -> bool:
+  """Whether the text extraction gave only the reason why there is none."""
+  return bool(_NO_TEXT.match(text))
 
 
 def partly_read(text: str) -> bool:
@@ -1185,8 +1198,17 @@ def _has_part(unit: Unit, kind: str, name: str) -> bool | None:
 
 
 SHOWN = 8  # findings in one message, at most
+NEWS, AGAIN = 5, 3  # points told with one command's result, and checks until one that stays is told again
+# What is told as soon as a file shows it. The rest waits until the files should be whole.
+SECOND = frozenset(("rule", "point"))  # what the second reader found (reader.py)
+EARLY = frozenset(("error value", "no saved value", "working", "untrue", "garbled", "record", *guards.RANK, *SECOND))
+HOLLOW = frozenset(("thin", "one row", "no rows", "same rows"))  # a file or a table that is there and, where that is sure, holds next to nothing
+COUNTED = frozenset(("error value", "no saved value", *HOLLOW, "register", "open", "blank", "rule", "record"))  # their words say how much is left
 _WHOLE = re.compile(r"(?:buildings?|blocks?|towers?|sites?|phases?|options?|alternatives?|schemes?) ")  # what a whole task may be about
 FINAL = "(final message)"
+READER_SAYS = ("[harness] A second engineer has read the saved files against the task and the project's documents, without seeing how you worked. This"
+               " reader can be mistaken: for each point open the source at the quoted place and decide. Then change the files, or keep your work and"
+               " say in one line of your summary why. The most important first:")
 
 
 class Evidence:
@@ -1210,6 +1232,22 @@ class Evidence:
     self.checked = 0  # readable files in the last check
     self.standing: dict[str, int] = {}  # how many of their numbers are given, derived, assumed or only stated
     self.unread: list[str] = []  # files whose text could not be read
+    self.library = guards.Library()
+    # unit -> version and library, signs, its tables' numbers, and how many rows each of them has
+    self.signs: dict[str, tuple[tuple[str, int], list[guards.Sign], tuple[float, ...], dict[str, int]]] = {}
+    self.told: dict[tuple[str, ...], tuple[str, int, tuple[str, ...]]] = {}  # what the model was told: the words, the checks since, the files
+    self.found: list[Unit] = []  # the files as the last check saw them
+    self.records: dict[str, str] = {}  # the agent's own records (guards.RECORDS): name -> text
+    self.own: tuple[int, str] | None = None  # what its own check of its files said last: take_own()
+    self.reports: dict[str, str] = {}  # what a program says of the building models among the files, by path
+    self.stubs: dict[str, str] = {}  # those of them that hold next to nothing, and what they hold
+    self.looked_up: dict[str, tuple[tuple[str, int], guards.Record]] = {}  # record -> its text and the library, what was found
+    self.points: list[reader.Point] = []  # what the second reader holds against them
+    self.rules: list[reader.Rule] = []  # and the rules it wants counted
+    self.counted: set[tuple[str, ...]] = set()  # those that the last check could count
+    self.quick = False  # whether the last check left out the comparisons between the files and with the sources
+    self.compared: set[tuple[str, ...]] = set()  # what they found when they were last made
+    self.read_versions: dict[str, str] = {}  # the files that it read
 
   def stop(self) -> None:
     """Gives up a comparison that runs in a thread: it ends at its next step."""
@@ -1273,8 +1311,7 @@ class Evidence:
   def _owners(self, r: Requirement, found: list[Unit]) -> list[Unit]:
     """The files a requirement is about."""
     if r.file:
-      name = posixpath.basename(r.file).lower()
-      return [u for u in found if u.name.lower() == name]
+      return [u for u in found if re.fullmatch(_pattern(r.file, self.task), u.name, re.I)]
     kind = r.what.split(" ", 1)[0]
     return [u for u in found if u.ext in _PART_FILES.get(kind, _PART_FILES["sheet"])]
 
@@ -1305,7 +1342,8 @@ class Evidence:
       yield finding(r, 0 if forge.broken(faults) else 1, "file" if forge.broken(faults) else "content", status,
                     f"is {faults[0]}" if gone else "has this problem: " + "; ".join(faults), path)
     for r in self.requirements:
-      if r.kind == "member" and archives and r.file.lower() not in names and not self._inside(r.file, files, archives):
+      if (r.kind == "member" and archives and not any(re.fullmatch(_pattern(r.file, self.task), name, re.I) for name in names)
+          and not self._inside(_pattern(r.file, self.task), files, archives)):
         yield finding(r, 0, "member", "uncertain" if any(_CUT.search(files[a]) for a in archives) else "confirmed",
                       f"has no member {r.file}", archives[0])
       elif r.kind == "type" and found and not any(u.ext in _SAME_TYPE.get(r.what, (r.what,)) for u in found):
@@ -1336,8 +1374,8 @@ class Evidence:
                           f"is about {size} {r.unit}s long, and the limit is {r.value:g}", papers[0].key)
 
   @staticmethod
-  def _inside(name: str, files: dict[str, str], archives: list[str]) -> bool:
-    return any(re.search(r"^### member: (?:.*/)?" + re.escape(name) + r" \(", files[a], re.M | re.I) for a in archives)
+  def _inside(pattern: str, files: dict[str, str], archives: list[str]) -> bool:
+    return any(re.search(r"^### member: (?:.*/)?" + pattern + r" \(", files[a], re.M | re.I) for a in archives)
 
   # numbers across files
 
@@ -1519,6 +1557,194 @@ class Evidence:
     text = (self.task + "\n" + "\n".join(u.text for u in found if u.ext != "py")).lower()
     return sum(bool(re.search(r"\b" + w, text)) for w in words - {"report", "package", "record", "records", "data", "file"})
 
+  # signs of work that was not done
+
+  def _signs(self, found: list[Unit]) -> Iterator[Finding]:
+    """What guards.py finds: one point for each thing, however many files show it."""
+    sources, turn = self.sources, self.sources.turn
+    texts = {TASK_TEXT: self.task, **{path: text for path, text in sources.texts.items() if not _NO_TEXT.match(text)}}
+    partial = [path for path, text in texts.items() if partly_read(text)]
+    self.library.take(texts, all(path in sources.readable for path in sources.refs) and not partial, partial)
+    papers = [u for u in found if u.ext in guards.PROSE]
+    pools: list[list[float]] | None = None
+    signs: dict[tuple[str, str], list[tuple[Unit, guards.Sign]]] = {}
+    prints: dict[tuple[str, tuple[float, ...]], list[Unit]] = {}
+    rows: dict[tuple[str, str], tuple[Unit, int]] = {}  # (file, sheet) -> how many rows it has; a file and its copy in an archive count once
+    for u in found:
+      if u.ext in ("py", "sql", "log"):
+        continue
+      sources.go_on(turn)
+      stamp, kept = (u.version, self.library.edition), self.signs.get(u.key)
+      if kept is None or kept[0] != stamp or not u.version:
+        tables = guards.tables(u.ext, u.text)
+        own = [x for x in (*map(guards.same_rows, tables), guards.no_rows(u.ext, u.text), guards.thin(u.name, u.ext, u.text)) if x]
+        own += list(guards.left_open(u.ext, u.text))
+        own += [] if partly_read(u.text) else [x for t in tables for x in guards.wrong_total(t)]  # not of rows that were left out
+        own += [x for x in (guards.register(t, self.library, lambda: sources.go_on(turn)) for t in tables[:20]) if x]
+        own += [x for x in (guards.signed(u.text, self.library),) if x]
+        if u in papers:
+          own += list(itertools.islice(guards.misquoted(u.text, self.library, lambda: sources.go_on(turn)), 6))
+          own += list(itertools.islice(guards.misnamed(u.text, self.library), 6))
+        kept = self.signs[u.key] = (stamp, own, guards.prints(tables), guards.sizes(u.ext, u.text))
+      for x in kept[1]:
+        signs.setdefault((x.kind, x.topic or x.quote), []).append((u, x))
+      if kept[2]:
+        prints.setdefault((u.ext, kept[2]), []).append(u)
+      rows.update({(u.name, sheet): (u, n) for sheet, n in kept[3].items()})
+    if single := guards.one_row({key: n for key, (_, n) in rows.items()}):
+      signs[(single.kind, single.topic)] = [(next(u for u, n in rows.values() if n == 1), single)]
+    for path, said in self.stubs.items():
+      yield Finding("", guards.RANK["thin"], "thin", "confirmed", said, path, method="opened with IfcOpenShell", version=self._version(path), topic=f"thin {path}")
+    for same in prints.values():
+      names = list(dict.fromkeys(u.name for u in same))
+      if len(names) > 1:  # one name twice is a file and its copy in an archive
+        signs[("same files", names[0])] = [(same[0], guards.Sign("same files", "holds the same numbers as " + ", ".join(names[1:5]) + ", under another name:"
+                                                                 " work each file out from its own inputs, or say why they are the same", topic=names[0]))]
+    stems: set[str] = set()
+    for u in papers:
+      stem = posixpath.splitext(u.name)[0]
+      if stem in stems:
+        continue  # the same paper as .md, .docx and .pdf
+      stems.add(stem)
+      sources.go_on(turn)
+      if pools is None:
+        own_lines = frozenset().union(*(_long_lines(p.text) for p in papers))
+        pools = [self.library.numbers(), sorted(n for d in found if d.ext not in guards.PROSE for n in guards.numbers(d.text)),
+                 # an output that shows the paper itself proves nothing about its numbers
+                 sorted(n for lines, numbers in sources.shown if len(lines & own_lines) < 2 for n in numbers)]
+      sign = guards.unshown(u.text, pools)
+      if sign:
+        signs[(sign.kind, u.key)] = [(u, sign)]
+    for (kind, topic), same in signs.items():
+      same = sorted(same, key=lambda it: not it[1].sure)  # the place where it is sure stands for the others
+      u, x = same[0]
+      also = [n for n in dict.fromkeys(v.name for v, _ in same[1:]) if n != u.name][:3]
+      yield Finding("", guards.RANK[kind], kind, "confirmed" if x.sure else "uncertain", x.problem + (f" (the same in {' and '.join(also)})" if also else ""),
+                    u.key, x.where, file_quote=x.quote[:300], other_quote=x.source[:300], method="signs of unfinished work", version=u.version,
+                    topic=f"{topic} {u.key if x.topic else ''}".strip(), others=tuple(v.key for v, _ in same[1:]))
+
+  def _recorded(self) -> Iterator[Finding]:
+    """What is not right, or still open, in the agent's own records."""
+    turn = self.sources.turn
+    for name, text in self.records.items():
+      stamp, kept = (text, self.library.edition), self.looked_up.get(name)
+      if kept is None or kept[0] != stamp:
+        kept = self.looked_up[name] = (stamp, guards.record(name, text, self.library, lambda: self.sources.go_on(turn)))
+      found = kept[1]
+      few = lambda items: "; ".join(items[:5]) + (f"; and {len(items) - 5} more" if len(items) > 5 else "")
+      if found.wrong:
+        yield Finding("", 2, "record", "confirmed", f"has {len(found.wrong)} of {found.lines} lines whose quote does not stand in the document that they name: "
+                      f"{few(found.wrong)}. Read those places again, and where a value was wrong correct what was made with it", name,
+                      method="looked up", topic=f"{name} quotes")
+      if found.other:
+        yield Finding("", 3, "record", "uncertain", f"has {len(found.other)} of {found.lines} lines whose value is not in their quote: {few(found.other)}", name,
+                      method="looked up", topic=f"{name} values")
+      if found.open:
+        yield Finding("", 3, "record open", "uncertain", f"has {len(found.open)} of {found.lines} lines without {'a value' if 'inputs' in name else 'a yes'}: "
+                      f"{few(found.open)}. The deliverables have to say the same: neither a value nor a pass where the record is open", name,
+                      method="counted", topic=f"{name} open")
+
+  # the second reader
+
+  def take_reading(self, points: list[dict[str, Any]], rules: list[dict[str, Any]], cut: Collection[str] = ()) -> dict[str, Any]:
+    """Takes what the second reader says of the files as the last check saw them:
+    the points whose quotes are there, and the rules that rows break. `cut`: the files
+    that it did not see to their end. Returns what to trace of it."""
+    docs, files = self.library.flat(), {u.key: self._flat(u) for u in self.found}
+    self.read_versions = dict(self.versions)
+    tables = {u.key: guards.tables(u.ext, u.text) for u in self.found}
+    registers = [u for u in self.found if guards.has_register(u.text)]  # only a register can lack a requirement, and only one that was read whole
+    listed = registers and not any(u.key.split("::")[0] in cut for u in registers)
+    rows = [row for u in registers for t in tables[u.key] for row in guards.rows_of(t, self.library)]
+    self.points, gone = reader.sift([p for p in points if listed or p.get("verdict") != "unlisted"], docs, files, lambda said, path: guards.registered(said, path, rows))
+    self.rules, uncounted = reader.rules(rules, docs, files)
+    uncounted += [f"no table has its columns: {r.row[:80]}" for r in self.rules if not reader.counted(r, tables)]
+    verdicts = [str(p.get("verdict")).lower()[:12] for p in points]
+    n = max([int(f.id[1:]) for f in [*self.findings.values(), *self.sent] if f.id] or [0])
+    for f in self._second(self.found):
+      if f.key() not in self.findings:
+        n += 1
+        f.id, self.findings[f.key()] = f"F{n}", f
+    return {"verdicts": {v: verdicts.count(v) for v in dict.fromkeys(verdicts)}, "points": reader.listed(f"{p.verdict}: {p.problem}" for p in self.points),
+            "left_out": reader.listed(gone + uncounted), "rules": len(self.rules), "broken": reader.listed(f.problem for f in self.findings.values() if f.kind == "rule")}
+
+  def _flat(self, unit: Unit) -> str:
+    """What the second reader's quotes of a file are looked up in."""
+    return reader.flat(unit.name, unit.text + "\n" + self.reports.get(unit.key, ""))
+
+  def _second(self, found: list[Unit]) -> Iterator[Finding]:
+    """The second reader's points that the files still show, and its rules, counted anew."""
+    by_key = {u.key: u for u in found}
+    tables = {u.key: guards.tables(u.ext, u.text) for u in found} if self.rules else {}
+    self.counted = set()
+    for rule in self.rules:
+      for key, (of, broken) in reader.counted(rule, tables).items():
+        topic = f"{key} {rule.row} {rule.only}"
+        self.counted.add(("rule", topic))
+        if broken:
+          yield Finding("", 1, "rule", "uncertain", reader.told(rule, of, broken, self._path(key)), key, file_quote=rule.words, method="counted by code",
+                        version=by_key[key].version, topic=topic)
+    for p in self.points:
+      u = by_key.get(p.file)
+      if p.says and (u is None or not reader.stands(p.says, self._flat(u))):
+        continue  # the file does not say it any more
+      # whether something that was missing is there now, this cannot tell once a file has changed
+      seen = p.says or self.versions == self.read_versions
+      yield Finding("", 1 if p.verdict != "not shown" else 2, "point", "uncertain" if seen else "not_checked", reader.line(p, self._path), p.file,
+                    file_quote=p.says, other_quote=p.needs, method="read by a second reader", version=self._version(p.file) if p.file else "",
+                    topic=f"{p.file} {p.says or p.needs}")
+
+  # the agent's own check
+
+  def take_own(self, own: tuple[int, str] | None) -> None:
+    """Takes what the agent's own check says of the files as they are now: how many
+    misses, and the first of them. None when that is not known."""
+    self.own = own
+    old = next((f for f in self.findings.values() if f.kind == "own"), None)
+    self.findings = {key: f for key, f in self.findings.items() if f.kind != "own"}
+    for f in self._own():
+      f.id = old.id if old else f"F{1 + max([int(x.id[1:]) for x in [*self.findings.values(), *self.sent] if x.id] or [0])}"
+      self.findings = {f.key(): f, **self.findings}
+
+  def _own(self) -> Iterator[Finding]:
+    if self.own and self.own[0]:
+      n, lines = self.own
+      yield Finding("", 1, "own", "confirmed", f"{owncheck.SCRIPT} still finds {n} miss{'es' * (n > 1)} in the saved files" + (f": {lines}" if lines else ""),
+                    "", method="the agent's own check", topic="own check")
+
+  def _path(self, path: str) -> str:
+    """A file's name in a message: a project file's within the project."""
+    if path == FINAL:
+      return "Your answer"
+    return path if path in self.versions else path.split("::")[-1] if "::" in path else path.removeprefix(self.workdir.rstrip("/") + "/")
+
+  def standing_points(self, limit: int = 5) -> list[str]:
+    """What the saved files still show, as short lines for the end of a run: what code
+    is sure of, places left open, and what the second reader said."""
+    found = [f for f in self.findings.values() if f.file != FINAL and f.kind != "record" and (
+        f.status == "confirmed" and f.rank <= 2 or f.status == "uncertain" and f.kind in {"open", "blank", "same rows", "same files", "signed", *SECOND})]
+    found.sort(key=lambda f: (f.rank, f.kind == "point"))
+    return [self._line(f)[:300] for f in found[:limit]] + ([f"and {len(found) - limit} more"] if len(found) > limit else [])
+
+  def hollow(self) -> list[str]:
+    """What is as good as missing in the saved files, as short lines."""
+    return [self._line(f)[:400] for f in self.findings.values() if f.kind in HOLLOW and f.status == "confirmed" and f.file != FINAL]
+
+  def second(self) -> list[Finding]:
+    """What is open of what the second reader found."""
+    return [f for f in self.findings.values() if f.kind in SECOND and f.status == "uncertain"]
+
+  def reading(self, left: str = "") -> str:
+    """The message with what the second reader found, for a model that is still at
+    work; "" when nothing is open."""
+    open_ = self.second()
+    if not open_:
+      return ""
+    for f in open_:
+      self.told[f.key()] = (f.problem, 0, (f.file, *f.others))
+    return "\n".join([READER_SAYS, *(f"{i}. {f.problem}" for i, f in enumerate(open_, 1)),
+                      "Leave what these points do not touch as it is." + (f" About {left} are left." if left else "") + " Then go on with your work."])
+
   # everything
 
   def _version(self, key: str) -> str:
@@ -1529,18 +1755,19 @@ class Evidence:
     return posixpath.basename(key.split("::")[-1]) if key != FINAL else "your answer"
 
   def check(self, files: dict[str, str], problems: dict[str, list[str]], final: str = "",
-            versions: dict[str, str] | None = None, guessed: set[str] | None = None) -> list[Finding]:
+            versions: dict[str, str] | None = None, guessed: set[str] | None = None, quick: bool = False) -> list[Finding]:
     """Compares the task, the sources and the files as they are now.
 
     `files` maps each deliverable to its extracted text, `problems` to what the
     file check found, `versions` to its size and time. A finding of a file's
-    former version is gone, or `resolved` when it had been sent.
+    former version is gone, or `resolved` when it had been sent. `quick`: only
+    what each file shows by itself, for use between two commands.
     """
     self.versions = versions or {}
     found = [u for path, text in files.items() for u in units(path, text, self._version(path))]
     self.unread = [u.key for u in found if _NO_TEXT.match(u.text) and not u.text.startswith("[missing")]
     found = [u for u in found if u.key not in self.unread and not u.text.startswith("[missing")]
-    self.checked, self.texts, self.standing = len(found), {u.key: u.text for u in found}, {}
+    self.checked, self.texts, self.standing, self.found = len(found), {u.key: u.text for u in found}, {}, found
     new: list[Finding] = []
     numbers: dict[str, list[Claim]] = {}
     turn = self.sources.turn
@@ -1555,10 +1782,15 @@ class Evidence:
         for c in kept[2]:
           self.standing[c.status] = self.standing.get(c.status, 0) + 1
     told: set[int] = set()
-    for part in (self._wanted(found, files, problems, guessed or set()), self._crossed(numbers, told), self._compared(numbers, told),
-                 self._given(numbers), self._read(found, final)):
+    for part in (self._own(), self._wanted(found, files, problems, guessed or set()), self._signs(found), self._recorded(), self._second(found)):
       new += part
       self.sources.go_on(turn)
+    alone = {f.key() for f in new}
+    for part in () if quick else (self._crossed(numbers, told), self._compared(numbers, told), self._given(numbers), self._read(found, final)):
+      new += part
+      self.sources.go_on(turn)
+    self.compared = self.compared - alone if quick else {f.key() for f in new} - alone
+    self.quick = quick
     before, self.findings = self.findings, {}
     for f in sorted(new, key=lambda f: (f.rank, f.status != "confirmed", f.file)):
       if f.key() not in self.findings:
@@ -1571,22 +1803,64 @@ class Evidence:
         n += 1
         f.id = f"F{n}"
     seen = {FINAL, ""} | {u.key for u in found} | {u.key.split("::")[0] for u in found}
-    for f in self.sent:  # gone from the files as they are now, or not to be seen in them
+    for f in [] if quick else self.sent:  # gone from the files as they are now, or not to be seen in them
       f.status = (self.findings[f.key()].status if f.key() in self.findings
                   else "resolved" if all(x in seen or x.split("::")[0] in seen - set(self.unread) for x in (f.file, *f.others)) else "not_checked")
     return list(self.findings.values())
 
-  def message(self, left: str = "", limit: int = SHOWN) -> str:
-    """The findings for the model, as one short message; "" when nothing is to be
-    fixed. `left` says what is left of the run, such as "12 minutes"."""
-    sure = [f for f in self.findings.values() if f.status == "confirmed" and f.rank <= 4][:limit]
-    maybe = [f for f in self.findings.values() if f.status == "uncertain" and f.rank <= 3][:max(0, min(3, limit - len(sure)))]
-    if not sure:
+  def news(self, every: bool = False, limit: int = NEWS) -> str:
+    """What the last check found and the model was not told yet, as a note for the
+    result of the command that changed the files; "" when there is none.
+
+    A point is told once, and again when less of it is left or it stays for AGAIN
+    checks. `every`: also what is still missing, once the files should be whole.
+    """
+    early = lambda f: f.kind in EARLY or f.kind in ("file", "content") and not re.match(r"is (?:missing|empty)", f.problem) and forge.UNREVISED not in f.problem
+    now = {f.key(): f for f in self.findings.values() if f.status in ("confirmed", "uncertain") and f.rank <= 4 and f.kind not in ("blanket", "own")
+           and (every or early(f)) and f.file != FINAL}
+    # fixed is what the files as they are now do not show any more: not what this
+    # check did not look for, or could not read
+    seen = {"", *self.records} | {u.key for u in self.found} | {u.key.split("::")[0] for u in self.found}
+    gone = [key for key, (_, _, files) in self.told.items()
+            if key not in self.findings and not set(files) & set(self.unread) and not (self.quick and key in self.compared)]
+    fixed = [key for key in gone if set(self.told[key][2]) <= seen and (key[0] != "rule" or key in self.counted)]
+    for key in gone:
+      del self.told[key]
+    new = [f for key, f in now.items() if key not in self.told]
+    moved = [f for key, f in now.items() if key in self.told and self.told[key][0] != f.problem and f.kind in COUNTED]
+    stays = [f for key, f in now.items() if key in self.told and f not in moved and self.told[key][1] + 1 >= AGAIN]
+    for key, (words, times, files) in self.told.items():
+      self.told[key] = (words, times + 1, files)
+    order = sorted(new + moved, key=lambda f: (f.rank, f.status != "confirmed"))[:limit]
+    again = stays[:max(0, limit - len(order))]
+    if not order and not again and not fixed:
       return ""
-    files = any(f.file != FINAL for f in sure + maybe)
+    for f in order + again:
+      self.told[f.key()] = (f.problem, 0, (f.file, *f.others))
+    lines = ["[harness] The saved files were checked after this command."
+             + (f" {len(fixed)} point{'s' * (len(fixed) > 1)} told before {'are' if len(fixed) > 1 else 'is'} fixed." if fixed else "")
+             + (" Put these right while you have the numbers at hand; one that is mistaken may stay as it is:" if order else "")]
+    lines += [f"- {self._line(f)[:600]}" for f in order]
+    if again:
+      lines.append("Still there:")
+      lines += [f"- {self._line(f)[:240]}" for f in again]
+    return "\n".join(lines)
+
+  def message(self, left: str = "", limit: int = SHOWN, without: Collection[str] = ()) -> str:
+    """The findings for the model, as one short message; "" when nothing is to be
+    fixed. `left` says what is left of the run, such as "12 minutes". `without`:
+    kinds that the model has just answered for."""
+    sure = [f for f in self.findings.values() if f.status == "confirmed" and f.rank <= 4 and f.kind not in without][:limit]
+    second = self.second()
+    maybe = [f for f in self.findings.values() if f.status == "uncertain" and f.rank <= 3 and f.kind not in SECOND][:max(0, min(3, limit - len(sure)))]
+    if not sure and not second:
+      return ""
+    files = any(f.file != FINAL for f in sure + maybe + second)
     lines = [f"[harness] {'The saved files were' if files else 'Your answer was'} compared with the task and with what your commands"
-             " showed. Fix these points, most important first:"]
+             " showed. Fix these points, most important first:"] if sure else []
     lines += [f"{i}. {self._line(f)}" for i, f in enumerate(sure, 1)]
+    if second:
+      lines += [READER_SAYS.removeprefix("[harness] ") if sure else READER_SAYS] + [f"{i}. {f.problem}" for i, f in enumerate(second, len(sure) + 1)]
     if maybe:
       lines += ["Look at these too; they may be right as they are:"] + [f"- {self._line(f)}" for f in maybe]
     if any(f.kind == "conflict" for f in sure + maybe):
@@ -1597,10 +1871,12 @@ class Evidence:
                  + " If a point is mistaken, keep your work and say why in one line."
                  + (f" About {left} are left." if left else "")
                  + f" Then answer again with your {'summary' if files else 'complete answer'}.")
-    self.sent = sure + maybe
+    self.sent = sure + second + maybe
     return "\n".join(lines)
 
   def _line(self, f: Finding) -> str:
+    if f.kind in SECOND:
+      return f.problem
     where = self._short(FINAL) if f.file == FINAL else f.file if "::" not in f.file else f"{posixpath.basename(f.file.split('::')[1])} in {posixpath.basename(f.file.split('::')[0])}"
     text = (f"{where}{', ' + f.where if f.where else ''} " if where else "") + f.problem + "."
     if f.task_quote and f.task_quote not in text:
@@ -1608,17 +1884,20 @@ class Evidence:
     if f.file_quote and f.kind not in ("working", "untrue"):
       text += f' It says: "{f.file_quote[:200]}".'
     if f.other_quote:
-      text += f' The other says: "{f.other_quote[:200]}".'
+      text += f' The {"project file" if f.kind == "quotation" else "other"} says: "{f.other_quote[:200]}".'
     return text
 
-  def open_points(self) -> list[str]:
+  def open_points(self, second: bool = False, end: bool = False) -> list[str]:
     """What the files still show of the points sent to the model, and what its
-    fix round broke. The words are those of the last check."""
+    fix round broke. The words are those of the last check. `second`: with those of
+    the second reader, which are no more than an opinion. `end`: for the reader of
+    the finished work, who sees for himself how much a file says."""
     if not self.sent:
       return []
-    keys = {f.key() for f in self.sent if f.status == "confirmed"}
-    points = [f for f in self.findings.values() if f.key() in keys or f.status == "confirmed" and f.rank <= 1]
-    return [f"{self._short(f.file) + ' ' if f.file else ''}{f.problem[:500]}" for f in points][:3]
+    keys = {f.key() for f in self.sent if f.status == "confirmed" or second and f.kind in SECOND and f.status == "uncertain"}
+    points = [f for f in self.findings.values() if (f.key() in keys or f.status == "confirmed" and f.rank <= 1)
+              and not (end and f.kind in ("thin", "one row"))]
+    return [f"{self._short(f.file) + ' ' if f.file and f.kind not in SECOND else ''}{f.problem[:500]}" for f in points][:3]
 
   def summary(self) -> dict[str, Any]:
     """Counts and short lines for a trace; no source text."""

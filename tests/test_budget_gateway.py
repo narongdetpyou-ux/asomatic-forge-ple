@@ -497,7 +497,7 @@ class WayRoundTest(GatewayCase):
     return sum(sum(self.books(role)["requests"].values()) for role in budget.ROLES)
 
   def test_requests_that_fit_only_one_by_one(self):
-    """The agent's call waits for its backup writer's, rather than end the run."""
+    """The agent's call waits for another one's, rather than end the run."""
     out, most = [0], [0]
 
     def slowly(body, n):
@@ -831,8 +831,8 @@ class WorkflowTest(unittest.TestCase):
       with self.subTest(label=label):
         live, second = label.endswith(("-live", "-rest")), "-second" in label
         env = {k: self.told(v, label) for k, v in self.job["env"].items() if k != "TASK"}
-        self.assertEqual((env["LIVE"], env["SCHEME"]), ("--live" if live else "", "second" if second else "main"))
-        self.assertEqual(env["CAMPAIGN"], ("second-01" if second else "main-01") if live else "rehearsal-7", "a rehearsal never touches a live account, nor one campaign the other's")
+        self.assertEqual((env["LIVE"], env["SCHEME"]), ("--live" if live else "", "second" if second else "again"))
+        self.assertEqual(env["CAMPAIGN"], ("second-02" if second else "main-02") if live else "rehearsal-7", "a rehearsal never touches a live account, nor one campaign the other's")
         self.assertEqual(self.told(self.job["name"], label), f"PLE budget {'second ' if second else ''}{'live' if live else 'mock'} (a-task)")
     # in the shell it goes nowhere but down the gateway's pipe, and nothing starts before it is out of the environment
     lines = self.steps[holders[0]]["run"].splitlines()
@@ -855,7 +855,7 @@ class WorkflowTest(unittest.TestCase):
                                 PATH=os.path.join(folder, "tools") + ":" + os.environ["PATH"])
         self.assertEqual(code, 1 if label.endswith("-rest") else 0, said)
         if code == 0:
-          found, scheme = Account(os.path.join(folder, "account.db")).report(), budget.SCHEMES["second" if "-second" in label else "main"]
+          found, scheme = Account(os.path.join(folder, "account.db")).report(), budget.SCHEMES["second" if "-second" in label else "again"]
           self.assertEqual([found[k] for k in ("id", "mode", "model", "judge", "total", "shared", "rate")],
                            [env["CAMPAIGN"], "live" if label.endswith("-live") else "mock", *scheme[:4], 4_000])
           os.remove(os.path.join(folder, "account.db"))
@@ -930,7 +930,7 @@ class WorkflowTest(unittest.TestCase):
     self.assertEqual((self.job["needs"], self.lister["outputs"]), ("budget-tasks", {"tasks": "${{ steps.list.outputs.tasks }}"}))
 
   def test_each_label_has_its_tasks(self):
-    for name, scheme in (("run-ple-budget", "main"), ("run-ple-budget-second", "second")):
+    for name, scheme in (("run-ple-budget", "again"), ("run-ple-budget-second", "second")):
       with self.subTest(name=name):
         folder, tasks = self.folder({}), budget.plan(budget.SCHEMES[scheme])
         account = Account.create(os.path.join(folder, "account.db"), "x-01", "aistudio", MODEL, tasks, clock=lambda: DECEMBER)
@@ -944,16 +944,16 @@ class WorkflowTest(unittest.TestCase):
             told = f.read()
           return json.loads(told.removeprefix("tasks=")) if code == 0 else said
 
-        first, = self.only[name + "-live"]
+        first, other = *self.only[name + "-live"], "wind-diaphragm-shear"
         self.assertEqual(set(listed(name)), set(self.only[name]))
         self.assertEqual(listed(name + "-live"), [first])
-        for done in (first, CHECKS):
+        for done in (first, other):
           account.begin(done)
           account.reserve(done, "solver", done, 100, 100)
           account.outcome(done, "settled", {"prompt": 100, "cached": 0, "completion": 10})
           account.end(done)
         self.assertIn("every task that was asked for has run", listed(name + "-live"), "it cannot run twice")
-        self.assertEqual(listed(name + "-rest"), [t for t in tasks if t not in (first, CHECKS)], "also after a stop")
+        self.assertEqual(listed(name + "-rest"), [t for t in tasks if t not in (first, other)], "also after a stop")
 
   def test_the_entry_runs_as_it_is_committed(self):
     self.assertEqual(self.job["steps"][0]["with"]["ref"], "${{ github.event.pull_request.head.sha }}", "the commit that the results name")

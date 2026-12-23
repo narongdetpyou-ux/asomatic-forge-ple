@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import time
 import types
 import unittest
@@ -21,6 +22,8 @@ from test_blank_answers import calls, gateway
 import evidence  # pylint: disable=g-bad-import-order
 import forge  # pylint: disable=g-bad-import-order
 import harness  # pylint: disable=g-bad-import-order
+
+setUpModule = rig.small_files
 
 TASK = ("Check the drift of the wall. The record is in /app/inputs/. Save the memo as /app/output/memo.md and the"
         " table as /app/output/table.csv.")
@@ -37,6 +40,9 @@ SAME = harness.UNCHANGED_NOTE.split(",")[0]
 
 def save(path, text):
   return f"cat > {path} <<'EOT'\n{text.rstrip()}\nEOT"
+
+
+BOTH = [save("output/memo.md", MEMO), save("output/table.csv", TABLE.format("0.057"))]
 
 
 class Play:
@@ -80,8 +86,8 @@ class RunTest(unittest.TestCase):
       r.url = f"http://127.0.0.1:{r.mock.server_address[1]}/v1"
     began = time.monotonic()
     with contextlib.ExitStack() as stack:
-      # without the documents at the start of the conversation: OpeningTest has them
-      for name, value in {"EVIDENCE_MODE": mode, "REVIEW_MODE": review, "OPENING_PACK": 0, **patches}.items():
+      # without the documents at the start of the conversation, and without the second reader: OpeningTest and SecondReaderTest have them
+      for name, value in {"EVIDENCE_MODE": mode, "REVIEW_MODE": review, "OPENING_PACK": 0, "SECOND_READER": False, **patches}.items():
         stack.enter_context(mock.patch.object(harness, name, value))
       answer = r.drive(lambda: asyncio.wait_for(harness.solve(s), limit))
     self.took = time.monotonic() - began
@@ -127,7 +133,7 @@ class FixRoundTest(RunTest):
     self.assertEqual(len(self.model.bodies), 6, "no reviewer, no self-check and no second round")
     self.assertEqual(self.read("output/table.csv"), TABLE.format("0.057"))
     looks = self.looks()
-    self.assertEqual(list(looks), ["answer", "after the fix", "end"])
+    self.assertEqual(list(looks), ["version", "answer", "after the fix", "end"])
     self.assertEqual(looks["answer"]["sources"], {"extracted": 1, "listed": 1})
     self.assertEqual(looks["answer"]["findings"], {"conflict: confirmed": 1, "unread: confirmed": 1},
                      "the memo and the answer agree against the table: one point")
@@ -232,7 +238,7 @@ class FixRoundTest(RunTest):
   def test_what_each_tool_proves(self):
     log, checks = "/app/inputs/survey_log.txt", evidence.Evidence(TASK, "/app")
     checks.sources.list({log: "1"})
-    agent = types.SimpleNamespace(evidence=checks, path=lambda p: p)
+    agent = types.SimpleNamespace(evidence=checks, path=lambda p: p, changed=set(), own=harness.owncheck.OwnCheck())
     memo = {"path": "/app/output/memo.md", "content": "Levels: 'survey_log.txt'.\n" + SURVEY}
     for tool, args, result, state in (("write_file", memo, "saved", "listed"), ("ledger_update", {"facts": [log]}, "noted", "listed"),
                                       ("read_file", {"path": log}, "", "unknown"), ("read_file", {"path": log}, SURVEY, "extracted")):
@@ -253,7 +259,7 @@ class FixRoundTest(RunTest):
       went_on[number - 1] = True
       return check(checks, *args, **kwargs)
     with mock.patch.object(evidence.Evidence, "check", slow):
-      self.assertEqual(self.play(*self.WORK, EVIDENCE_LOOK_SEC=5.5), DONE)
+      self.assertEqual(self.play(*self.WORK, EVIDENCE_LOOK_SEC=5.5, VERSION_SEC=0), DONE)
     self.assertIn("took longer than", self.looks()["answer"]["error"])
     self.assertEqual(went_on, [False, True], "the first one's thread ended early, the last look ran")
     self.assertEqual(self.notes(), [])
@@ -264,12 +270,12 @@ class FixRoundTest(RunTest):
 
     def last_fails(*args, **kwargs):
       n.append(1)
-      if len(n) == 4:
+      if len(n) == 5:
         raise RuntimeError("made-up failure")
       return check(*args, **kwargs)
     with mock.patch.object(evidence.Evidence, "check", last_fails):
       answer = self.play(*self.WORK, "Both files are saved.")
-    self.assertEqual((len(n), answer), (4, "Both files are saved."))
+    self.assertEqual((len(n), answer), (5, "Both files are saved."))
     self.assertIn("made-up failure", self.looks()["end"]["error"])
 
   def test_a_failing_check_costs_the_check_not_the_run(self):
@@ -281,6 +287,238 @@ class FixRoundTest(RunTest):
     with mock.patch.object(evidence.Evidence, "check", broken):
       self.assertEqual(self.play(*self.WORK), DONE)
     self.assertIn("made-up failure", self.looks()["answer"]["error"])
+
+
+class VersionTest(RunTest):
+  """What code finds in a new version of a file comes with the result of the command that made it."""
+
+  SAME = "Item,Load (kip),Width (ft),Cost (USD)\n" + "\n".join(f"F{i},120,4,5000" for i in range(1, 8))
+  GOOD = "Item,Load (kip),Width (ft),Cost (USD)\n" + "\n".join(f"F{i},{100 + 7 * i},4,{4000 + 90 * i}" for i in range(1, 8))
+  READ = ["cat inputs/soil_report.txt", "cat inputs/survey_log.txt"]
+  CHECKED = "[harness] The saved files were checked after this command."
+
+  def told(self):
+    """The note in the last tool result of each request, "" where there is none."""
+    out = []
+    for body in self.model.bodies[1:]:
+      text = body["messages"][-1]["content"]
+      out.append(text[text.index(self.CHECKED):].replace(self.work, "/app") if self.CHECKED in text else "")
+    return out
+
+  def test_told_with_the_command_and_counted_when_fixed(self):
+    answer = self.play(self.READ, [save("output/memo.md", MEMO), save("output/table.csv", self.SAME)], ["cat output/table.csv"],
+                       [save("output/table.csv", self.GOOD)], DONE)
+    told = self.told()
+    self.assertEqual([bool(t) for t in told], [False, True, False, True], "the reading command changed no file")
+    self.assertIn("- /app/output/table.csv has the same numbers in 7 of 7 rows, which are for different items (F1, F2, F3, F4, ...)", told[1])
+    self.assertEqual(told[3], self.CHECKED + " 1 point told before is fixed.")
+    self.assertEqual((answer, self.notes()), (DONE, []), "nothing is left for the round at the end")
+    self.assertEqual([e["at"] for e in rig.rescue_check.events("evidence")], ["version", "version", "answer", "end"])
+
+  def test_a_write_by_the_tool_is_checked_too(self):
+    text = json.dumps({"path": "output/table.csv", "content": self.SAME})
+    self.play(self.READ, lambda body: gateway(body, {"tool_calls": [{"index": 0, "id": "w1", "type": "function", "function": {
+        "name": "write_file", "arguments": text}}]}, finish="tool_calls"), [save("output/memo.md", MEMO)], DONE)
+    self.assertIn("has the same numbers in 7 of 7 rows", self.told()[1])
+
+  def test_what_is_missing_is_told_once_the_files_should_be_whole(self):
+    self.play([save("output/memo.md", MEMO)], ["cat inputs/soil_report.txt"], DONE, DONE, REVIEW_AT=0.0, UNFINISHED_MAX=0)
+    self.assertIn("table.csv is missing", self.told()[0])
+    self.assertEqual(self.told()[1], "", "once")
+    self.assertEqual(rig.rescue_check.events("evidence")[0]["at"], "whole")
+
+  def test_nothing_is_told_while_the_check_only_watches(self):
+    self.play(self.READ, [save("output/memo.md", MEMO), save("output/table.csv", self.SAME)], DONE, mode="observe")
+    self.assertEqual(self.told(), ["", ""])
+    self.assertNotIn("version", self.looks())
+
+  def test_the_checks_of_versions_have_a_share_of_the_run(self):
+    files = lambda n: [save("output/memo.md", MEMO + f"Version {n}.\n"), save("output/table.csv", self.GOOD)]
+    self.play(self.READ, files(1), files(2), files(3), DONE, VERSION_SHARE=0.0)
+    self.assertEqual([e["at"] for e in rig.rescue_check.events("evidence")], ["version", "answer", "end"], "none after the first, which used up the share")
+
+  def test_a_failure_costs_the_note_not_the_run(self):
+    with mock.patch.object(evidence.Evidence, "news", side_effect=RuntimeError("made-up failure")):
+      self.assertEqual(self.play(self.READ, [save("output/memo.md", MEMO), save("output/table.csv", self.GOOD)], DONE), DONE)
+    self.assertIn("made-up failure", self.looks()["news"]["error"])
+
+
+class SecondReaderTest(RunTest):
+  """A fresh model call holds the saved files against the documents, once a run."""
+
+  READ = ["cat inputs/soil_report.txt", "cat inputs/survey_log.txt"]
+  WORK = [READ, [save("output/memo.md", MEMO), save("output/table.csv", TABLE.format("0.057"))]]
+  SAYS = {"file": "output/memo.md", "says": "The wall was measured at the top and at mid height", "source": "inputs/survey_log.txt",
+          "needs": "Point P3: offset 5.1 mm north, level 2.7 m", "verdict": "wrong", "problem": "The log holds points on one level only.", "fix": "Say what was measured."}
+  RULE = {"words": "The seismic wall drift at grid A is 0.057 in", "file": "output/table.csv", "row": "[Wall drift (in)] <= 0.05"}
+  BETTER = MEMO.replace("The wall was measured at the top and at mid height.", "The wall was measured at its survey points.")
+  SECOND = "A second engineer has read the saved files"
+
+  def reader(self, *points, rules=(), text=None):
+    self.asked = []
+
+    def aside(body):
+      self.asked.append(body)
+      return gateway(body, {"content": json.dumps({"points": list(points), "rules": list(rules)}) if text is None else text})
+    return aside
+
+  def second(self):
+    """Each message with the reader's points, once."""
+    return list(dict.fromkeys(m["content"].replace(self.work, "/app") for b in self.model.bodies for m in b["messages"]
+                              if m["role"] == "user" and self.SECOND in m["content"]))
+
+  def events(self):
+    return rig.rescue_check.events("reader")
+
+  def test_at_the_answer(self):
+    answer = self.play(*self.WORK, DONE, ["cat inputs/survey_log.txt", save("output/memo.md", self.BETTER)], DONE, SECOND_READER=True, aside=self.reader(self.SAYS))
+    [note] = self.second()
+    self.assertIn('1. /app/output/memo.md says "The wall was measured at the top and at mid height". inputs/survey_log.txt says "Point P3: offset', note)
+    self.assertIn("The log holds points on one level only. Suggested: Say what was measured.", note)
+    self.assertEqual(answer, DONE, "a point that was dealt with is not in the final message")
+    [event] = self.events()
+    self.assertEqual((event["at"], event["verdicts"], event["documents"], event["files"]), ("answer", {"wrong": 1}, 2, 2))
+    [body] = self.asked
+    said = self.said(body)
+    for part in ("Check the drift of the wall", "blow count 12", "tape corrected by surveyor", "The seismic wall drift at grid A", "Seismic,Grid A,0.057", DONE):
+      self.assertIn(part, said)
+    self.assertNotIn("cat inputs/survey_log.txt", said, "the reader does not see how the work was done")
+    self.assertFalse(body.get("tools"))
+
+  def test_nothing_to_say_and_the_answer_stands(self):
+    for n, aside in enumerate((self.reader({**self.SAYS, "verdict": "holds"}), self.reader({**self.SAYS, "says": "The wall was never measured at all"}), self.reader(text="All of it is fine."))):
+      rig.rescue_check.EVENTS.clear()
+      self.asked = []
+      with self.subTest(n):
+        self.assertEqual(self.play(*self.WORK, DONE, SECOND_READER=True, aside=aside), DONE)
+        self.assertEqual((self.second(), len(self.model.bodies), len(self.asked), len(self.events())), ([], 3, 1, 1))
+    self.assertEqual(self.events()[0]["result"], "its answer is not JSON")
+
+  def test_a_point_that_the_agent_does_not_take_up(self):
+    kept = DONE + " The second reader is mistaken about the heights: the log gives them."
+    answer = self.play(*self.WORK, DONE, kept, kept, SECOND_READER=True, aside=self.reader(self.SAYS))
+    self.assertEqual(answer, kept, "an opinion is not reported as an open point")
+    self.assertEqual((len(self.second()), len(self.sent_back()), len(self.asked)), (1, 1, 1), "told once, asked once more, read once")
+
+  def test_while_the_agent_is_at_work(self):
+    table = lambda drift: save("output/table.csv", TABLE.format(drift) + "Wind,Grid A,0.021\n")
+    self.play(self.READ, [save("output/memo.md", MEMO), table("0.057")], ["true"], [table("0.04")], [save("output/memo.md", self.BETTER)], DONE,
+              SECOND_READER=True, READER_AT=0.0, aside=self.reader(self.SAYS, rules=[self.RULE]))
+    [note] = self.second()
+    self.assertTrue(note.startswith("[harness] A second engineer"), note)
+    self.assertIn('1. /app/output/table.csv breaks the rule "The seismic wall drift at grid A is 0.057 in" in 1 of 2 rows: Seismic (Wall drift (in) 0.057)', note)
+    self.assertIn("Then go on with your work.", note)
+    self.assertEqual([(e["at"], e["rules"], len(e["broken"])) for e in self.events()], [("run", 1, 1)])
+    said = [self.said(b) for b in self.model.bodies]
+    self.assertIn("1 point told before is fixed", said[-1])
+    self.assertNotIn(self.SECOND, "".join(self.notes()), "nothing of it is left for the round at the end")
+
+  def test_not_before_the_model_has_written_a_file(self):
+    self.play(self.READ, ["true"], DONE, DONE, DONE, SECOND_READER=True, READER_AT=0.0, UNFINISHED_MAX=0, aside=self.reader(self.SAYS))
+    self.assertEqual((self.asked, self.events()), ([], []))
+
+  def test_not_when_too_little_is_left(self):
+    self.assertEqual(self.play(*self.WORK, DONE, SECOND_READER=True, total=200.0, aside=self.reader(self.SAYS)), DONE)
+    self.assertEqual((self.asked, self.events()), ([], []))
+
+  def test_off(self):
+    self.assertEqual(self.play(*self.WORK, DONE, aside=self.reader(self.SAYS)), DONE)
+    self.assertEqual(self.asked, [])
+    for at in (0.65, 0.0):
+      self.assertEqual(self.play(*self.WORK, DONE, SECOND_READER=True, mode="observe", READER_AT=at, aside=self.reader(self.SAYS)), DONE)
+      self.assertEqual(self.asked, [])
+
+  def test_a_failure_costs_the_points_not_the_run(self):
+    def refuse(body):
+      self.asked.append(body)
+      return 500, {"error": {"message": "made-up failure"}}
+    self.asked = []
+    self.assertEqual(self.play(*self.WORK, DONE, SECOND_READER=True, aside=refuse), DONE)
+    self.assertIn("failed: ", self.events()[0]["result"])
+
+  def test_a_reader_that_takes_too_long(self):
+    def slow(body):
+      time.sleep(3)
+      return gateway(body, {"content": "{}"})
+    self.asked = []
+    self.assertEqual(self.play(*self.WORK, DONE, SECOND_READER=True, READER_SEC=(1.0, 0.0, 1.0), aside=slow), DONE)
+    self.assertIn("TimeoutError", self.events()[0]["result"])
+
+
+class RecordsTest(RunTest):
+  """The agent's own records of its inputs and conditions: what code finds in them
+  comes with the result of the command that wrote them."""
+
+  READ = ["cat inputs/soil_report.txt", "cat inputs/survey_log.txt"]
+  HEAD = "quantity,value,unit,document,quote\n"
+  RIGHT = HEAD + 'level of P3,2.7,m,survey_log.txt,"Point P3: offset 5.1 mm north, level 2.7 m"\n'
+  WRONG = HEAD + 'level of P3,2.9,m,survey_log.txt,"Point P3: offset 5.1 mm north, level 2.9 m"\nblow count,12,-,survey_log.txt,"blow count 12, moisture 0.3 percent"\n'
+
+  def told(self):
+    """What came with the results of commands about the two records, and with which answer."""
+    out = {}
+    for n, body in enumerate(self.model.bodies):
+      for line in (x for m in body["messages"] if m["role"] != "system" for x in str(m["content"]).split("\n")):
+        if line.startswith("- calc/") or "told before" in line:
+          out.setdefault(line, n)
+    return out
+
+  def test_before_there_is_any_file(self):
+    self.play(self.READ, ["mkdir -p calc", save("calc/inputs.csv", self.WRONG)], [save("calc/inputs.csv", self.RIGHT)], [save("output/memo.md", MEMO),
+              save("output/table.csv", TABLE.format("0.057"))], DONE, OPENING_PACK=harness.READ_PACK)
+    wrong, fixed = self.told()
+    self.assertIn("- calc/inputs.csv has 2 of 2 lines whose quote does not stand in the document that they name: line 2 (level of P3): not in survey_log.txt;"
+                  " line 3 (blow count): not in survey_log.txt, but in soil_report.txt. Read those places again", wrong)
+    self.assertIn("1 point told before is fixed", fixed)
+    self.assertEqual(list(self.told().values()), [2, 3], "with the result of the command each time")
+
+  def test_a_record_that_was_deleted_is_no_record(self):
+    self.play(self.READ, ["mkdir -p calc", save("calc/inputs.csv", self.WRONG)], ["rm calc/inputs.csv", save("output/memo.md", MEMO), save("output/table.csv", TABLE.format("0.057"))],
+              DONE, OPENING_PACK=harness.READ_PACK)
+    self.assertEqual([x.split(" has ")[0] for x in self.told()], ["- calc/inputs.csv"], "told once, and nothing is called fixed")
+    checks = harness.evidence.Evidence("Save the memo as /app/memo.md", "/app")
+    checks.records["calc/inputs.csv"] = self.WRONG
+    agent = types.SimpleNamespace(records_at={"calc/inputs.csv": ("/app/calc/inputs.csv", "9|1")}, at_start=set(), evidence=checks)
+    asyncio.run(harness.Agent.read_records(agent, {"/app/memo.md": "3|1"}))
+    self.assertEqual((checks.records, agent.records_at), ({}, {}), "made again with the same size and time it is read again")
+
+  def test_the_records_in_the_projects_own_folder(self):
+    """The newest calc/inputs.csv of the agent counts, wherever calc/ is; one that the project came with does not."""
+    self.play(self.READ, ["mkdir -p project/calc", save("project/calc/inputs.csv", self.WRONG)], BOTH, DONE, OPENING_PACK=harness.READ_PACK)
+    self.assertIn("- calc/inputs.csv has 2 of 2 lines whose quote does not stand in the document", " ".join(self.told()))
+    read = []
+
+    async def read_file(path):
+      read.append(path)
+      return b"quantity\nx\n"
+    checks = harness.evidence.Evidence("Save the memo as /app/memo.md", "/app")
+    agent = types.SimpleNamespace(records_at={}, at_start={"/app/old/calc/inputs.csv"}, evidence=checks, session=types.SimpleNamespace(read_file=read_file))
+    now = {"/app/a/calc/inputs.csv": "9|10.5", "/app/calc/inputs.csv": "9|9.5", "/app/old/calc/inputs.csv": "9|11", "/app/my_calc/inputs.csv": "9|12"}
+    for _ in range(2):
+      asyncio.run(harness.Agent.read_records(agent, now))
+    self.assertEqual((read, list(checks.records)), (["/app/a/calc/inputs.csv"], ["calc/inputs.csv"]), "read once")
+
+  def test_what_is_open_waits_until_the_files_should_be_whole(self):
+    lines = "verdict,requirement,document,evidence,evidence_document,holds\nDrift passes,level 2.7 m,survey_log.txt,,OPEN,OPEN\n"
+    for at, want in ((2.0, 0), (0.0, 1)):
+      with self.subTest(at):
+        self.play(self.READ, ["mkdir -p calc", save("calc/conditions.csv", lines), save("output/memo.md", MEMO), save("output/table.csv", TABLE.format("0.057"))], DONE,
+                  OPENING_PACK=harness.READ_PACK, REVIEW_AT=at)
+        told = [x for x in self.told() if "1 of 1 lines without a yes: line 2 (Drift passes). The deliverables have to say the same" in x]
+        self.assertEqual(len(told), want, self.told())
+
+  def test_a_record_that_cannot_be_read_costs_nothing(self):
+    self.play(self.READ, ["mkdir -p calc/inputs.csv; head -c 90000 /dev/urandom > calc/conditions.csv", save("output/memo.md", MEMO), save("output/table.csv", TABLE.format("0.057"))],
+              DONE, OPENING_PACK=harness.READ_PACK)
+    self.assertEqual(self.told(), {})
+    self.assertNotIn("error", self.looks()["version"])
+    large = f"mkdir -p calc; printf '%s' {shlex.quote(self.WRONG)} > calc/inputs.csv; head -c 1100000 /dev/zero | tr '\\0' '\\n' >> calc/inputs.csv"
+    self.play(self.READ, [large, *BOTH], DONE, OPENING_PACK=harness.READ_PACK)
+    self.assertEqual(self.told(), {}, "nobody writes a megabyte of inputs by hand")
+
+  def test_the_checks_between_commands_take_a_share_of_the_time_at_most(self):
+    self.play(self.READ, ["mkdir -p calc", save("calc/inputs.csv", self.WRONG)], [save("calc/inputs.csv", self.RIGHT)], BOTH, DONE, OPENING_PACK=harness.READ_PACK, VERSION_SHARE=0.0)
+    self.assertEqual(list(self.told().values()), [2], "the first was checked, the next was not")
 
 
 class ReadingTest(RunTest):
@@ -486,14 +724,6 @@ class EndTest(RunTest):
     self.assertTrue(self.play(*work, "never asked", total=125.0).startswith(DONE))
     self.assertEqual((len(self.model.bodies), self.notes()), (2, []))
 
-  def test_a_hanging_writer_does_not_hold_the_round(self):
-    hang = lambda body: (200, "text/event-stream", [15.0])
-    answer = self.play([save("output/memo.md", MEMO)], [save("output/table.csv", TABLE.format("0.896"))], DONE,
-                       [save("output/table.csv", TABLE.format("0.057"))], DONE, aside=hang, W1_AT=0.0, W2_AT=0.0)
-    self.assertTrue(answer.startswith(DONE))
-    self.assertLess(self.took, 12)
-    self.assertEqual(self.read("output/table.csv"), TABLE.format("0.057"))
-
 
 class CancelTest(RunTest):
   """E07: from the cancel to `done` in two seconds, and nothing after it."""
@@ -533,8 +763,9 @@ class CancelTest(RunTest):
     self.assertEqual(said, DONE)
     self.assertGreater(self.rig.ledger.used, self.rig.rows("open")[-1]["upper"], "what the open request may cost stays reserved")
 
-  def test_while_a_backup_writer_works(self):
-    self.cancel([self.hang], lambda r: len(r.mock.chats) >= 2, aside=self.hang, W1_AT=0.0)
+  def test_while_the_files_come_as_text(self):
+    look = ["cat inputs/soil_report.txt"]
+    self.cancel([look, look, self.hang], lambda r: any(b.get("tool_choice") == "none" for b in self.model.bodies), DRAFT_BY=0.0, NOT_WRITTEN=1)
 
   def test_while_a_reviewer_reads(self):
     said = self.cancel([self.FILES, DONE], lambda r: len(r.mock.chats) >= 3, aside=self.hang, mode="observe", review="quick")
@@ -547,8 +778,13 @@ class CancelTest(RunTest):
   def test_while_files_are_read(self):
     mark = os.path.join(rig.tempfile.mkdtemp(prefix="mark_"), "reading")
     slow = f"import time\nopen({mark!r}, 'w').close()\ntime.sleep(30)\n"
-    said = self.cancel([self.FILES, DONE], lambda r: os.path.exists(mark), EXTRACT_PY=slow)
-    self.assertEqual(said, DONE)
+    self.assertEqual(self.cancel([self.FILES, DONE], lambda r: os.path.exists(mark), EXTRACT_PY=slow, VERSION_SEC=0), DONE)
+
+  def test_while_a_new_version_is_read(self):
+    mark = os.path.join(rig.tempfile.mkdtemp(prefix="mark_"), "reading")
+    slow = f"import time\nopen({mark!r}, 'w').close()\ntime.sleep(30)\n"
+    self.cancel([self.FILES, DONE], lambda r: os.path.exists(mark), EXTRACT_PY=slow)
+    self.assertEqual(len(self.model.bodies), 1)
 
   def test_while_the_files_are_compared(self):
     began = []
@@ -557,7 +793,7 @@ class CancelTest(RunTest):
       began.append(1)
       time.sleep(4)
     with mock.patch.object(evidence.Evidence, "check", slow):
-      self.assertEqual(self.cancel([self.FILES, DONE], lambda r: began), DONE)
+      self.assertEqual(self.cancel([self.FILES, DONE], lambda r: began, VERSION_SEC=0), DONE)
 
 
 if __name__ == "__main__":
