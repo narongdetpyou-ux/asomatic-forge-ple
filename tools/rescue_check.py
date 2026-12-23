@@ -526,13 +526,15 @@ async def test_o9_reminders_and_w1():
   long_call = {}
 
   def script(kw, t):
-    del kw
-    if t < 0.29 * total:
+    # the shares are of the time that was left when the run's clock started
+    del kw, t
+    gone = (time.monotonic() - agent.t0) / agent.total_time
+    if gone < 0.29:
       return (0.2, "", READ)
     if not long_call:
       long_call["start"] = time.monotonic()
       return (3.0, "", READ)
-    if t < 0.6 * total:
+    if gone < 0.6:
       return (0.2, "", READ)
     return (0.05, "Done: the report is at output/report.md.", [])
 
@@ -540,7 +542,7 @@ async def test_o9_reminders_and_w1():
   agent.t0 = fake.t0 = time.monotonic()
   EVENTS.clear()
   await agent.run()
-  t0 = agent.t0
+  t0, total = agent.t0, agent.total_time  # what opening the task took is not in it
   nudges = events("nudge")
   writes = [t for t, kw in fake.requests if not kw.get("stream")]
   seen = events("deliverable_seen", path=p)
