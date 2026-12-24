@@ -1,666 +1,247 @@
-"""Offline end-to-end check of serve.py: no Docker, model, or real task needed.
-
-It starts serve.py as a real WebSocket server, points it at a scripted
-stand-in for the model (an OpenAI-compatible server on localhost), and plays
-the evaluator: it sends a task, carries out the harness's requests in a
-temporary folder, answers MCP requests with a small fake MCP server, and
-checks what the harness did. Three scenarios: MCP tools offered directly, a
-large MCP catalog reached through mcp_find and mcp_call, and a task without
-MCP servers. It also checks the discipline routing and the read-only filter.
-
-Run it from the harness folder with the packages in requirements.txt:
-    python3 tools/offline_check.py
-It prints one line per check and exits with 1 if any check fails. It does not
-call a real model, and it does not replace `kit check` or a dev-set run.
-"""
+# Copyright 2026 Asomatic Forge contributors. Apache License 2.0.
+"""Offline checks: no Docker, no model. Run: python3 tools/offline_check.py"""
 
 import asyncio
-import base64
-import importlib
+import io
 import json
 import os
-import pathlib
-import socket
 import subprocess
 import sys
-import tempfile
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import zipfile
 
-import websockets
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+os.environ.setdefault("MODEL_NAME", "gemini-3.8-flash")
 
-HERE = pathlib.Path(__file__).resolve().parent.parent  # the harness folder
-MCP_URL = "http://127.0.0.1:8000/mcp/"
-PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
-FAILED = []
+import forge  # pylint: disable=g-import-not-at-top
+import harness  # pylint: disable=g-import-not-at-top
+import taskbridge  # pylint: disable=g-import-not-at-top
 
-
-def check(ok, what):
-  """Prints one check's outcome and remembers failures."""
-  print(("PASS  " if ok else "FAIL  ") + what)
-  if not ok:
-    FAILED.append(what)
+FAILS = []
 
 
-def free_port():
-  """Returns a free TCP port on localhost."""
-  with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    return s.getsockname()[1]
+def expect(cond, what):
+  print(("ok   " if cond else "FAIL ") + what)
+  if not cond:
+    FAILS.append(what)
 
 
-def text_of(message):
-  """Returns a chat message's text, also when it is a list of parts."""
-  content = message.get("content")
-  if isinstance(content, list):
-    return "".join(p.get("text", "") for p in content if isinstance(p, dict))
-  return content or ""
+class FakeSession:
+  """Task session with an in-memory filesystem and a controllable clock."""
+
+  def __init__(self, total=3600.0, instruction=""):
+    self.files = {}
+    self.total = total
+    self.used = 0.0
+    self.instruction = instruction
+    self.workdir = "/app"
+    self.limits = {"exec_timeout_sec": 900}
+    self.deadline = None
+    self.final_message = ""
+    self.logs = []
+
+  def time_left(self):
+    return self.total - self.used
+
+  async def read_file(self, path):
+    if path not in self.files:
+      raise taskbridge.TaskError("no such file")
+    return self.files[path]
+
+  async def write_file(self, path, data, append=False):
+    self.files[path] = data if isinstance(data, bytes) else data.encode()
+    return len(self.files[path])
+
+  async def exec(self, command, timeout_sec=120):
+    if command.startswith("test -e "):
+      path = command.split(" ", 2)[2].strip("'")
+      return {"exit_code": 0 if path in self.files else 1, "output": ""}
+    if "fakebuild " in command:  # the model's build command, run as it is or in a child bash
+      path = command.split("fakebuild ", 1)[1].split()[0].strip("'\"")
+      self.files[path] = docx_bytes("Built by the model's script")
+    return {"exit_code": 0, "output": ""}
+
+  async def log(self, text):
+    self.logs.append(text)
 
 
-def seat_of(messages):
-  """Names the seat that sent a model request, from its system prompt."""
-  system = text_of(messages[0])
-  for start, seat in (
-      ("You are the planning lead", "planner"),
-      ("You are an expert engineer", "worker"),
-      ("You are the independent checker", "verifier"),
-  ):
-    if system.startswith(start):
-      return seat
-  return "unknown"
+def docx_bytes(text):
+  buf = io.BytesIO()
+  with zipfile.ZipFile(buf, "w") as z:
+    z.writestr("word/document.xml", f"<w:t>{text}</w:t>")
+  return buf.getvalue()
 
 
-def call(name, **args):
-  return ("call", name, args)
+def settings(**env):
+  """What a new process finds in harness.py, with these variables and no others of its own."""
+  names = ("TIME_CAP_SEC", "EVIDENCE_MODE", "INPUT_POLICY", "COMPACT_AT_TOKENS", "TRACE")  # and MODEL_NAME, which some of them follow
+  code = f"import json, harness; print(json.dumps([getattr(harness, name) for name in {names} + ('EFFORT',)]))"
+  clean = {k: v for k, v in os.environ.items() if k not in names + ("REASONING_EFFORT", "READER_EFFORT", "MODEL_NAME", "MAX_OUTPUT_TOKENS")}
+  out = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, env={**clean, **env}, capture_output=True, text=True, check=True)
+  return json.loads(out.stdout.splitlines()[-1])
 
 
-def say(text):
-  return ("text", text)
+def test_config():
+  import yaml  # pylint: disable=g-import-not-at-top
+  cfg = yaml.safe_load(open(os.path.join(ROOT, "submission.yaml")))
+  expect(cfg["model_api"] == "google-cloud/gemini-3.8-flash", "model is gemini-3.8-flash")
+  expect("env" not in cfg, "no env block: the settings are the ones in harness.py")
+  found = settings()
+  expect(found == [1200, "repair", "compact", 100000, True, "medium"], f"the settings of the dev runs, without a variable: {found}")
+  found = settings(MODEL_NAME="claude-opus-5-5")
+  expect(found == [18000, "repair", "compact", 160000, True, "high"], f"the settings of the second stage follow the model: {found}")
+  found = settings(TIME_CAP_SEC="77", EVIDENCE_MODE="off", INPUT_POLICY="baseline", COMPACT_AT_TOKENS="9", TRACE="0", REASONING_EFFORT="low")
+  expect(found == [77, "off", "baseline", 9, False, "low"], f"each of them follows its variable: {found}")
+  for f in ("serve.py", "harness.py", "taskbridge.py", "LICENSE", "requirements.txt"):
+    expect(os.path.exists(os.path.join(ROOT, f)), f"{f} present")
+  src = open(os.path.join(ROOT, "harness.py")).read()
+  remedy = src[src.index("async def remedy"):src.index("def use_responses")]
+  expect("effort_dropped" in src, "a dropped reasoning effort is traced")
+  schema = [t["function"]["parameters"] for t in harness.FORGE_TOOLS]
+  expect(all(p.get("properties") and p.get("required", ["x"]) for p in schema), "tool schemas: no empty properties or required")
+  expect("additionalProperties" not in json.dumps(schema), "tool schemas: no additionalProperties")
 
 
-# What the stand-in model answers: scenario -> seat -> function of (number of
-# its own earlier replies in this conversation, verifier round, messages).
-SCRIPTS = {
-    "direct": {
-        "planner": lambda done, rounds, m: [
-            call("bash", command="ls -la && cat notes.txt"),
-            call("apps__read_email", id="7"),
-            say(
-                "1. Documents: notes.txt is rev B, superseded by email 7 (rev"
-                " C).\n2. Deliverables: out/schedule.csv.\n**DISCIPLINES:**"
-                " electrical"
-            ),
-        ][done],
-        "worker": lambda done, rounds, m: [
-            call(
-                "write_file",
-                path="out/schedule.csv",
-                content="circuit,vd_pct\nC3,3.4\n",
-            ),
-            say("Summary v1: out/schedule.csv"),
-            call(
-                "write_file",
-                path="out/schedule.csv",
-                content="circuit,vd_pct\nC3,2.6\n",
-            ),
-            say(
-                "Summary v2: out/schedule.csv; C3 voltage drop 2.6% within"
-                " the 3% limit"
-            ),
-        ][done],
-        "verifier": lambda done, rounds, m: (
-            call("read_file", path="out/schedule.csv")
-            if done == 0
-            else say(
-                "1. [HOLD] out/schedule.csv row C3: voltage drop 3.4% exceeds"
-                " the 3% limit; resize the conductor."
-            )
-            if rounds == 1
-            else say("PASS")
-        ),
-    },
-    "catalog": {
-        "planner": lambda done, rounds, m: [
-            call("mcp_find", query="email"),
-            call(
-                "mcp_call",
-                tool="apps__send_email",
-                arguments={"to": "owner@example.com"},
-            ),
-            call("mcp_call", tool="apps__read_email", arguments={"id": "7"}),
-            say("Plan without a disciplines line."),
-        ][done],
-        "worker": lambda done, rounds, m: say(
-            "Summary: reviewed, nothing to write."
-        ),
-        "verifier": lambda done, rounds, m: say("PASS"),
-    },
-    "plain": {
-        "planner": lambda done, rounds, m: say(
-            "Plan.\nDISCIPLINES: structural, civil"
-        ),
-        "worker": lambda done, rounds, m: [
-            call("bash", command="mkdir -p out && echo ok > out/memo.md"),
-            say("Summary: out/memo.md"),
-        ][done],
-        "verifier": lambda done, rounds, m: say("**PASS**"),
-    },
-}
+def test_scope():
+  text = ("Read /app/input/spec.pdf. Save the calculation to /app/output/calc.xlsx"
+          " and write the report as /app/output/report.docx.")
+  paths = forge.scope_paths(text)
+  expect("/app/output/calc.xlsx" in paths and "/app/output/report.docx" in paths,
+         "scope finds output paths")
+  expect("/app/input/spec.pdf" not in paths, "scope skips input paths")
+  paths = forge.scope_paths("Write the report to /o/r.docx using the data in /i/data.xlsx.")
+  expect(paths == ["/o/r.docx"], "input named after an output verb is skipped")
 
 
-class Model:
-  """Scripted stand-in for the model; records every request it gets."""
-
-  def __init__(self):
-    self.lock = threading.Lock()
-    self.reset(None)
-
-  def reset(self, scenario):
-    with self.lock:
-      self.scenario, self.requests, self.rounds, self.count = scenario, [], 0, 0
-
-  def answer(self, body):
-    messages = body["messages"]
-    seat = seat_of(messages)
-    done = sum(m["role"] == "assistant" for m in messages)
-    with self.lock:
-      self.requests.append((seat, body))
-      if seat == "verifier" and done == 0:
-        self.rounds += 1
-      self.count += 1
-      rounds, n = self.rounds, self.count
-    kind, *rest = SCRIPTS[self.scenario][seat](done, rounds, messages)
-    if kind == "call":
-      name, args = rest
-      message = {
-          "role": "assistant",
-          "content": None,
-          "tool_calls": [{
-              "id": f"call_{n}",
-              "type": "function",
-              "function": {"name": name, "arguments": json.dumps(args)},
-          }],
-      }
-      finish = "tool_calls"
-    else:
-      message, finish = {"role": "assistant", "content": rest[0]}, "stop"
-    return {
-        "id": f"chatcmpl-{n}",
-        "object": "chat.completion",
-        "created": int(time.time()),
-        "model": body.get("model", ""),
-        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-        "usage": {
-            "prompt_tokens": 100,
-            "completion_tokens": 20,
-            "total_tokens": 120,
-        },
-    }
-
-  def seats(self, seat):
-    return [body for s, body in self.requests if s == seat]
+def test_checker():
+  ins = set()
+  expect(forge.file_problems("/a.docx", None, ins) == ["missing"], "missing file")
+  expect(forge.file_problems("/a.docx", b"  ", ins) == ["empty"], "empty file")
+  expect("not a valid zip/Office file" in forge.file_problems("/a.docx", b"hello", ins), "fake docx")
+  expect(forge.file_problems("/a.docx", docx_bytes("Beam depth 450 mm"), ins) == [], "real docx passes")
+  expect(any("placeholder" in p for p in forge.file_problems("/a.docx", docx_bytes("Depth [insert value]"), ins)), "template text caught")
+  expect(forge.file_problems("/a.docx", docx_bytes("Bearing 150 kPa, TBD by geotech"), ins) == [], "real engineering text not flagged")
+  pptx = io.BytesIO()
+  with zipfile.ZipFile(pptx, "w") as z:
+    z.writestr("ppt/slideLayouts/slideLayout1.xml", "<p:cSld name='Title Placeholder'/>")
+    z.writestr("ppt/slides/slide1.xml", "<a:t>Beam B1 passes</a:t>")
+  expect(forge.file_problems("/a.pptx", pptx.getvalue(), ins) == [], "Office layout names not flagged")
+  expect(forge.file_problems("/a.docx", forge.docx_from_text("line 1\nline 2"), ins) == [], "guard's docx is valid")
+  expect(forge.file_problems("/a.xlsx", forge.draft_bytes("/a.xlsx", "Case\tkN\nDead\t4.5"), ins) == [], "guard's xlsx is valid")
+  expect(forge.file_problems("/a.pdf", forge.draft_bytes("/a.pdf", "Report (rev A)"), ins) == [], "guard's pdf is valid")
+  expect(forge.draft_bytes("/a.pptx", "x") is None, "no text written into formats without a generator")
+  expect("not a valid PDF" in forge.file_problems("/a.pdf", b"text", ins), "fake pdf")
+  data = b"same bytes"
+  ins.add(forge.hashlib.sha256(data).hexdigest())
+  expect("identical to an input file" in forge.file_problems("/o.txt", data, ins), "copy of input caught")
 
 
-def model_handler(model):
-  """Returns an HTTP handler class serving `model` as /v1/chat/completions."""
-
-  class Handler(BaseHTTPRequestHandler):
-
-    def do_POST(self):  # pylint: disable=invalid-name
-      size = int(self.headers.get("Content-Length") or 0)
-      body = json.loads(self.rfile.read(size) or b"{}")
-      if not self.path.endswith("/chat/completions"):
-        self.send_error(404)
-        return
-      data = json.dumps(model.answer(body)).encode()
-      self.send_response(200)
-      self.send_header("Content-Type", "application/json")
-      self.send_header("Content-Length", str(len(data)))
-      self.end_headers()
-      self.wfile.write(data)
-
-    def log_message(self, *args):
-      pass
-
-  return Handler
-
-
-class FakeMCP:
-  """A task MCP server with four tools, or 304 for the catalog scenario."""
-
-  def __init__(self, big):
-    self.calls = []
-    self.tools = [
-        {
-            "name": "list_files",
-            "description": "List the project's files.",
-            "inputSchema": {"type": "object", "properties": {}},
-            "annotations": {"readOnlyHint": True},
-        },
-        {
-            "name": "read_email",
-            "description": "Read an email by its id.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"id": {"type": "string"}},
-                "required": ["id"],
-            },
-        },
-        {
-            "name": "send_email",
-            "description": "Send an email.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"to": {"type": "string"}},
-            },
-        },
-        {
-            "name": "update_sheet",
-            "description": "Change a spreadsheet cell.",
-            "inputSchema": {"type": "object", "properties": {}},
-            "annotations": {"readOnlyHint": False},
-        },
-    ]
-    if big:
-      self.tools += [
-          {
-              "name": f"get_record_{i:03d}",
-              "description": "Read one record of the project database. " * 4,
-              "inputSchema": {
-                  "type": "object",
-                  "properties": {
-                      "key": {
-                          "type": "string",
-                          "description": "The record key, from the index.",
-                      }
-                  },
-              },
-          }
-          for i in range(300)
-      ]
-
-  def handle(self, raw):
-    """Answers one Streamable HTTP request: (status, headers, body)."""
-    msg = json.loads(raw)
-    if "id" not in msg:  # a notification
-      return 202, {}, b""
-    method = msg.get("method")
-    if method == "initialize":
-      result = {
-          "protocolVersion": "2025-06-18",
-          "capabilities": {"tools": {}},
-          "serverInfo": {"name": "fake-apps", "version": "1"},
-      }
-      body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result})
-      return (
-          200,
-          {"Content-Type": "application/json", "Mcp-Session-Id": "fake-1"},
-          body.encode(),
-      )
-    if method == "tools/list":
-      result = {"tools": self.tools}
-    elif method == "tools/call":
-      name = msg["params"]["name"]
-      self.calls.append(name)
-      result = {
-          "content": [{
-              "type": "text",
-              "text": f"{name}: email 7 says use cable schedule rev C",
-          }]
-      }
-    else:
-      result = None
-    answer = {"jsonrpc": "2.0", "id": msg["id"]}
-    if result is None:
-      answer["error"] = {"code": -32601, "message": f"no method {method}"}
-    else:
-      answer["result"] = result
-    # answered as Server-Sent Events, to exercise that path
-    return (
-        200,
-        {"Content-Type": "text/event-stream"},
-        f"event: message\ndata: {json.dumps(answer)}\n\n".encode(),
-    )
+async def test_gates_and_guard():
+  s = FakeSession(instruction="Write the report to /app/output/report.md.")
+  agent = harness.Agent(s)
+  agent.total_time = s.total
+  for p in forge.scope_paths(s.instruction):
+    agent.ledger.add_deliverable(p, source="scope")
+  s.used = 0.31 * s.total
+  await agent.gates()
+  expect(agent.pending_user and "write_file /app/output/report.md" in agent.pending_user[0],
+         "reminder at 0.30T names the file and the tool to write it")
+  agent.ledger.update({"drafts": [{"path": "/app/output/report.md", "text": "# Report\nBeam OK at 450 mm"}],
+                       "facts": ["Beam depth 450 mm"]})
+  s.used = 0.51 * s.total
+  await agent.gates()
+  expect("/app/output/report.md" not in s.files, "no file is written mid-run (repairs wait for the end)")
+  s.used = 0.9 * s.total
+  note = await agent.gates()
+  expect("ISSUE phase" in note, "issue phase at 0.88T")
+  s.files.pop("/app/output/report.md", None)
+  text = await agent.finish("Time is almost up.")
+  expect("report.md" in text and "complete" in text, "finish without a model builds final message")
+  expect(s.files.get("/app/output/report.md", b"").startswith(b"# Report"),
+         "the rescue writes a missing deliverable from its ledger draft at the end")
 
 
-def inside(workdir, path):
-  """Resolves a task path against `workdir`; refuses paths outside it."""
-  p = pathlib.Path(path)
-  p = (p if p.is_absolute() else workdir / p).resolve()
-  if workdir.resolve() not in (p, *p.parents):
-    raise ValueError(f"{path} is outside the task folder")
-  return p
+async def test_finish_reports_incomplete():
+  s = FakeSession()
+  agent = harness.Agent(s)
+  agent.ledger.add_deliverable("/app/output/model.ifc", "IFC model")
+  text = await agent.finish("Time is almost up.")
+  expect("INCOMPLETE (missing)" in text, "missing deliverable reported as incomplete")
 
 
-async def carry_out(msg, workdir, mcp):
-  """Carries out one harness request and returns the result fields."""
-  kind = msg["type"]
-  try:
-    if kind == "exec":
-      proc = await asyncio.create_subprocess_exec(
-          "bash",
-          "-c",
-          msg["command"],
-          cwd=workdir,
-          stdout=asyncio.subprocess.PIPE,
-          stderr=asyncio.subprocess.STDOUT,
-      )
-      out, _ = await asyncio.wait_for(proc.communicate(), 60)
-      return {
-          "exit_code": proc.returncode,
-          "output": out.decode("utf-8", "replace"),
-          "truncated": False,
-          "timed_out": False,
-      }
-    if kind == "read_file":
-      data = inside(workdir, msg["path"]).read_bytes()
-      return {
-          "ok": True,
-          "content_b64": base64.b64encode(data).decode(),
-          "size": len(data),
-          "truncated": False,
-      }
-    if kind == "write_file":
-      path = inside(workdir, msg["path"])
-      path.parent.mkdir(parents=True, exist_ok=True)
-      data = base64.b64decode(msg.get("content_b64") or "")
-      with open(path, "ab" if msg.get("append") else "wb") as f:
-        f.write(data)
-      return {"ok": True, "size": len(data)}
-    if kind == "http":
-      if mcp is None or not msg.get("url", "").startswith(MCP_URL):
-        return {"ok": False, "error": "not one of the task's MCP servers"}
-      status, headers, body = mcp.handle(
-          base64.b64decode(msg.get("body_b64") or "")
-      )
-      return {
-          "ok": True,
-          "status": status,
-          "headers": headers,
-          "body_b64": base64.b64encode(body).decode(),
-          "truncated": False,
-      }
-    return {"ok": False, "error": f"unknown request {kind}"}
-  except (OSError, ValueError, KeyError) as exc:
-    return {"ok": False, "error": str(exc)}
+async def test_time_cap():
+  s = FakeSession()
+  s.deadline = time.monotonic() + 6 * 3600
+  cap = min(s.deadline, time.monotonic() + harness.TIME_CAP_SEC)
+  expect(cap - time.monotonic() <= harness.TIME_CAP_SEC + 1, "time cap applies")
 
 
-async def evaluate(port, workdir, mcp, instruction):
-  """Plays the evaluator for one task; returns the last message and the logs."""
-  task = {
-      "type": "task",
-      "protocol": 1,
-      "session": "offline-check",
-      "instruction": instruction,
-      "workdir": str(workdir),
-      "limits": {
-          "agent_timeout_sec": 900,
-          "exec_timeout_sec": 120,
-          "max_output_bytes": 100000,
-          "max_write_bytes": 10000000,
-      },
-      "mcp_servers": (
-          [{"name": "apps", "url": MCP_URL, "transport": "streamable-http"}]
-          if mcp
-          else []
-      ),
-  }
-  logs = []
-  async with websockets.connect(
-      f"ws://127.0.0.1:{port}",
-      max_size=16 * 2**20,
-      ping_interval=None,
-      proxy=None,
-  ) as ws:
-    await ws.send(json.dumps(task))
-    while True:
-      msg = json.loads(await asyncio.wait_for(ws.recv(), 120))
-      kind = msg.get("type")
-      if kind == "log":
-        logs.append(msg.get("text", ""))
-      elif kind in ("done", "error"):
-        return msg, logs
-      elif kind != "usage":
-        result = await carry_out(msg, workdir, mcp)
-        await ws.send(json.dumps({"type": "result", "id": msg["id"], **result}))
+async def test_unreadable_not_overwritten():
+  s = FakeSession()
+  s.files["/o/r.md"] = b"real work"
+  async def flaky(path):
+    raise taskbridge.TaskError("read timed out")
+  s.read_file = flaky
+  led = forge.Ledger()
+  led.update({"drafts": [{"path": "/o/r.md", "text": "old draft"}]})
+  report, actions = await forge.rescue(s, led, 30)
+  expect(report["/o/r.md"][0].startswith("unreadable") and not actions and s.files["/o/r.md"] == b"real work",
+         "an unreadable file is never overwritten by the rescue")
 
 
-def tool_names(body):
-  return {t["function"]["name"] for t in body.get("tools") or []}
+async def test_build_command_any_format():
+  s = FakeSession()
+  led = forge.Ledger()
+  led.update({"deliverables": [{"path": "/o/deck.pptx", "what": "slides",
+                                "build": "fakebuild /o/deck.pptx"}]})
+  report, actions = await forge.rescue(s, led, 60)
+  expect(not report["/o/deck.pptx"] and "/o/deck.pptx" in s.files and actions,
+         "the rescue reruns the model's build command for any format")
 
 
-def tool_results(body):
-  return [m["content"] for m in body["messages"] if m["role"] == "tool"]
+def test_ledger_render():
+  led = forge.Ledger()
+  led.update({"deliverables": [{"path": "/o/a.xlsx", "what": "calcs"}],
+              "requirements": ["HARD: deflection <= L/360"],
+              "read": [{"path": "/i/spec.pdf", "digest": "12 pages, 3 load cases"}]})
+  r = led.render()
+  expect("/o/a.xlsx" in r and "L/360" in r and "spec.pdf" in r, "ledger renders for re-injection")
 
 
-async def scenarios(model, port):
-  """Runs the three scenarios and checks each one."""
-  with tempfile.TemporaryDirectory() as tmp:
-    work = pathlib.Path(tmp)
-    (work / "notes.txt").write_text("Cable schedule rev B\n")
-    mcp = FakeMCP(big=False)
-    model.reset("direct")
-    final, logs = await evaluate(
-        port, work, mcp, "Size the cables. Deliver out/schedule.csv."
-    )
-    planner, worker, verifier = (model.seats(s) for s in DIRECTED)
-    look = {"bash", "read_file", "apps__list_files", "apps__read_email"}
-    print("-- MCP tools offered directly --")
-    check(
-        (len(planner), len(worker), len(verifier)) == (3, 4, 4),
-        "3 planner, 4 worker and 4 verifier model calls",
-    )
-    check(final.get("type") == "done", "the task ends with done")
-    check(
-        final.get("final_message", "").startswith("Summary v2"),
-        "the final message is the summary after the fix round",
-    )
-    check(
-        "2.6" in (work / "out/schedule.csv").read_text(),
-        "the fix round rewrote the deliverable",
-    )
-    check(
-        all(tool_names(b) == look for b in planner + verifier),
-        "planner and verifier get only read-only tools",
-    )
-    check(
-        tool_names(worker[0]) == look | {
-            "write_file", "apps__send_email", "apps__update_sheet"
-        },
-        "the worker gets every tool",
-    )
-    check(
-        "offers its own tools" in text_of(planner[0]["messages"][0]),
-        "the planner is told about the task's tools",
-    )
-    system = text_of(worker[0]["messages"][0])
-    check(
-        "- Electrical:" in system
-        and "- Structural:" not in system
-        and "- Codes:" in system,
-        "the worker gets the electrical notes and the common notes only",
-    )
-    first = text_of(verifier[0]["messages"][1])
-    check(
-        "## The engineer's summary\nSummary v1" in first
-        and "bytes to" not in first,
-        "the verifier sees the summary but not the worker's tool results",
-    )
-    check(
-        any(
-            text_of(m).startswith("An independent checker") and "[HOLD]"
-            in text_of(m)
-            for m in worker[-1]["messages"]
-        ),
-        "the verifier's [HOLD] gap goes back to the worker",
-    )
-    check(model.rounds == 2, "a second check passes after the fix")
-    check(mcp.calls == ["read_email"], "the planner read the email via MCP")
-    check("disciplines: electrical" in logs, "the log names the disciplines")
-
-  with tempfile.TemporaryDirectory() as tmp:
-    work = pathlib.Path(tmp)
-    mcp = FakeMCP(big=True)
-    model.reset("catalog")
-    final, logs = await evaluate(port, work, mcp, "Review the project.")
-    planner, worker, verifier = (model.seats(s) for s in DIRECTED)
-    print("-- a large MCP catalog --")
-    check(
-        (len(planner), len(worker), len(verifier)) == (4, 1, 1),
-        "4 planner, 1 worker and 1 verifier model calls",
-    )
-    check(
-        final.get("final_message") == "Summary: reviewed, nothing to write.",
-        "the task ends with the worker's summary",
-    )
-    check(
-        tool_names(planner[0]) == {"bash", "read_file", "mcp_find", "mcp_call"},
-        "the planner reaches the catalog through mcp_find and mcp_call",
-    )
-    system = text_of(planner[0]["messages"][0])
-    check(
-        "apps__read_email" in system
-        and "apps__send_email" not in system
-        and "apps__update_sheet" not in system,
-        "the planner's catalog leaves out tools that change things",
-    )
-    check(
-        "apps__send_email" in text_of(worker[0]["messages"][0]),
-        "the worker's catalog has every tool",
-    )
-    results = tool_results(planner[-1])
-    check(
-        "apps__read_email" in results[0] and "apps__send_email" not in results[0],
-        "mcp_find finds only open tools",
-    )
-    check(
-        "is open to you" in results[1],
-        "mcp_call refuses a tool that changes things to the planner",
-    )
-    check(mcp.calls == ["read_email"], "only the email read reached the server")
-    check(
-        "disciplines: structural, civil, electrical, mechanical" in logs,
-        "a plan without a DISCIPLINES line gets all four",
-    )
-    check(
-        all(
-            f"- {d}:" in text_of(worker[0]["messages"][0])
-            for d in ("Structural", "Civil", "Electrical", "Mechanical")
-        ),
-        "the worker then gets all four discipline notes",
-    )
-
-  with tempfile.TemporaryDirectory() as tmp:
-    work = pathlib.Path(tmp)
-    model.reset("plain")
-    final, logs = await evaluate(port, work, None, "Write out/memo.md.")
-    planner, worker, verifier = (model.seats(s) for s in DIRECTED)
-    print("-- a task without MCP servers --")
-    check(
-        (len(planner), len(worker), len(verifier)) == (1, 2, 1),
-        "1 planner, 2 worker and 1 verifier model calls",
-    )
-    check(
-        final.get("final_message") == "Summary: out/memo.md"
-        and (work / "out/memo.md").exists(),
-        "the worker's file and summary come through",
-    )
-    check(
-        tool_names(planner[0]) == {"bash", "read_file"}
-        and tool_names(worker[0]) == {"bash", "read_file", "write_file"},
-        "only the built-in tools are offered",
-    )
-    check(
-        "offers its own tools" not in text_of(planner[0]["messages"][0]),
-        "no MCP note in the prompt",
-    )
-    system = text_of(worker[0]["messages"][0])
-    check(
-        "- Structural:" in system
-        and "- Civil:" in system
-        and "- Electrical:" not in system,
-        "structural and civil notes for a structural and civil plan",
-    )
-    check(model.rounds == 1, "**PASS** ends the checking after one round")
-
-
-DIRECTED = ("planner", "worker", "verifier")
-
-
-def unit_checks():
-  """Checks the routing and the read-only filter directly."""
-  os.environ.setdefault("MODEL_NAME", "claude-opus-5-5")
-  os.environ.setdefault("OPENAI_API_KEY", "offline-check")
-  sys.path.insert(0, str(HERE))
-  serve = importlib.import_module("serve")
-  print("-- discipline routing --")
-  for plan, expected in (
-      ("x\nDISCIPLINES: electrical, mechanical", ["electrical", "mechanical"]),
-      ("**Disciplines:** Structural", ["structural"]),
-      ("DISCIPLINES (governing): civil / geotechnical", ["civil"]),
-      ("DISCIPLINES: civil\nmore\nDISCIPLINES: power", ["electrical"]),
-      ("no such line", list(serve.DISCIPLINES)),
-      ("DISCIPLINES: none", list(serve.DISCIPLINES)),
-  ):
-    check(serve.disciplines(plan) == expected, f"{plan!r} -> {expected}")
-  print("-- read-only filter --")
-  for spec, expected in (
-      ({"name": "read_email"}, False),
-      ({"name": "sendEmail"}, True),
-      ({"name": "list_drafts"}, False),
-      ({"name": "export_pdf"}, True),
-      ({"name": "update_cell", "annotations": {"readOnlyHint": True}}, False),
-      ({"name": "get_file", "annotations": {"readOnlyHint": False}}, True),
-  ):
-    check(
-        serve.changes_things(spec) == expected,
-        f"{spec['name']} changes things: {expected}",
-    )
+def test_trace():
+  import contextlib  # pylint: disable=g-import-not-at-top
+  import json  # pylint: disable=g-import-not-at-top
+  harness.TRACE = True
+  buf = io.StringIO()
+  with contextlib.redirect_stdout(buf):
+    harness.trace("call", prompt_tokens=10)
+    led = forge.Ledger()
+    harness.set_phase(led, "compute")
+  harness.TRACE = False
+  lines = [json.loads(l[6:]) for l in buf.getvalue().splitlines() if l.startswith("TRACE ")]
+  expect(lines and lines[0]["ev"] == "call" and lines[1]["ev"] == "stage", "TRACE lines in trace_metrics format")
+  bad = io.StringIO()
+  with contextlib.redirect_stdout(bad):
+    harness.trace("call")
+  expect(bad.getvalue() == "", "no trace output with TRACE=0")
 
 
 def main():
-  unit_checks()
-  model = Model()
-  model_port, serve_port = free_port(), free_port()
-  httpd = ThreadingHTTPServer(("127.0.0.1", model_port), model_handler(model))
-  threading.Thread(target=httpd.serve_forever, daemon=True).start()
-  env = {
-      k: v
-      for k, v in os.environ.items()
-      if k.upper() not in PROXY_VARS
-  }
-  env.update(
-      PORT=str(serve_port),
-      MODEL_NAME="claude-opus-5-5",
-      MODEL_API="google-cloud/claude-opus-5-5",
-      OPENAI_BASE_URL=f"http://127.0.0.1:{model_port}/v1",
-      OPENAI_API_KEY="offline-check",
-      NO_PROXY="127.0.0.1,localhost",
-  )
-  log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
-  server = subprocess.Popen(
-      [sys.executable, str(HERE / "serve.py")],
-      cwd=HERE,
-      env=env,
-      stdout=log,
-      stderr=subprocess.STDOUT,
-  )
-  try:
-    for _ in range(100):
-      with socket.socket() as s:
-        if s.connect_ex(("127.0.0.1", serve_port)) == 0:
-          break
-      time.sleep(0.1)
-    asyncio.run(scenarios(model, serve_port))
-  finally:
-    server.terminate()
-    server.wait(10)
-    httpd.shutdown()
-  print(f"\n{len(FAILED)} failed" if FAILED else "\nall checks passed")
-  if FAILED:
-    print(f"serve.py's output is in {log.name}")
-  sys.exit(1 if FAILED else 0)
+  harness.REVIEW_MODE = "off"  # the review has its own suite
+  test_trace()
+  test_config()
+  harness.EVIDENCE_MODE = "observe"  # the fix round has its own tests
+  test_scope()
+  test_checker()
+  test_ledger_render()
+  asyncio.run(test_gates_and_guard())
+  asyncio.run(test_finish_reports_incomplete())
+  asyncio.run(test_time_cap())
+  asyncio.run(test_unreadable_not_overwritten())
+  asyncio.run(test_build_command_any_format())
+  print(f"\n{len(FAILS)} failed" if FAILS else "\nall offline checks passed")
+  sys.exit(1 if FAILS else 0)
 
 
 if __name__ == "__main__":

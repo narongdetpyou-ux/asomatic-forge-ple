@@ -1,8 +1,12 @@
-# Derived from sample_submissions/plan-verify in google-research/ple
+# Derived from sample_submissions/custom-openai in google-research/ple
 # (Copyright 2026 Google LLC, Apache License 2.0; see LICENSE).
+# The settings live in harness.py (EVIDENCE_MODE repair, INPUT_POLICY compact;
+# time, effort and output limit follow the model: 1200 s and medium on Gemini for
+# the dev runs, 18000 s and high on Claude), so a run of these files needs nothing
+# from outside.
 
 name: asomatic-forge
-model_api: google-cloud/claude-opus-5-5
+model_api: google-cloud/gemini-3.8-flash
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
