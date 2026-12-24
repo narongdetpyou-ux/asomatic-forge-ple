@@ -84,7 +84,10 @@ class Outline(NamedTuple):
   def of(cls, body: dict[str, Any]) -> "Outline":
     def mark(x: Any) -> str:
       return hashlib.sha256(json.dumps(x, sort_keys=True).encode()).hexdigest()
-    return cls(mark({k: v for k, v in body.items() if k != "contents"}), [mark(c) for c in body.get("contents") or []])
+    around = {k: v for k, v in body.items() if k != "contents"}
+    if isinstance(settings := around.get("generationConfig"), dict):  # how long the answer may be adds nothing to the prompt
+      around["generationConfig"] = {k: v for k, v in settings.items() if k not in ("maxOutputTokens", "max_output_tokens")}
+    return cls(mark(around), [mark(c) for c in body.get("contents") or []])
 
   def shared(self, other: "Outline") -> int:
     """With how many of the same messages both begin."""

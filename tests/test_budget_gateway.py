@@ -627,6 +627,16 @@ class SpentTest(GatewayCase):
     status, share = self.ask_for_head(max_completion_tokens=100)
     self.assertEqual((status, share < 0.9), (200, True))
 
+  def test_a_lower_output_limit_does_not_bound_the_prompt_anew(self):
+    """The harness asks for less output when its money runs out. Bounded by its bytes
+    again, such a call was turned away with a fifth of the task's money left: seen in
+    each of 8 live tasks that ended this way."""
+    self.start(whole(answer(100_000, 0, 1_000, 0)))
+    long = [{"role": "user", "content": "x" * 900_000}]  # 27 baht by its bytes, 3 by its tokens
+    ask = lambda room: self.ask_for_head(max_completion_tokens=room, messages=long, reasoning_effort="medium")[0]
+    self.assertEqual([ask(32_000) for _ in range(5)], [200] * 5)
+    self.assertEqual([ask(room) for room in (10_000, 4_000)], [200, 200])
+
   def test_the_judge_hears_nothing(self):
     self.start(whole(answer()))
     self.assertEqual(self.ask_for_head(key=JUDGE, model=MODEL + "-judge"), (200, None))
