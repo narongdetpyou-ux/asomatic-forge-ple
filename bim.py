@@ -32,6 +32,7 @@ LINES, NAMED = 6, 3  # points of one sort that are told, and examples in each
 PARTS = 120  # elements that the overview lists one by one
 FEW = 3  # a model of fewer elements is no building and no system
 # How a task says that no solid may run into another.
+SPOKEN = re.compile(r"(?i)(?<![a-z])ifc(?![a-z])")  # the task speaks of such a model
 NO_CLASH = re.compile(r"\b(?:clash|overlap|interfer|collision|collid|intersect)\w*", re.I)
 SOLID = re.compile(r"swept|brep|csg|clipping|tessellation|surface|solid", re.I)  # representations with a surface
 # What is no solid thing, or belongs inside another one.

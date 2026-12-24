@@ -252,11 +252,11 @@ def _found(quote: Any, named: Any, texts: dict[str, str]) -> str | None:
 
 
 def sift(points: list[dict[str, Any]], docs: dict[str, str], files: dict[str, str],
-         registered: Callable[[str, str], bool] = lambda words, path: False) -> tuple[list[Point], list[str]]:
+         registered: Callable[[str, str], bool] = lambda words, path: False, answer: dict[str, str] | None = None) -> tuple[list[Point], list[str]]:
   """(the points that go on, the most important first; why the others do not).
   `docs` holds the flat texts of the project's files and of the task, `files` those
   of the saved files. `registered`: whether a register has a row for these words of
-  a document."""
+  a document. `answer`: the closing words, whose claims are held against the documents too."""
   out, gone, seen, lacks = [], [], set(), []
   for p in points[:60]:
     verdict, problem = str(p.get("verdict") or "").strip().lower(), " ".join(str(p.get("problem") or "").split())[:600]
@@ -267,7 +267,7 @@ def sift(points: list[dict[str, Any]], docs: dict[str, str], files: dict[str, st
     says = needs = file = source = None
     if verdict not in ("missing", "unlisted"):
       says = " ".join(str(p.get("says") or "").split())[:400]
-      file = _found(says, p.get("file"), files)
+      file = _found(says, p.get("file"), {**files, **(answer or {})})
       if file is None:
         gone.append(f"not in the files: {says[:80]}")
         continue

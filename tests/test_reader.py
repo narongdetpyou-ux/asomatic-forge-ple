@@ -278,6 +278,21 @@ class EvidenceTest(unittest.TestCase):
     self.assertEqual((self.e.message(), self.e.open_points(second=True)), ("", []))
     self.assertEqual({f.status for f in self.e.sent}, {"resolved"})
 
+  def test_a_claim_of_the_closing_words_counts_like_one_of_the_files(self):
+    claim, check = "Every feeder stays below the limit of 3 % voltage drop.", lambda said: self.e.check(self.files, {p: [] for p in self.files}, said, {p: "1" for p in self.files})
+    check(claim)
+    info = self.read(point(says=claim, file="output/feeders.csv"), rules=())
+    self.assertEqual((len(info["points"]), info["left_out"]), (1, []))
+    text = self.e.message()
+    self.assertIn(f'\n1. Your answer says "{claim}"', text)
+    self.assertIn("Change the files themselves", text)
+    self.assertEqual(len(self.e.open_points(second=True)), 1)
+    check("Feeder F-2 does not keep the limit.")
+    self.assertEqual((self.e.message(), self.e.open_points(second=True)), ("", []))
+    lack = {"verdict": "unlisted", "source": "docs/log.txt", "needs": "fed from panel LP-2 behind the main breaker", "problem": "no row"}
+    answer = {evidence.FINAL: guards.flat(f"It is {lack['needs']}.")}
+    self.assertEqual([p.verdict for p in reader.sift([lack], DOCS, SAVED, answer=answer)[0]], ["unlisted"], "a register needs the row all the same")
+
   def test_at_work_a_rule_is_counted_with_each_version(self):
     self.check("1", feeders_csv=FEEDERS.replace("2.1", "3.9"))
     self.read()

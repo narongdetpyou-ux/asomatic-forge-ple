@@ -664,6 +664,8 @@ def final_message(ledger: Ledger, report: dict[str, list[str]], note: str = "") 
   """Builds the final answer from the ledger and checker, without a model."""
   lines = ["Deliverables:"]
   for path, d in ledger.deliverables.items():
+    if d.source == "made":  # nobody asked for it
+      continue
     problems = report.get(path, [])
     state = "INCOMPLETE (" + "; ".join(problems) + ")" if problems else "complete"
     if not problems and unrevised(d):
@@ -1073,6 +1075,8 @@ class Rescue:
   async def see(self, path: str) -> tuple[str, bytes | None, list[str]]:
     self.state[path] = await look(self.session, path, self.ledger.input_hashes)
     d = self.ledger.deliverables.get(path)
+    if d is not None and d.source == "made" and self.state[path][0] in ("missing", "broken"):
+      self.state[path] = ("ok", None, [])  # nobody asked for this file: it is not repaired
     if d is not None and self.state[path][0] != "unknown":
       d.state = self.state[path][0]
     return self.state[path]

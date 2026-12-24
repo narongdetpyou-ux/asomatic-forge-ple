@@ -11,6 +11,7 @@ import rig
 from test_blank_answers import gateway
 from test_evidence_run import DONE, MEMO, SOIL, SURVEY, TABLE, RunTest, save
 
+import evidence  # pylint: disable=g-bad-import-order
 import forge  # pylint: disable=g-bad-import-order
 import harness  # pylint: disable=g-bad-import-order
 
@@ -35,6 +36,7 @@ class OpeningTest(RunTest):
     self.assertTrue(task["content"].startswith("Check the drift of the wall."))
     for name, text in (("soil_report.txt", SOIL), ("survey_log.txt", SURVEY)):
       self.assertIn(f"=== inputs/{name} ===\n{text}", documents["content"])
+    self.assertNotIn(harness.TEXT_DIR, documents["content"], "plain text has no copy there")
     self.assertEqual((len(self.model.bodies), rig.rescue_check.events("reading")), (2, []), "nothing is left to read")
     self.assertEqual(self.looks()["answer"]["sources"], {"opened": 2})
 
@@ -47,6 +49,7 @@ class OpeningTest(RunTest):
     said = self.opening()
     self.assertIn("=== inputs/criteria.docx (the first 8000 of ", said)
     self.assertIn(f"all of it: cat {harness.TEXT_DIR}/inputs/criteria.docx.txt) ===\n", said)
+    self.assertIn(f"those that are not plain text can be read as text in {harness.TEXT_DIR} with cat or grep -n.", said)
     self.assertIn(lines[0], said)
     self.assertNotIn(lines[-1], said)
     self.assertTrue(said.endswith("=== no text in them: look at them with view_image ===\ninputs/record.pdf"), said[-200:])
@@ -79,6 +82,23 @@ class OpeningTest(RunTest):
     self.assertIsNone(self.opening(-1))
     self.assertTrue(rig.rescue_check.events("opening")[-1]["removed"])
 
+  def test_a_stub_that_the_agent_replaced_is_no_document_left_to_read(self):
+    path, stub = "/app/output/sum.py", '"""Nothing is here yet, the script is still to come."""\nraise SystemExit("never replaced")\n'
+    names = lambda body: gateway(body, {"tool_calls": [{"id": "c0", "type": "function", "function": {
+        "name": "ledger_update", "arguments": json.dumps({"deliverables": [{"path": "output/sum.py", "what": "the script"}]})}}]}, finish="tool_calls")
+    self.play(names, [save("output/sum.py", "print(0.019 * 3)\n"), "python3 output/sum.py"], DONE,
+              task="Write the script that prints the drift of the wall. A stub is in the output folder.", more={"../output/sum.py": stub.encode()})
+    self.assertIn("the script is still to come", self.opening())
+    self.assertEqual(self.looks()["answer"]["sources"], {"opened": 2, "own": 1})
+    e = evidence.Evidence(f"Write {path}.", "/app")
+    e.sources.list({path: "90|1.0"})
+    e.sources.printed.add(path)
+    for sig, own, left in (("90|1.0", (), []), ("700|2.0", [path], []), ("800|3.0", (), [path])):
+      e.sources.list({path: sig}, own)
+      e.sources.read({path: stub if sig == "90|1.0" else "import math\nprint(math.hypot(0.019, 0.057))\n" * 9})
+      self.assertEqual([ref.path for ref in e.first_reads()], left, "what somebody else changed is to be read again")
+      self.assertEqual(len(e.sources.documents()), 0 if own else 1)
+
   def test_after_the_notes_the_folder_is_named(self):
     seen = []
 
@@ -89,6 +109,8 @@ class OpeningTest(RunTest):
     late = lambda agent: 40 if len(agent.messages) > 12 else 60_000
     with mock.patch.multiple(harness.Agent, compact_at=late, take_notes=notes):
       self.play(*[["echo step"]] * 6, WORK, DONE)
+      self.assertNotIn(harness.TEXT_DIR, self.model.bodies[-1]["messages"][3]["content"], "nothing is in it")
+      self.play(*[["echo step"]] * 6, WORK, DONE, more={"criteria.docx": forge.docx_from_text("The drift is to stay below 0.06 in.")})
     self.assertTrue(seen[0], "the notes are made with the documents in view")
     self.assertEqual(self.opening(-1), self.opening(), "and these stay, as the provider has them in its cache")
     first, last = (self.model.bodies[n]["messages"] for n in (0, -1))

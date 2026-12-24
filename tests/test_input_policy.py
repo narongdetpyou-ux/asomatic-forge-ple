@@ -108,7 +108,7 @@ class PolicyTest(unittest.TestCase):
     for full in (False, True):
       with self.subTest(full=full):
         talk(self.agent, ["x" * 20_000] * 14)
-        self.agent.opened = {"role": "user", "content": "[harness] The text of the project's documents: made up"}
+        self.agent.opened = {"role": "user", "content": f"[harness] The text of the project's documents, also in {harness.TEXT_DIR}: made up"}
         self.agent.messages.insert(2, self.agent.opened)
         self.agent.prompt_tokens, before = 90_001, self.agent.messages[:3]
         self.agent.context_window = 1_000 if full else None

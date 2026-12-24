@@ -357,6 +357,23 @@ class AgentTest(RunTest):
     self.assertIn("no shape can be built for 2 of 2 elements", note)
     self.assertEqual(final, "The model is corrected.")
 
+  def test_the_model_that_a_program_makes_is_looked_at_though_nobody_named_it(self):
+    task = "Write the program /app/output/build_walls.py. It builds the IFC4 model of the two walls and saves it to the path that it is given."
+    run = "python3 output/build_walls.py output/model.ifc"
+    makes = lambda text: [save("output/build_walls.py", f"import sys\nopen(sys.argv[1], 'w').write({text!r})\n"), run]
+    final = self.play(READ, makes(NESTED), "The program is saved.", makes(APART), "The program is corrected.", task=task)
+    first, second = self.reports()
+    self.assertIn("no shape can be built for 2 of 2 elements", first)
+    self.assertIn("2 elements with a shape (2 IfcWall), together 3 x 0.2 x 3 m", second)
+    [note] = self.notes()
+    self.assertIn("model.ifc has this problem: ", note)
+    self.assertEqual(final, "The program is corrected.")
+    for more, about in ((["rm output/model.ifc"], task), ([], task.replace("IFC4 model", "drawing"))):  # tried and removed, and a task that speaks of no such model
+      with self.subTest(about):
+        rig.rescue_check.EVENTS.clear()
+        self.assertEqual(self.play(READ, makes(APART) + more, "The program is saved.", task=about), "The program is saved.")
+        self.assertEqual((len(self.looks_at_models()), rig.rescue_check.events("unfinished"), self.notes()), (len(more), [], []))
+
   def test_what_is_still_wrong_is_said_at_the_end(self):
     final = self.play(READ, model_file(NESTED), "The model is saved.", ["true"], "It is right as it is.", task=TASK)
     self.assertIn("Points the harness still finds open", final)

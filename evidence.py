@@ -58,7 +58,7 @@ class SourceRef:
   id: str
   path: str
   sig: str = ""  # size and time of the version seen
-  state: str = "listed"  # listed, unknown, opened, extracted; cited once a deliverable names it too
+  state: str = "listed"  # listed, unknown, opened, extracted, or own (the agent wrote it anew); cited once a deliverable names it too
   parts: list[str] = field(default_factory=list)  # what was read, when it was not all
   how: str = ""  # the command that proves the state
   cited_in: list[str] = field(default_factory=list)
@@ -752,6 +752,7 @@ class Sources:
     self.texts: dict[str, str] = {}  # what `read` was given last
     self.shown: list[tuple[frozenset[int], list[float]]] = []  # of each output: its long lines, as hashes, and its numbers
     self.printed: set[str] = set()  # those whose text the harness itself gave the model
+    self.own: set[str] = set()  # those that the agent has written anew to hand them in
     self.named: set[str] = set()  # those that a command names as something to read, of `used` as far as `counted`
     self.counted = 0
     self.task = set(_grams(task))
@@ -763,9 +764,10 @@ class Sources:
     if turn != self.turn:
       raise TimeoutError("this comparison was given up")
 
-  def list(self, stats: dict[str, str]) -> None:
+  def list(self, stats: dict[str, str], own: Collection[str] = ()) -> None:
     """The files in the work folder: path -> size and time. A file that changed
-    since it was read has not been read in its new version."""
+    since it was read has not been read in its new version. `own`: those that the
+    agent hands in. One that it changed, such as a stub, is no document any more."""
     for path, sig in stats.items():
       ref = self.refs.get(path)
       if ref is None:
@@ -773,6 +775,7 @@ class Sources:
       elif ref.sig != sig:
         ref.sig, ref.state, ref.parts, ref.how = sig, "listed", [], ""
         self.printed.discard(path)
+        (self.own.add if path in own else self.own.discard)(path)
 
   def saw(self, command: str, output: str, tool: str = "bash") -> None:
     """One tool call: what was asked for and the output the model got."""
@@ -793,7 +796,7 @@ class Sources:
     """How many project files no command has named so far; quick, for use between two commands."""
     since, self.counted = self.counted, len(self.used)
     self.named |= {p for p in self.refs if p not in self.named and self._named(p, since) is not None}
-    return len(self.refs.keys() - self.named - self.printed)
+    return len(self.refs.keys() - self.named - self.printed - self.own)
 
   def _named(self, path: str, since: int = 0) -> int | None:
     """The command that names the file, or a pattern it fits, as a path."""
@@ -850,6 +853,9 @@ class Sources:
       ref.state, ref.parts, ref.how = "listed" if n is None else "unknown", [], "" if n is None else self.commands[n]
       if path in bags:
         ref.score = sum(math.log(1 + len(bags) / common[word]) for word in self.task_words & bags[path]) / math.sqrt(50 + len(bags[path]))
+      if path in self.own:
+        ref.state = "own"
+        continue
       if path in given or path in self.printed:
         ref.state, ref.how = ("extracted", TASK_TEXT) if path in given else ("opened", "the harness gave its text")
         continue
@@ -870,8 +876,8 @@ class Sources:
         ref.state = "unknown"  # its words in another order: a table printed row by row
 
   def documents(self) -> list[SourceRef]:
-    """The files that tell something new: neither the task's own text nor a form to fill in."""
-    return [ref for ref in self.refs.values() if ref.path in self.readable and ref.how != TASK_TEXT and not _FORM.search(ref.path)]
+    """The files that tell something new: neither the task's own text nor a form to fill in, nor what the agent wrote."""
+    return [ref for ref in self.refs.values() if ref.path in self.readable and ref.path not in self.own and ref.how != TASK_TEXT and not _FORM.search(ref.path)]
 
   def editions(self) -> list[tuple[SourceRef, SourceRef, bool]]:
     """(older edition that was read, newest edition that was not, whether the names surely say so)."""
@@ -1237,6 +1243,7 @@ class Evidence:
     self.signs: dict[str, tuple[tuple[str, int], list[guards.Sign], tuple[float, ...], dict[str, int]]] = {}
     self.told: dict[tuple[str, ...], tuple[str, int, tuple[str, ...]]] = {}  # what the model was told: the words, the checks since, the files
     self.found: list[Unit] = []  # the files as the last check saw them
+    self.final = ""  # and the answer
     self.records: dict[str, str] = {}  # the agent's own records (guards.RECORDS): name -> text
     self.own: tuple[int, str] | None = None  # what its own check of its files said last: take_own()
     self.reports: dict[str, str] = {}  # what a program says of the building models among the files, by path
@@ -1656,7 +1663,8 @@ class Evidence:
     registers = [u for u in self.found if guards.has_register(u.text)]  # only a register can lack a requirement, and only one that was read whole
     listed = registers and not any(u.key.split("::")[0] in cut for u in registers)
     rows = [row for u in registers for t in tables[u.key] for row in guards.rows_of(t, self.library)]
-    self.points, gone = reader.sift([p for p in points if listed or p.get("verdict") != "unlisted"], docs, files, lambda said, path: guards.registered(said, path, rows))
+    self.points, gone = reader.sift([p for p in points if listed or p.get("verdict") != "unlisted"], docs, files, lambda said, path: guards.registered(said, path, rows),
+                                    {FINAL: reader.flat("", self.final)})
     self.rules, uncounted = reader.rules(rules, docs, files)
     uncounted += [f"no table has its columns: {r.row[:80]}" for r in self.rules if not reader.counted(r, tables)]
     verdicts = [str(p.get("verdict")).lower()[:12] for p in points]
@@ -1686,7 +1694,7 @@ class Evidence:
                         version=by_key[key].version, topic=topic)
     for p in self.points:
       u = by_key.get(p.file)
-      if p.says and (u is None or not reader.stands(p.says, self._flat(u))):
+      if p.says and not reader.stands(p.says, self._flat(u) if u else reader.flat("", self.final) if p.file == FINAL else ""):
         continue  # the file does not say it any more
       # whether something that was missing is there now, this cannot tell once a file has changed
       seen = p.says or self.versions == self.read_versions
@@ -1763,7 +1771,7 @@ class Evidence:
     former version is gone, or `resolved` when it had been sent. `quick`: only
     what each file shows by itself, for use between two commands.
     """
-    self.versions = versions or {}
+    self.versions, self.final = versions or {}, final
     found = [u for path, text in files.items() for u in units(path, text, self._version(path))]
     self.unread = [u.key for u in found if _NO_TEXT.match(u.text) and not u.text.startswith("[missing")]
     found = [u for u in found if u.key not in self.unread and not u.text.startswith("[missing")]
@@ -1855,7 +1863,7 @@ class Evidence:
     maybe = [f for f in self.findings.values() if f.status == "uncertain" and f.rank <= 3 and f.kind not in SECOND][:max(0, min(3, limit - len(sure)))]
     if not sure and not second:
       return ""
-    files = any(f.file != FINAL for f in sure + maybe + second)
+    files = bool(second) or any(f.file != FINAL for f in sure + maybe)  # what the answer claims, the files have to show
     lines = [f"[harness] {'The saved files were' if files else 'Your answer was'} compared with the task and with what your commands"
              " showed. Fix these points, most important first:"] if sure else []
     lines += [f"{i}. {self._line(f)}" for i, f in enumerate(sure, 1)]

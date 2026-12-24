@@ -316,7 +316,7 @@ BLANK_TEXT_NOTE = ("[harness] Your last answer arrived empty: this connection lo
                    " end. Only when the work is saved in the files, answer with your summary of the deliverables and no block.")
 READ_NOTE = """[harness] Not accepted yet: you finished {opened} of the project's {of} documents, so the values in your \
 work are guesses, and guessed values are graded as wrong. The harness has taken the text out of the documents: the most \
-telling ones are printed below, and those that are not plain text can be read as text in {folder} with cat or grep -n.
+telling ones are printed below{folder}.
 Do the work again from them, in several steps:
 1. Read what is printed below. List each value, rule and condition you need, with its document and clause. Use the latest \
 revision, and only what applies to this task.
@@ -327,8 +327,9 @@ calculation.
 {time}Go on with a command now, and answer with your summary only when all of this is done.
 """
 OPENING_NOTE = """[harness] The text of the project's documents, so that you need not open them one by one. A script took it out: \
-pictures, drawings and layout are not in it, so open a file itself where these matter. All of the text can be read in {folder} \
-too, with cat or grep -n. A long document is printed only in part."""
+pictures, drawings and layout are not in it, so open a file itself where these matter. A long document is printed only in \
+part{folder}."""
+IN_FOLDER = f", and those that are not plain text can be read as text in {TEXT_DIR} with cat or grep -n"
 FEWER_NOTE = """[harness] {script} counted {before} in the saved files before this round, and {now} now{other}. Still open: {shown}
 Go on with these in the same way: work each out from its own inputs, correct the script that writes the files and run it, and leave \
 alone what already passes. About {left} are left. Answer again with your summary when no miss is left; where one cannot be met, say \
@@ -2289,15 +2290,29 @@ class Agent:
     trace("hollow", n=self.hollows, points=[clipped(p, 200) for p in points])
     return HOLLOW_NOTE.format(points="\n".join(f"- {p}" for p in points[:8]), left=self.what_is_left())
 
-  def note_run(self, command: str, sigs: dict[str, Any]) -> None:
-    """Notes which of the deliverables that are programs a command ran, and in which version."""
+  async def take_model(self, command: str) -> None:
+    """A building model shows what the program that makes it is worth. When a deliverable
+    is such a program and nobody named its model as a file to hand in, the first one
+    that a command leaves in the work folder is looked at like the others."""
+    if self.evidence is None or not bim.SPOKEN.search(self.session.instruction) or any(p.lower().endswith(bim.TYPES) for p in self.ledger.deliverables):
+      return
+    now = await self.list_files()
+    path = max((p for p in now if p.lower().endswith(bim.TYPES) and p not in self.at_start), key=lambda p: float(now[p].split("|")[1]), default="")
+    if path:
+      self.ledger.add_deliverable(path, "what the program makes", source="made")
+      await self.recorded([path], {}, await forge.stat_paths(self.session, [path]) or {}, command)
+
+  def note_run(self, command: str, sigs: dict[str, Any]) -> bool:
+    """Notes which of the deliverables that are programs a command ran, and in which version. Returns whether it ran one."""
+    ran = False
     for path in self.ledger.deliverables:
       name, stem = re.escape(posixpath.basename(path)), re.escape(posixpath.splitext(posixpath.basename(path))[0])
       if path.lower().endswith(PROGRAMS) and re.search(
           rf"(?m)\b(?:python[\d.]*|pytest|bash|sh|source|node|Rscript|octave|julia)(?=\s)(?!\s+-m\s+py_compile)[^\n;|&]{{0,300}}?(?<![\w.-]){name}(?![\w.-])"
           rf"|\bpython[\d.]*\s[^\n;|&]{{0,99}}?-m\s+(?:\w+\.)*{stem}\b|(?:^[ \t]*|\bpython[\d.]*\s[^\n;|&]{{0,99}}?-c\s+[\"'](?:[^\n\"']{{0,300}}?[;\s])??)(?:from\s+(?:\w+\.)*{stem}\s+import|import\s[^\n#]{{0,300}}?\b{stem}\b|from\s+[\w.]+\s+import\s[^\n#]{{0,300}}?\b{stem}\b)"
           rf"|\brun_path\([^\n)]{{0,300}}?{name}|(?:^|[;&|(])[ \t]*[\w.${{}}~/-]*/{name}(?![\w.-])", command):
-        self.ran[path] = sigs.get(path)
+        self.ran[path], ran = sigs.get(path), True
+    return ran
 
   async def in_order(self, at: str) -> bool:
     """Whether there are registered deliverables and none has a problem."""
@@ -2323,6 +2338,8 @@ class Agent:
 
   async def checked(self, at: str, seconds: float = bim.SECONDS) -> dict[str, list[str]]:
     report = await forge.check(self.session, self.ledger)
+    for path in [p for p, v in report.items() if v[:1] == ["missing"] and self.ledger.deliverables[p].source == "made"]:
+      del report[path], self.ledger.deliverables[path]  # the program has been tried, and nobody asked for its model
     await self.check_models(report, time.monotonic() + seconds)
     for path, problems in report.items():
       if path in self.ledger.deliverables and not (problems and problems[0].startswith("unreadable")):
@@ -2619,7 +2636,7 @@ class Agent:
         found[path] = sig
     if first:
       self.at_start = set(found) - set(self.ledger.deliverables)
-    self.evidence.sources.list({p: sig for p, sig in found.items() if p in self.at_start})
+    self.evidence.sources.list({p: sig for p, sig in found.items() if p in self.at_start}, self.ledger.deliverables)
     return found
 
   def picture_files(self) -> str:
@@ -2883,8 +2900,13 @@ class Agent:
     self.reads, self.read_sigs = 1, sigs
     trace("reading", n=1, opened=opened, of=len(docs), printed=len(parts), chars=sum(map(len, parts)), rest=len(rest))
     return (READ_NOTE.format(opened="without opening any" if not opened else f"after opening only {opened}", of=len(docs),
-                             folder=TEXT_DIR, time=time_left)
+                             folder=self.text_folder(), time=time_left)
             + "\n" + "\n\n".join(parts) + ("\n\n=== not printed ===\n" + "\n".join(rest[:80]) if rest else ""))
+
+  def text_folder(self) -> str:
+    """Words on the folder with the documents' texts; "" when all are plain text, which has no copy there."""
+    sources = self.evidence.sources
+    return IN_FOLDER if any(p in sources.readable and not p.lower().endswith(PLAIN_TYPES) for p in sources.refs) else ""
 
   def printed(self, refs: list[evidence.SourceRef], room: int) -> tuple[list[str], list[str]]:
     """(the text of project files for a message, up to `room` characters in all;
@@ -2930,7 +2952,7 @@ class Agent:
     root = (self.session.workdir or "/").rstrip("/") + "/"
     trace("opening", dur_s=round(time.monotonic() - began, 2), files=len(paths), printed=len(parts), chars=sum(map(len, parts)),
           rest=len(rest), no_text=len(blank))
-    return (OPENING_NOTE.format(folder=TEXT_DIR) + "\n\n" + "\n\n".join(parts)
+    return (OPENING_NOTE.format(folder=self.text_folder()) + "\n\n" + "\n\n".join(parts)
             + ("\n\n=== not printed, there is no room ===\n" + "\n".join(rest[:80]) if rest else "")
             + ("\n\n=== no text in them" + (": look at them with view_image" if self.sees else "") + " ===\n"
                + "\n".join(p.removeprefix(root) for p in blank[:80]) if blank else ""))
@@ -4508,7 +4530,8 @@ class Agent:
         post = await forge.stat_paths(self.session, paths)
       if post is not None:
         await self.recorded(paths, pre, post, command)
-        self.note_run(command, post)
+        if self.note_run(command, post):
+          await self.take_model(command)
     note = " (timed out)" if result.get("timed_out") else ""
     return (
         "exit code"
@@ -4790,7 +4813,7 @@ class Agent:
                 "Your notes on the work so far (earlier "
                 "turns were removed to save context):\n"
                 + text
-                + (f"\n\nThe text of the project's documents can be read in {TEXT_DIR}, with cat or grep -n." if self.opened else "")
+                + (f"\n\nThe text of the project's documents can be read in {TEXT_DIR}, with cat or grep -n." if TEXT_DIR in (self.opened or {}).get("content", "") else "")
                 + "\n\n"
                 + self.ledger.render()
             ),
