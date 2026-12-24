@@ -420,6 +420,8 @@ starts in {workdir}), read_file, {view}write_file and edit_file. The container h
 
 How to work:
 - Read the whole task, then look at the files you were given before choosing an approach.{look}
+- What belongs to the task is in {workdir}, or where the task or a message says. Do not search the rest of the \
+machine: it can take minutes, and tests, graders or reference answers are not yours to look for.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 - Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
