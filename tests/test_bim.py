@@ -23,6 +23,7 @@ from test_evidence_run import RunTest, save
 import apart  # pylint: disable=g-bad-import-order
 import bim  # pylint: disable=g-bad-import-order
 import forge  # pylint: disable=g-bad-import-order
+import harness  # pylint: disable=g-bad-import-order
 
 setUpModule = rig.small_files
 
@@ -202,6 +203,21 @@ class LookTest(unittest.TestCase):
             f"#903=IFCRELFILLSELEMENT('{guid(903)}',$,$,$,#901,#50);")
     self.assertEqual(len(self.look(window).overlaps), 1)
     self.assertEqual(self.look(extended(window, *more)).overlaps, [])
+
+  def test_a_covering_counts_like_other_solids(self):
+    """A column through a roof panel was called free of clashes: a live run scored 0."""
+    cover = lambda kind: walls(("A", (0, 0, 0), WALL), ("B", (100, 0, 500), (500, 200, 500))).replace(
+        "IFCWALL('" + guid(1040), "IFCCOVERING('" + guid(1040)).replace("#49,$,$);", f"#49,$,{kind});")
+    for kind, pairs in (("$", 1), (".CEILING.", 1), (".ROOFING.", 1), (".INSULATION.", 0), (".SLEEVING.", 0)):
+      with self.subTest(kind):
+        self.assertEqual(self.look(cover(kind)).overlaps, ["1 pair of IfcCovering and IfcWall: B and A by 200 mm"] * pairs)
+    typed = (f"#900=IFCCOVERINGTYPE('{guid(900)}',$,'T',$,$,$,$,$,$,.INSULATION.);", f"#901=IFCRELDEFINESBYTYPE('{guid(901)}',$,$,$,(#50),#900);")
+    self.assertEqual(self.look(extended(cover("$"), *typed)).overlaps, [])
+    self.assertEqual(self.look(extended(cover(".CLADDING."), f"#900=IFCRELCOVERSBLDGELEMENTS('{guid(900)}',$,$,$,#30,(#50));")).overlaps, [],
+                     "it was made for that wall")
+    parts = (f"#910=IFCROOF('{guid(910)}',$,'R',$,$,$,$,$,$);", f"#911=IFCRELAGGREGATES('{guid(911)}',$,$,$,#910,(#30,#50));", f"#920=IFCSLAB('{guid(920)}',$,'S',$,$,$,$,$,$);")
+    self.assertEqual(self.look(extended(cover(".ROOFING."), *parts, f"#921=IFCRELCOVERSBLDGELEMENTS('{guid(921)}',$,$,$,#920,(#50));")).overlaps, [],
+                     "a part of the same roof, whatever it covers")
 
   def test_pipes_are_compared_too(self):
     wall = walls(("A", (0, 0, 0), WALL))
@@ -406,6 +422,24 @@ class AgentTest(RunTest):
     self.play(READ, model_file(APART), self.CHECK, model_file("no model at all"), "The model is saved.", ["true"], "It is right as it is.",
               task=TASK, SECOND_READER=True, aside=aside)
     self.assertNotIn("each with the box it fills", asked[0], "not what was found in the version before")
+
+  def test_the_second_reader_waits_for_a_model_with_something_in_it(self):
+    """In a live run it read a model without a single body, a minute before the first real one."""
+    asked = []
+
+    def aside(body):
+      asked.append(body["messages"][-1]["content"])
+      return gateway(body, {"content": json.dumps({"points": [], "rules": []})})
+    with mock.patch.object(bim, "FEW", 2):  # switched off in this module: here two walls are a model, and one is not
+      self.play(READ, model_file(walls(("A", (0, 0, 0), WALL))), ["ls output"], model_file(APART), ["ls output"], "The model is saved.",
+                task=TASK, SECOND_READER=True, READER_AT=0.0, aside=aside)
+      [prompt] = asked
+      self.assertRegex(prompt, "2 IfcWall")
+      asked.clear()
+      with mock.patch.object(harness.Agent, "used", lambda _: 0.41):  # of the time from 0 to 0.8, half is over
+        self.play(READ, model_file(walls(("A", (0, 0, 0), WALL))), ["ls output"], "The model is saved.", task=TASK, SECOND_READER=True, READER_AT=0.0, aside=aside)
+      self.assertRegex(asked[0], "1 IfcWall", "it does not wait for ever")
+    self.assertEqual([e["at"] for e in rig.rescue_check.events("reader")], ["run"] * 2, "while the agent is at work")
 
   def test_a_file_cut_off_is_told_at_once(self):
     self.play(READ, model_file(APART[:len(APART) // 2]), model_file("no model"), model_file(APART), "The model is saved.", task=TASK)

@@ -2812,8 +2812,10 @@ class Agent:
 
   async def read_midway(self) -> None:
     """The second reader for a model that is still at work from READER_AT on: its
-    points come while there is time to act on them."""
+    points come while there is time to act on them. For half of that time it waits for
+    a building model that shows nothing yet."""
     if (not SECOND_READER or self.read_at or "reader" in self.gates_passed or not self.repairs() or not READER_AT <= self.used() < READER_UNTIL
+        or self.evidence.stubs and self.used() < (READER_AT + READER_UNTIL) / 2
         or self.fix_requests is not None or not any(d.model_t is not None and not forge.unrevised(d) for d in self.ledger.deliverables.values())):
       return
     self.gates_passed.add("reader")

@@ -841,8 +841,8 @@ class WorkflowTest(unittest.TestCase):
       with self.subTest(label=label):
         live, second = label.endswith(("-live", "-rest")), "-second" in label
         env = {k: self.told(v, label) for k, v in self.job["env"].items() if k != "TASK"}
-        self.assertEqual((env["LIVE"], env["SCHEME"]), ("--live" if live else "", "second" if second else "again"))
-        self.assertEqual(env["CAMPAIGN"], ("second-02" if second else "main-02") if live else "rehearsal-7", "a rehearsal never touches a live account, nor one campaign the other's")
+        self.assertEqual((env["LIVE"], env["SCHEME"]), ("--live" if live else "", "second" if second else "last"))
+        self.assertEqual(env["CAMPAIGN"], ("second-02" if second else "main-03") if live else "rehearsal-7", "a rehearsal never touches a live account, nor one campaign the other's")
         self.assertEqual(self.told(self.job["name"], label), f"PLE budget {'second ' if second else ''}{'live' if live else 'mock'} (a-task)")
     # in the shell it goes nowhere but down the gateway's pipe, and nothing starts before it is out of the environment
     lines = self.steps[holders[0]]["run"].splitlines()
@@ -865,7 +865,7 @@ class WorkflowTest(unittest.TestCase):
                                 PATH=os.path.join(folder, "tools") + ":" + os.environ["PATH"])
         self.assertEqual(code, 1 if label.endswith("-rest") else 0, said)
         if code == 0:
-          found, scheme = Account(os.path.join(folder, "account.db")).report(), budget.SCHEMES["second" if "-second" in label else "again"]
+          found, scheme = Account(os.path.join(folder, "account.db")).report(), budget.SCHEMES["second" if "-second" in label else "last"]
           self.assertEqual([found[k] for k in ("id", "mode", "model", "judge", "total", "shared", "rate")],
                            [env["CAMPAIGN"], "live" if label.endswith("-live") else "mock", *scheme[:4], 4_000])
           os.remove(os.path.join(folder, "account.db"))
@@ -940,7 +940,7 @@ class WorkflowTest(unittest.TestCase):
     self.assertEqual((self.job["needs"], self.lister["outputs"]), ("budget-tasks", {"tasks": "${{ steps.list.outputs.tasks }}"}))
 
   def test_each_label_has_its_tasks(self):
-    for name, scheme in (("run-ple-budget", "again"), ("run-ple-budget-second", "second")):
+    for name, scheme in (("run-ple-budget", "last"), ("run-ple-budget-second", "second")):
       with self.subTest(name=name):
         folder, tasks = self.folder({}), budget.plan(budget.SCHEMES[scheme])
         account = Account.create(os.path.join(folder, "account.db"), "x-01", "aistudio", MODEL, tasks, clock=lambda: DECEMBER)
@@ -954,7 +954,7 @@ class WorkflowTest(unittest.TestCase):
             told = f.read()
           return json.loads(told.removeprefix("tasks=")) if code == 0 else said
 
-        first, other = *self.only[name + "-live"], "wind-diaphragm-shear"
+        first, other = *self.only[name + "-live"], "data-center-site-model"
         self.assertEqual(set(listed(name)), set(self.only[name]))
         self.assertEqual(listed(name + "-live"), [first])
         for done in (first, other):

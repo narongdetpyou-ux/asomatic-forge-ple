@@ -225,6 +225,23 @@ class AgainTest(AccountCase):
     self.refused("bad_tasks", budget.check_plan, dev_set().replace("backfeed-energization-reply", "another-task"), scheme=self.SCHEME)
 
 
+class LastTest(AccountCase):
+  """The campaign for the tasks that only the first live version has run."""
+
+  SCHEME = budget.SCHEMES["last"]
+
+  def test_four_tasks_within_what_is_left(self):
+    tasks = budget.check_plan(dev_set(), shared=0, scheme=self.SCHEME)
+    self.assertEqual(list(tasks), ["data-hall-mep-routing", "cooling-water-flush-plan", "data-center-site-model", "data-hall-device-takeoff"])
+    self.assertFalse(set(tasks) & set(budget.SCHEMES["again"].tasks))
+    for name, t in tasks.items():
+      self.assertEqual((t.solver, t.grading, t.judge), (PLAN[name].solver * 97 // 100, "checks", 0), name)
+    self.assertEqual((sum(t.solver for t in tasks.values()), self.SCHEME.total), (17_425, 17_425), "no more than each task's own money")
+    self.assertEqual(self.SCHEME[:2], budget.SCHEMES["main"][:2], "the same models")
+    account = Account.create(self.path, "main-03", "aistudio", self.SCHEME.model, tasks, shared=self.SCHEME.shared, judge=self.SCHEME.judge, total=self.SCHEME.total, clock=lambda: self.now)
+    self.assertEqual((account.todo(), account.report()["total"]), (list(tasks), 17_425))
+
+
 class PriceTest(AccountCase):
   """B02: rates, shared costs, missing prices, and money moved from the pool once."""
 

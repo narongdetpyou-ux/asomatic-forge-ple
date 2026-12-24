@@ -113,12 +113,18 @@ class Scheme(NamedTuple):
 # judge and limits on 12 of the 24 tasks that it ran on one version. They were
 # fixed before the new version ran, and not by their scores: the eight that a
 # program grades, and every third of the plan's tasks with a rubric.
+#
+# `last` has four of the five tasks that only the first live version has run. One
+# of them left no file then, and the kit refuses it. 97% of the limits are what the
+# money that is left can cover.
 SCHEMES = {
     "main": Scheme("gemini-3.8-flash", "gemini-3.8-flash", TOTAL, SHARED, 100, None, False),
     "again": Scheme("gemini-3.8-flash", "gemini-3.8-flash", 58_400, 0, 100, None, False, (
         "roof-deck-design", "data-hall-mep-routing-offset", "division-26-specifications", "frame-extension-method", "heat-rejection-life-cycle-cost",
         "mv-conveyance-study", "seismic-diaphragm-shear", "wind-diaphragm-shear",
         "engineers-estimate-check", "fire-test-validation-memo", "les-mesh-resolution", "shoring-design-verification")),
+    "last": Scheme("gemini-3.8-flash", "gemini-3.8-flash", 17_425, 0, 97, None, False, (
+        "data-hall-mep-routing", "cooling-water-flush-plan", "data-center-site-model", "data-hall-device-takeoff")),
     "second": Scheme("gemini-3.1-flash-lite", "gemini-3.8-flash", 52_800, 0, 35, 300, True),
 }
 

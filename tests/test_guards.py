@@ -412,6 +412,19 @@ class RecordTest(unittest.TestCase):
     self.assertEqual((found.lines, found.other, found.open), (7, [], []))
     self.assertEqual(self.inputs("lift,10,in,spec.md,Lifts shall not exceed 10 inches", partial=["/app/docs/spec.md"]).wrong, [], "the rest of the document may say so")
 
+  def test_the_lines_of_a_program_are_no_evidence_to_look_up(self):
+    lib = guards.Library()
+    lib.take({"/app/docs/spec.md": self.SPEC, "/app/output/build.py": "lift = 8\n", "/app/output/memo.md": "Each lift is 8 inches thick.",
+              "/app/docs/geotech_report.md": "Lifts of 8 inches are advised."}, True)
+    for shown, where, wrong in (("lift = 9 inches", "output/build.py", 0), ("Each lift is 9 inches thick", "output/memo.md", 1),
+                                ("Lifts of 9 inches are advised", "build.py and the Geotech Report", 1), ("Lifts of 8 inches are advised", "build.py and the Geotech Report", 0)):
+      with self.subTest(where):
+        text = f"verdict,requirement,document,evidence,evidence_document,holds\nPASS,shall not exceed 8 inches,spec.md,{shown},{where},yes\n"
+        self.assertEqual(len(guards.record("calc/conditions.csv", text, lib).wrong), wrong)
+        self.assertEqual(guards.record("calc/conditions.csv", text.replace("exceed 8", "exceed 7"), lib).wrong, ["line 2 (PASS): not in spec.md"], "the requirement still is")
+    text = "quantity,value,unit,document,quote\nlift,9,in,output/build.py,lift = 9\n"
+    self.assertEqual(len(guards.record("calc/inputs.csv", text, lib).wrong), 1, "a value may come from a program of the project")
+
   def test_a_value_that_its_quote_does_not_give(self):
     found = self.inputs('shear strength,1520,psf,Geotech Report.pdf,"undrained shear strength of 1,250 psf"', "lift,eight,in,spec.md,shall not exceed 8 inches",
                         "density,0.93,-,spec.md,93 percent of the best dry density")

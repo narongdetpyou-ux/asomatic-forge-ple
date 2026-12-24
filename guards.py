@@ -14,6 +14,7 @@ import bisect
 import collections
 import csv
 import difflib
+import functools
 import io
 import json
 import math
@@ -656,6 +657,7 @@ def thin(name: str, ext: str, text: str) -> Sign | None:
 
 # where each value comes from, and what each verdict rests on: (the document, its words)
 RECORDS = {"calc/inputs.csv": (("document", "quote"),), "calc/conditions.csv": (("document", "requirement"), ("evidence_document", "evidence"))}
+_PROGRAMS = (".py", ".sh", ".js", ".r", ".jl", ".m", ".ipynb")  # their lines show how a file was meant to be made, not what it holds
 _NOWHERE = re.compile(r"\W*(?:open|assum\w*|none|n/?a|tbd|not (?:given|stated|found|shown)|calc\w*|own .*|)\W*", re.I)
 _MET = re.compile(r"\W*(?:yes|y|true|holds?|met|ok|pass(?:ed|es)?|compl(?:ies|iant)|satisf(?:ies|ied)|1)\b", re.I)
 _CHANGED = (1, 100, 1000, 12, 144, 1728, 9, 27, 36, 60, 1440, 3600, 25.4, 2.54, 3.28084, 10.7639, 35.3147, 1.60934, 1.8, 4.44822, 6.89476, 47.8803, 2.20462,
@@ -716,6 +718,9 @@ def record(name: str, text: str, library: Library, step: Callable[[], None] = la
       if _NOWHERE.fullmatch(where) or _NOWHERE.fullmatch(said) or len("".join(words(said))) < 4 or len(out.wrong) >= LOOKED_UP:
         continue
       mine = _documents(where, library)
+      if document == "evidence_document" and mine and all(p.lower().endswith(_PROGRAMS) for p in mine):
+        rest = functools.reduce(lambda s, p: s.replace(posixpath.basename(p).lower(), " "), mine, where.lower())
+        mine = [p for p in _documents(rest, library) if not p.lower().endswith(_PROGRAMS)]  # what it names beside its program
       if not mine or library.partial & set(mine) or any(library.holds(said, p) for p in mine):
         continue  # a document that code has no text of, or not all, proves nothing
       others = library.where(said)

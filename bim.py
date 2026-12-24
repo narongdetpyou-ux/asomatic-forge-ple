@@ -37,7 +37,8 @@ NO_CLASH = re.compile(r"\b(?:clash|overlap|interfer|collision|collid|intersect)\
 SOLID = re.compile(r"swept|brep|csg|clipping|tessellation|surface|solid", re.I)  # representations with a surface
 # What is no solid thing, or belongs inside another one.
 NO_THING = ("IfcFeatureElement", "IfcSpace", "IfcVirtualElement", "IfcGrid", "IfcAnnotation", "IfcPort", "IfcElementComponent",
-            "IfcReinforcingElement", "IfcCovering")
+            "IfcReinforcingElement")
+WRAPS = ("INSULATION", "MEMBRANE", "SLEEVING", "WRAPPING")  # coverings around or in the thing itself; a ceiling or a roof panel is a solid like others
 
 
 @dataclasses.dataclass
@@ -317,6 +318,14 @@ def build(model: Any, shapes: dict[int, Any], until: float, say: Callable[..., N
   say(faults=by_kind(points))
 
 
+def no_thing(element: Any) -> bool:
+  """Whether no other solid can run into it, as it is none or lies in what it belongs to."""
+  if not element.is_a("IfcCovering"):
+    return any(element.is_a(x) for x in NO_THING)
+  types = [value(r, "RelatingType") for r in value(element, "IsTypedBy") or value(element, "IsDefinedBy") or ()]  # by the schema's version
+  return any(value(e, "PredefinedType") in WRAPS for e in (element, *types))
+
+
 def value(instance: Any, *names: str) -> Any:
   """instance.A.B, or None where one of them is empty or could not be read."""
   for name in names:
@@ -328,20 +337,26 @@ class Family:
   """Which elements are parts of others."""
 
   def __init__(self, model: Any):
-    self._whole: dict[int, Any] = {}  # what an element is a part of or fills, by its id
+    self._whole: dict[int, list[Any]] = collections.defaultdict(list)  # what an element is a part of, fills or covers, by its id
     for r in model.by_type("IfcRelAggregates") + model.by_type("IfcRelNests"):
       if whole := value(r, "RelatingObject"):
-        self._whole.update({part.id(): whole for part in value(r, "RelatedObjects") or ()})
+        for part in value(r, "RelatedObjects") or ():
+          self._whole[part.id()].append(whole)
     for r in model.by_type("IfcRelFillsElement"):  # a window lies in its wall
       for void in value(r, "RelatingOpeningElement", "VoidsElements") or ():
         if (window := value(r, "RelatedBuildingElement")) and (wall := value(void, "RelatingBuildingElement")):
-          self._whole[window.id()] = wall
+          self._whole[window.id()].append(wall)
+    for r in model.by_type("IfcRelCoversBldgElements"):  # a covering is made for its element
+      if element := value(r, "RelatingBuildingElement"):
+        for covering in value(r, "RelatedCoverings") or ():
+          self._whole[covering.id()].append(element)
 
   def _wholes(self, element: Any) -> dict[int, Any]:
-    line: dict[int, Any] = {}
-    while element and element.id() not in line:
-      line[element.id()] = element
-      element = self._whole.get(element.id())
+    line, left = {}, [element]
+    while left:
+      if (one := left.pop()).id() not in line:
+        line[one.id()] = one
+        left += self._whole.get(one.id(), ())
     return line
 
   def may_share(self, one: Any, other: Any) -> bool:
@@ -360,7 +375,7 @@ def overlaps(model: Any, shapes: dict[int, Any], until: float) -> tuple[list[str
   import numpy as np  # pylint: disable=g-import-not-at-top
   import solids  # pylint: disable=g-import-not-at-top
   things = [(model.by_id(i), solid) for i, solid in shapes.items()]
-  things = [(e, solid) for e, solid in things if not any(e.is_a(x) for x in NO_THING)]
+  things = [(e, solid) for e, solid in things if not no_thing(e)]
   if len(things) < 2:
     return [], [], True
   family = Family(model)
