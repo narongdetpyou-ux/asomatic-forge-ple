@@ -1,0 +1,16 @@
+quantity,value,unit,document,quote
+Certified test unexposed single-point endurance,118,min,Projects/CFDME-2025-041_Ocotillo_WUI/Validation/RedButte_E119_test_report_20250924.pdf,maximum rise reached 181 degC at 118 min after test start.
+Certified test unexposed average rise endurance,163,min,Projects/CFDME-2025-041_Ocotillo_WUI/Validation/RedButte_E119_test_report_20250924.pdf,nine-thermocouple mean rise reached 139 degC at 163 min after test start.
+Certified test initial ambient temperature,21.0,degC,Projects/CFDME-2025-041_Ocotillo_WUI/Validation/RedButte_E119_test_report_20250924.pdf,"Initial ambient (average of TC-A1, TC-A2 at t = 0): 21.0 degC."
+Certified test reported endurance D,118,min,Projects/CFDME-2025-041_Ocotillo_WUI/Validation/RedButte_E119_test_report_20250924.pdf,Reported endurance D = 118 min.
+Certified test nine-thermocouple mean rise at 118 min,96,degC,Projects/CFDME-2025-041_Ocotillo_WUI/Validation/RedButte_E119_test_report_20250924.pdf,approximately 96 degC
+Ironwood certified fire-resistance rating,1,hr,Projects/CFDME-2025-041_Ocotillo_WUI/Validation/Ironwood_certification_memo_20250929.pdf,certifies the assembly for a 1-hour fire-resistance rating (60 min).
+Ironwood certified endurance,118,min,Projects/CFDME-2025-041_Ocotillo_WUI/Validation/Ironwood_certification_memo_20250929.pdf,measured fire endurance of the assembly is 118 min.
+Endurance required for 2-hour fire-resistance rating rung,120,min,Projects/CFDME-2025-041_Ocotillo_WUI/Validation/Ironwood_certification_memo_20250929.pdf,requires 120 min of demonstrated endurance
+Validation procedure numerical uncertainty default u_num,4,min,Firm/QA/CFDME_Validation_Procedure_rev2.pdf,firm's default value is ±4 min
+Validation procedure input uncertainty default u_inp,6,min,Firm/QA/CFDME_Validation_Procedure_rev2.pdf,firm's default value for the same class of problem is ±6 min.
+Validation procedure combined validation uncertainty default u_val,9,min,Firm/QA/CFDME_Validation_Procedure_rev2.pdf,u_val = ±9 min for this class of problem.
+Firm validation acceptance criterion percentage,10,%,Firm/QA/CFDME_Validation_Procedure_rev2.pdf,firm acceptance criterion is |E| ≤ 10% of D.
+Client amended single-point endurance transmitted by Bianca Rennert,129,min,Projects/CFDME-2025-041_Ocotillo_WUI/Correspondence/20251009_Rennert_revised_burn_data.eml,puts the single-point endurance at 129 min.
+Companion simulation initial ambient temperature,21.0,degC,Projects/CFDME-2025-041_Ocotillo_WUI/Validation/E119_companion_sim_results.csv,"0,21.0,21.0,21.0,21.0,21.0"
+Companion simulation temperatures at 131 min,202.1,degC,Projects/CFDME-2025-041_Ocotillo_WUI/Validation/E119_companion_sim_results.csv,"131,1020.0,629.8,252.1,110.9,202.1"

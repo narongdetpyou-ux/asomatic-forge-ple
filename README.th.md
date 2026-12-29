@@ -25,6 +25,10 @@ python3 -m unittest discover -s tests
 
 รันผ่าน `.github/workflows/ple-run.yml` ด้วยป้ายบน pull request ทีละข้อ ป้าย `run-ple-budget` เป็นการซ้อมด้วยโมเดลจำลองและไม่อ่านคีย์ ป้าย `run-ple-budget-live` เรียก Gemini จริงเฉพาะข้อแรก ป้าย `run-ple-budget-rest` รันข้อที่ยังไม่ได้รันต่อทีละข้อ แต่ละรอบการรันมีงบและบัญชีของตัวเอง และทุกคำขอต้องกันเงินไว้ก่อนส่ง ป้ายสามแบบที่ขึ้นต้นด้วย `run-ple-budget-second` ทำแบบเดียวกันกับโมเดลตัวที่สอง ตอนนี้ป้ายสามแบบแรกใช้กับ `kit check` ตัวเต็มของผู้จัด ด้วยโมเดลของรอบตัดสิน
 
+## ผลการทดลอง
+
+คะแนน ค่าใช้จ่าย และรุ่นของโค้ดที่ทำไฟล์ของแต่ละข้อ อยู่ใน [RESULTS.md](RESULTS.md) โฟลเดอร์ `artifacts/` เก็บผลรอบล่าสุดของทั้ง 29 ข้อ ไม่ว่าคะแนนจะขึ้นหรือลง ทำด้วย Gemini 3.8 Flash ส่วนรอบตัดสินใช้ Gemini 4 Neon
+
 ## สัญญาอนุญาต
 
 Apache License 2.0 ดัดแปลงจาก google-research/ple (Copyright 2026 Google LLC) ดู [LICENSE](LICENSE)

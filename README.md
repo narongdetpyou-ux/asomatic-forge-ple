@@ -47,4 +47,4 @@ The sixth is no dev run, and the first three labels now stand for it: the offici
 
 `tools/dev_campaign.py report <folder of runs>` says which tasks are measured, missing, there twice or from another version, and keeps rehearsals apart. It gives each task's cost as billed and at the competition's locked prices.
 
-Track model, judge, budget, revisions and failures. Keep the 29 public tasks separate from hidden evaluation. Before submission, set the second stage's model and time, run the official kit check, regenerate artifacts and verify them against the final revision.
+[RESULTS.md](RESULTS.md) lists every task with both models: scores, cost and the commit that made the files in `artifacts/`. These are the newest run of each of the 29 tasks, better or worse, put together by the kit. They were made with Gemini 3.8 Flash and earlier versions of this harness, and judged by Gemini 3.8 Flash where a task needs a judge.

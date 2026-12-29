@@ -1,0 +1,9 @@
+quantity,value,unit,document,quote
+design_water_table,742.0,ft,Geotechnical_Investigation_Report_PkgA_Rev2.pdf,"design water table in the upper sand is set at El. 742.0 ft"
+confined_head,738.0,ft,Geotechnical_Investigation_Report_PkgA_Rev2.pdf,"confined piezometric head of El. 738.0 ft has been measured"
+clay_unit_weight,120,pcf,Design_Basis_Memorandum_Rev2.pdf,"18 ft thick, CL, γ = 120 pcf"
+base_heave_fs_min,1.5,ratio,Design_Basis_Memorandum_Rev2.pdf,"minimum 1.5 for sliding and base heave"
+resisting_factor_dead,0.9,ratio,Design_Basis_Memorandum_Rev2.pdf,"taken at 0.9D"
+controlled_confined_head,726.5,ft,Kesterline_31-SH-B_Rev2_Supplement_KE-L-2026-0713.pdf,"hold the confined piezometric head at or below El. 726.5"
+planned_drawdown,11.5,ft,Kesterline_31-SH-B_Rev2_Supplement_KE-L-2026-0713.pdf,"738.0 − 726.5 = 11.5 ft"
+sheet_pile_toe_rev2,719.5,ft,Kesterline_31-SH-B_Rev2_Supplement_KE-L-2026-0713.pdf,"sheet-pile toe extends 0.5 ft into the SW-GW stratum below El. 720.0"
