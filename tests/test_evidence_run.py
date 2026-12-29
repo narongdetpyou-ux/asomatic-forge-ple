@@ -391,8 +391,16 @@ class SecondReaderTest(RunTest):
       self.asked = []
       with self.subTest(n):
         self.assertEqual(self.play(*self.WORK, DONE, SECOND_READER=True, aside=aside), DONE)
-        self.assertEqual((self.second(), len(self.model.bodies), len(self.asked), len(self.events())), ([], 3, 1, 1))
+        self.assertEqual((self.second(), len(self.model.bodies), len(self.asked), len(self.events())), ([], 3, 1 + n // 2, 1))
     self.assertEqual(self.events()[0]["result"], "its answer is not JSON")
+
+  def test_an_answer_that_was_all_thought(self):
+    right = self.reader(self.SAYS)
+    thought = lambda body: right(body) if len(self.asked) else (self.asked.append(body), gateway(body, {"content": "First I look at the wall. " * 50}))[1]
+    self.play(*self.WORK, DONE, ["cat inputs/survey_log.txt", save("output/memo.md", self.BETTER)], DONE, SECOND_READER=True, READER_EFFORT="medium", aside=thought)
+    self.assertEqual(([b.get("reasoning_effort") for b in self.asked], len(self.second()), self.events()[0]["again"]), (["medium", "low"], 1, True))
+    first, again = (b["messages"][-1]["content"] for b in self.asked)
+    self.assertEqual(again, first + "\n" + harness.reader.AGAIN, "what the provider has cached of it stays")
 
   def test_a_point_that_the_agent_does_not_take_up(self):
     kept = DONE + " The second reader is mistaken about the heights: the log gives them."

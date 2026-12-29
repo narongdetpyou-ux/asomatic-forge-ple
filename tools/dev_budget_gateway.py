@@ -129,8 +129,8 @@ def media(messages: list[dict[str, Any]]) -> tuple[int, int, set[str]]:
 def shorten(body: dict[str, Any], room: int) -> None:
   """Has Google stop its answer at `room` tokens, or before, where the call says so."""
   settings = body.setdefault("generationConfig", {})
-  name = "max_output_tokens" if "max_output_tokens" in settings else "maxOutputTokens"
-  settings[name] = min(settings.get(name) or room, room)
+  asked = [settings.pop(name, None) for name in ("maxOutputTokens", "max_output_tokens")]
+  settings["maxOutputTokens"] = min([room, *(n for n in asked if n)])
 
 
 def bound(body: dict[str, Any], size: int, by: str, steady: bool = True) -> tuple[int, int]:

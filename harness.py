@@ -117,7 +117,7 @@ SECOND_READER = (os.environ.get("SECOND_READER") or "1") != "0"
 READER_AT, READER_UNTIL = 0.65, 0.80
 READER_SEC = (60.0, 0.12, 1200.0)  # the call's time: at least, as a share of the run, at most
 READER_EFFORT = os.environ.get("READER_EFFORT") or EFFORT
-READER_TOKENS = 48_000 if LARGE else 24_000  # of its answer with the reasoning; half of it once half of the money is gone
+READER_TOKENS = 64_000 if LARGE else 24_000  # of its answer with the reasoning; half of it once half of the money is gone
 EVIDENCE_SOURCES = 200  # project files read for it, at most
 # In "repair" a run that hands in its work without having opened the project's
 # files gets their text instead, and works on (reading_note).
@@ -2847,8 +2847,17 @@ class Agent:
       prompt = await asyncio.to_thread(reader.prompt, self.session.instruction, self.session.final_message if at == "answer" else "",
                                        docs, files, reader.DOCS * 3 // 5 if scarce else reader.DOCS)
       info = {"chars": len(prompt), "documents": len(docs), "files": len(files)}
-      text = await self.review_call(reader.SYSTEM, prompt, cap - (time.monotonic() - began), READER_EFFORT, READER_TOKENS // 2 if scarce else READER_TOKENS)
-      said = reader.read(text)
+      # In two of the last four live runs the whole answer was thought, up to its limit:
+      # then the same is asked once more, with little reasoning, in the time that is left.
+      for level, more in ((READER_EFFORT, ""), ("low", "\n" + reader.AGAIN)):
+        wait = cap - (time.monotonic() - began)
+        if more and wait < cap / 4:
+          break
+        text = await self.review_call(reader.SYSTEM, prompt + more, wait, level, READER_TOKENS // 2 if scarce else READER_TOKENS)
+        said = reader.read(text)
+        if said is not None:
+          break
+        info["again"] = True
       cut = [path for path, share in reader.shares(files).items() if share < len(files[path])]
       info.update({"result": "its answer is not JSON", "answer": clipped(text, 300)} if said is None else self.evidence.take_reading(*said, cut))
     except Exception as exc:  # pylint: disable=broad-except
@@ -3997,27 +4006,29 @@ class Agent:
 
     A model without reasoning, or a server that does not know the parameter,
     answers `400` naming it (`reasoning.effort` on the Responses API, and
-    `thinking_level`, which it becomes on the way to Gemini).
+    `thinking_level`, which it becomes on the way to Gemini). `xhigh` first gives
+    way to `high`: with none named, the gateway may ask for `xhigh` itself.
 
     Args:
       error: Error message string from a 400 `APIStatusError`.
 
     Returns:
-      `True` if `reasoning_effort` was being sent and is now dropped.
+      `True` if `reasoning_effort` was being sent and is now lower or dropped.
     """
     if not self.effort or not re.search(
         r"output_config|thinking\.|effort" if "extra_body" in self.effort else r"reasoning[._]effort|thinking_?level", error, re.I):
       return False
     trace("effort_dropped", effort=str(self.effort)[:120])
-    self.effort = {}
+    self.effort = {"reasoning_effort": "high"} if self.effort.get("reasoning_effort") == "xhigh" else {}
     return True
 
   def asking(self, level: str) -> dict[str, Any]:
     """The fields that ask for this reasoning effort: none once an endpoint refused
-    them, and Claude's own after `other_effort`."""
+    them, the lower one in place of a refused `xhigh`, and Claude's own after
+    `other_effort`."""
     if "extra_body" in self.effort:
       return {"extra_body": {"thinking": {"type": "adaptive"}, "output_config": {"effort": level}}}
-    return {"reasoning_effort": level} if self.effort else {}
+    return {"reasoning_effort": self.effort["reasoning_effort"] if level == "xhigh" else level} if self.effort else {}
 
   def other_effort(self, error: str) -> bool:
     """Names the effort in Claude's own fields once its endpoint refuses what the

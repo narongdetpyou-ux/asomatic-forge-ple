@@ -663,9 +663,9 @@ class SpentTest(GatewayCase):
     self.desk.room = 8_000
     self.assertEqual([self.ask_for_head(max_completion_tokens=n) for n in (64_000, 512)], [(200, None)] * 2)
     self.assertEqual(self.ask_for_head(key=JUDGE, model=MODEL + "-judge", max_completion_tokens=64_000), (200, None))
-    self.assertEqual([c["body"]["generationConfig"]["max_output_tokens"] for c in self.google.calls], [8_000, 512, 64_000],
-                     "Google is told where to stop, and never for a judge")
-    for body in ({}, {"generationConfig": {}}, {"generationConfig": {"maxOutputTokens": 9_000}}):
+    told = [{k: v for k, v in c["body"]["generationConfig"].items() if "utput" in k} for c in self.google.calls]
+    self.assertEqual(told, [{"maxOutputTokens": 8_000}, {"maxOutputTokens": 512}, {"max_output_tokens": 64_000}], "Google is told where to stop, and never for a judge")
+    for body in ({}, {"generationConfig": {}}, {"generationConfig": {"maxOutputTokens": 9_000, "max_output_tokens": 64_000}}, {"generationConfig": {"maxOutputTokens": None}}):
       gateway.shorten(body, 8_000)
       self.assertEqual(body, {"generationConfig": {"maxOutputTokens": 8_000}})
 

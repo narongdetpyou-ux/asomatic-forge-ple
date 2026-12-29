@@ -76,6 +76,7 @@ Text that the extraction left out is marked in square brackets, and pictures are
 Report as wrong only what you can show with the quotes. When all of it holds, say so with the claims that hold."""
 
 ASK = "Now hold the saved files against the task and the documents, in the order described, and answer with the JSON only."
+AGAIN = "An answer to this ended before it came to the JSON. Begin with the JSON at once, without a word before it."
 
 
 # --- what it gets to see -----------------------------------------------------------
