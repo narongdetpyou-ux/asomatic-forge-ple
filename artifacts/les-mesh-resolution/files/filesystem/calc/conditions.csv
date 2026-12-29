@@ -1,0 +1,3 @@
+verdict,requirement,document,evidence,evidence_document,holds
+Plume resolution index meets standard band,shall fall in the band 5 to 10,Firm/QA/CFDME_QA_Verification_Standard_rev3.pdf,"Plume resolution index, D*/dx | 7.5",Projects/CFDME-2025-041_Ocotillo_WUI/Reports/CFDME-2025-041_Phase1_report_revB.docx,yes
+Pope resolved turbulent kinetic energy fraction meets standard minimum,k_res / ( k_res + k_sgs ) >= 0.8,Firm/QA/CFDME_QA_Verification_Standard_rev3.pdf,Pope resolved-TKE fraction on plume axis | 84 %,Projects/CFDME-2025-041_Ocotillo_WUI/Reports/CFDME-2025-041_Phase1_report_revB.docx,yes

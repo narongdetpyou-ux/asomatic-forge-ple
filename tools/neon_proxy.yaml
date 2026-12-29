@@ -1,0 +1,28 @@
+# LiteLLM behind tools/dev_budget_gateway.py for the kit's full check (the scheme
+# `check` in dev_budget.py): as budget_proxy.yaml, for Gemini 4 Neon, and with the
+# callback of the kit's own proxy (kit/model_proxy/effort_default.py), which the
+# workflow puts beside this file. LiteLLM 1.90.0 knows no thinking level of Gemini 4,
+# and the organizers' gateway sets it that way. No judge comes here: the callback
+# would raise a judge's level, too.
+
+model_list:
+  - model_name: gemini-4-neon
+    litellm_params:
+      model: gemini/gemini-4-neon
+      api_base: http://127.0.0.1:4200
+      api_key: os.environ/EXIT_KEY
+    model_info:
+      supports_reasoning: true
+      supports_system_messages: true
+
+router_settings:
+  disable_cooldowns: true
+
+litellm_settings:
+  callbacks: [effort_default.instance]
+  drop_params: true
+  num_retries: 0
+  request_timeout: 1800
+
+general_settings:
+  master_key: os.environ/LITELLM_KEY

@@ -1,0 +1,56 @@
+{
+  "parameters": {
+    "H_ft": 18.0,
+    "H_in": 216.0,
+    "e0": 0.92,
+    "sigma_0_psf": 1850.0,
+    "sigma_p_psf": 1900.0,
+    "Cc": 0.28,
+    "Cr": 0.045,
+    "cv_cm2_s": 0.00045,
+    "cv_ft2_day": 0.04185,
+    "H_dr_ft": 9.0,
+    "delta_sigma_governing_psf": 900.0,
+    "delta_sigma_corner_psf": 500.0
+  },
+  "consolidation_settlement": {
+    "Sc_recomp_gov_in": 0.0586,
+    "Sc_virgin_gov_in": 5.0582,
+    "Sc_total_gov_in": 5.1169,
+    "Sc_nc_gov_in": 5.4231,
+    "Sc_total_cor_in": 2.9665,
+    "delta_Sc_in": 2.1503
+  },
+  "total_settlement": {
+    "Si_gov_in": 0.9,
+    "Si_cor_in": 0.7,
+    "delta_Si_in": 0.2,
+    "S_total_gov_in": 6.0169,
+    "S_total_cor_in": 3.6665,
+    "delta_S_total_in": 2.3503
+  },
+  "checks": {
+    "tol_total_in": 1.0,
+    "tol_diff_in": 0.5,
+    "ratio_total": 6.02,
+    "ratio_diff": 4.7,
+    "ratio_Sc_alone": 5.12
+  },
+  "timing": {
+    "t_50_days": 381.3,
+    "t_50_years": 1.04,
+    "t_90_days": 1641.3,
+    "t_90_years": 4.49,
+    "t_elapsed_days": 196.0,
+    "Tv_196": 0.1013,
+    "U_196_pct": 35.9
+  },
+  "monitoring": {
+    "mon_max_val_in": 0.61,
+    "mon_min_val_in": 0.31,
+    "mon_overall_diff_in": 0.3,
+    "mon_adj_diff_in": 0.25,
+    "mon_last_rate_in_day": 0.005,
+    "mon_first_rate_in_day": 0.0021
+  }
+}

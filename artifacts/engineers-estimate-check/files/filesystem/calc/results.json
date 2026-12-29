@@ -1,0 +1,12 @@
+{
+  "orig_s2_subtotal": 1276934.0,
+  "rev_s2_subtotal": 1323634.0,
+  "s2_variance": 46700.0,
+  "orig_const_subtotal": 4856565.75,
+  "rev_const_subtotal": 4903265.75,
+  "section_9_allowances": 500000.0,
+  "rev_total_unrounded": 5403265.75,
+  "orig_bond_rounded": 5357000.0,
+  "rev_bond_rounded": 5404000.0,
+  "bond_variance": 47000.0
+}

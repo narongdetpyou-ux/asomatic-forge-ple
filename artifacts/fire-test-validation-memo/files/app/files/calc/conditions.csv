@@ -1,0 +1,3 @@
+verdict,requirement,document,evidence,evidence_document,holds
+Checklist Item 6 Closure,"Validation reported as E ± u_val against acceptance criterion, NOT yes/no, per Validation Procedure rev 2 §3–§5.",Firm/QA/Reviews/CFDME-2025-041_peer_review_checklist.docx,"Validation shall be reported as the model error E = S - D with its validation uncertainty u_val, and never as a yes/no.",Firm/QA/CFDME_Validation_Procedure_rev2.pdf,yes
+E119 Companion Simulation Validation,firm acceptance criterion is |E| ≤ 10% of D.,Firm/QA/CFDME_Validation_Procedure_rev2.pdf,Reported endurance D = 118 min.,Projects/CFDME-2025-041_Ocotillo_WUI/Validation/RedButte_E119_test_report_20250924.pdf,no

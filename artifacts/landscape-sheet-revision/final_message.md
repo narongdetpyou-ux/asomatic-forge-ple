@@ -1,0 +1,20 @@
+Deliverables:
+- /app/files/output/Memo_to_Callaway_L4_Resubmittal_Review_10312026.docx: Professional engineering memo to Callaway Land Partners dated 10/31/2026 regarding L-4 street tree revision and 11/30 resubmittal evaluation [complete]
+- /app/files/output/Memo_to_Callaway_L4_Resubmittal_Review_10312026.pdf: PDF version of the engineering memo to Callaway dated 10/31/2026 [complete]
+- /app/files/output/Memo_to_Callaway_L4_Resubmittal_Review_10312026.md: Markdown version of the engineering memo to Callaway dated 10/31/2026 [complete]
+Key results and assumptions:
+- Comment L-4 requires 208 street trees based on 4,160 LF frontage (Title 30 standard 1 per 20 LF), but current Sheets L-1/L-2 show only 58 trees, requiring an additional 150 trees.
+- Adding 150 trees is not a clerical redline: requires spatial layout on L-2, conflict checks with 20-ft dry utility easement/JT-A/JT-B, transformers TX-1..TX-6, pedestals PED-1..PED-6, wet utilities, sight distance triangles, and 2,080 LF of linear root barriers.
+- Tree addition increases annual irrigation demand by 300,000 gal/yr (0.92 ac-ft/yr), raising Phase 3 total demand from 3.28 to 4.20 ac-ft/yr, requiring re-check of dedicated 1-inch landscape meter capacity.
+- Tree addition increases Engineer's Estimate by $72,750 for 24-in box trees plus emitters and barriers, impacting performance security bond.
+- Counsel's turf exemption memo is legally invalid under SNWA Bulletin WRC-2024-07 (carve-out is lot-based, not zoning-based); cutting play amenities leaves 18,400 sf park turf nonfunctional with a 12/31/2026 conversion deadline; HOA plans to protest at 11/18 TAB.
+- Successive final map presentation deadline under NRS 278.360 is 12/23/2026 (2 years from Phase 1/2 recordation on 12/23/2024), refuting Title Officer's incorrect 2028 estimate. 11/30 resubmittal leaves only 13 working days to 12/18 target recordation against typical 20-day review.
+- Sewer capacity confirmation CCWRD-SCC-2025-1187 expired on 09/30/2026 and must be renewed immediately.
+- Comment L-4 requires 208 street trees based on 4,160 LF frontage (Title 30 standard 1 per 20 LF), but current Sheets L-1/L-2 show only 58 trees, requiring an additional 150 trees (+258% increase).
+- Adding 150 trees cannot be treated as a clerical redline: requires individual spatial placement, conflict checks with 20-ft dry utility corridor/JT-A/JT-B, 6 transformers (TX-1..TX-6, 10-ft clearance), telecom pedestals, GRS-1, storm drain Line A, wet utilities, sight visibility triangles, and 2,080 LF of linear root barriers.
+- Tree addition increases annual irrigation demand by 300,000 gal/yr (+0.92 ac-ft/yr), raising Phase 3 total demand from 3.28 to 4.20 ac-ft/yr (+28%), requiring re-verification of the dedicated 1-inch landscape meter capacity.
+- Tree addition increases Engineer's Estimate by $72,750 for 24-in box trees plus emitters and barriers (~$87k total), directly impacting the public performance bond.
+- Counsel's turf exemption memo is legally invalid under SNWA Bulletin WRC-2024-07 (single-family carve-out is lot-based, not zoning-based); cutting play amenities leaves 18,400 sf park turf nonfunctional with a 12/31/2026 conversion deadline; HOA plans to protest at 11/18 TAB meeting.
+- Successive final map presentation deadline under NRS 278.360 and COA #31 is December 23, 2026 (2 years from Phase 1/2 recordation on 12/23/2024), refuting Title Officer's erroneous 2028 runway. Resubmitting on 11/30 allows only 13 working days to 12/18 target recordation and 16 working days to statutory expiration.
+- Sewer capacity confirmation CCWRD-SCC-2025-1187 expired on 09/30/2026 and must be renewed immediately as a prerequisite to plan approval.
+- Sundial CANNOT unconditionally commit to the 11/30 resubmittal date on Garrett's proposed clerical redline / legal memo strategy; a compliant resubmittal by 11/30 is achievable ONLY IF Callaway authorizes and executes prerequisite actions by drop-dead dates between 11/02 and 11/13/2026.

@@ -1,0 +1,39 @@
+# LiteLLM behind tools/dev_budget_gateway.py, for paid dev runs only. It only
+# translates: its way out is the gateway's exit on this machine, which holds
+# Google's key and sends each accepted request on once. Judge requests come here
+# under the same name; the gateway tells them apart by their key.
+#
+# LiteLLM 1.90.0 has no entry for 3.8 Flash in the list it comes with. Without a
+# word it then leaves the thinking level out and sends the system prompt as the
+# user's words (seen with a stand-in for Google, 22 Dec 2026). model_info says what
+# the list on the net says, so that a run does not depend on fetching it: start
+# LiteLLM with LITELLM_LOCAL_MODEL_COST_MAP=True.
+
+model_list:
+  - model_name: gemini-3.8-flash
+    litellm_params:
+      model: gemini/gemini-3.8-flash
+      api_base: http://127.0.0.1:4200
+      api_key: os.environ/EXIT_KEY
+    model_info: &known
+      supports_reasoning: true
+      supports_system_messages: true
+  - model_name: gemini-3.1-flash-lite  # the second campaign's solver
+    litellm_params:
+      model: gemini/gemini-3.1-flash-lite
+      api_base: http://127.0.0.1:4200
+      api_key: os.environ/EXIT_KEY
+    model_info: *known
+
+# After an error LiteLLM would answer HTTP 429 by itself for some seconds. Whether
+# to ask again is for the harness, and what it costs for the account.
+router_settings:
+  disable_cooldowns: true
+
+litellm_settings:
+  drop_params: true
+  num_retries: 0
+  request_timeout: 1800
+
+general_settings:
+  master_key: os.environ/LITELLM_KEY

@@ -1,0 +1,57 @@
+{
+  "elevations": {
+    "basin_bottom_ft": 2851.0,
+    "wsel_100_ft": 2857.91,
+    "spillway_crest_ft": 2858.5,
+    "top_of_berm_ft": 2859.2,
+    "toe_grade_ft": 2853.0
+  },
+  "freeboard": {
+    "total_berm_freeboard_ft": 1.2899999999999636,
+    "crest_to_wsel_ft": 0.5900000000001455,
+    "crest_to_berm_ft": 0.6999999999998181,
+    "c9_detail_text_fb_ft": 0.71,
+    "c9_note5_text_fb_ft": 0.6,
+    "error_detail_ft": 0.11999999999985445,
+    "error_note5_ft": 0.009999999999854459
+  },
+  "hydraulics": {
+    "q_peak_inflow_cfs": 88.4,
+    "q_routed_crest_cfs": 41.5,
+    "q_primary_outflow_cfs": 27.9,
+    "drawn_weir_length_ft": 20.0,
+    "drawn_weir_head_ft": 0.6999999999998181,
+    "drawn_capacity_c30_cfs": 35.139721114417476,
+    "drawn_capacity_c263_cfs": 30.805822176972654,
+    "demand_capacity_ratio_inflow": 2.5156716444095615,
+    "demand_capacity_ratio_routed": 1.1809996973189683,
+    "h_req_drawn_inflow_ft": 1.294793994573189,
+    "wsel_overtop_drawn_ft": 2859.7947939945734,
+    "berm_overtop_depth_ft": 0.5947939945735925,
+    "h_req_drawn_routed_ft": 0.7821041029472017,
+    "wsel_crest_flow_drawn_ft": 2859.2821041029474,
+    "overtop_41_ft": 0.0821041029475964,
+    "l_req_inflow_88_ft": 50.31343288819122,
+    "l_req_routed_41_ft": 23.619993946379363,
+    "l_proposed_ft": 50.0,
+    "q_cap_proposed_cfs": 87.8493027860437,
+    "h_req_proposed_88_ft": 0.7029223257461509,
+    "residual_fb_proposed_ft": -0.0029223257461126195
+  },
+  "apron": {
+    "drop_height_ft": 5.5,
+    "exterior_slope": "3.0H:1V",
+    "slope_run_ft": 16.5,
+    "apron_length_drawn_ft": 15.0,
+    "apron_deficit_ft": -1.5,
+    "d50_in": 12.0,
+    "t_riprap_min_in": 24.0,
+    "bedding_thickness_in": 6.0
+  },
+  "storage": {
+    "vol_alloc_mds_ac_ft": 6.4,
+    "vol_provided_c9_ac_ft": 6.4,
+    "vol_reserve_crest_ac_ft": 7.12,
+    "vol_structural_berm_ac_ft": 8.02
+  }
+}

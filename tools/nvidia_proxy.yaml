@@ -1,0 +1,19 @@
+# Serves google-cloud/gpt-oss-120b's name for local test runs, backed by the
+# same open-weight model on NVIDIA's free API catalog (build.nvidia.com, for
+# development and testing; key: NVIDIA_API_KEY). The judge alias serves the same
+# model: Claude Opus 5.5, the leaderboard's judge, is not on that catalog. In
+# Stage 2, Google's evaluation proxy serves the model instead.
+model_list:
+  - model_name: gpt-oss-120b
+    litellm_params: &nvidia_gpt_oss
+      model: openai/openai/gpt-oss-120b
+      api_base: https://integrate.api.nvidia.com/v1
+      api_key: os.environ/NVIDIA_API_KEY
+  - model_name: gpt-oss-120b-judge
+    litellm_params: *nvidia_gpt_oss
+litellm_settings:
+  drop_params: true
+  num_retries: 0
+  request_timeout: 1800
+general_settings:
+  master_key: os.environ/MODEL_PROXY_KEY
