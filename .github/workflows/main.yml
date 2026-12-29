@@ -60,7 +60,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     env:
-      PLE_REV: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+      PLE_REV: 40357c967e22240509792623c54ffd4a61e044d3
       GIT_LFS_SKIP_SMUDGE: '1'
     steps:
       - name: Fetch pinned Google Research kit

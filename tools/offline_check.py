@@ -89,8 +89,9 @@ def test_config():
   expect("env" not in cfg, "no env block: the settings are the ones in harness.py")
   found = settings()
   expect(found == [1200, "repair", "compact", 100000, True, "medium"], f"the settings of the dev runs, without a variable: {found}")
-  found = settings(MODEL_NAME="claude-opus-5-5")
-  expect(found == [18000, "repair", "compact", 160000, True, "high"], f"the settings of the second stage follow the model: {found}")
+  for model, effort in (("claude-opus-5-5", "high"), ("gemini-4-neon", "xhigh")):
+    found = settings(MODEL_NAME=model)
+    expect(found == [18000, "repair", "compact", 160000, True, effort], f"the settings of the second stage follow the model, {model}: {found}")
   found = settings(TIME_CAP_SEC="77", EVIDENCE_MODE="off", INPUT_POLICY="baseline", COMPACT_AT_TOKENS="9", TRACE="0", REASONING_EFFORT="low")
   expect(found == [77, "off", "baseline", 9, False, "low"], f"each of them follows its variable: {found}")
   for f in ("serve.py", "harness.py", "taskbridge.py", "LICENSE", "requirements.txt"):

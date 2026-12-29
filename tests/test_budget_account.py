@@ -4,6 +4,7 @@ accepted, what is refused before it is sent, and what a restart finds. No model,
 no key, and every amount is made up but for the plan's own limits."""
 
 import contextlib
+import datetime
 import io
 import json
 import multiprocessing
@@ -187,7 +188,7 @@ class SecondTest(AccountCase):
     self.assertEqual(account.report()["stopped"], "over_budget")
 
   def test_a_model_without_a_price(self):
-    self.refused("no_price", Account.create, self.path, "c", "aistudio", self.SCHEME.model, PLAN, clock=lambda: self.now, judge="gemini-4-neon")
+    self.refused("no_price", Account.create, self.path, "c", "aistudio", self.SCHEME.model, PLAN, clock=lambda: self.now, judge="gemini-helium")
     self.assertFalse(os.path.exists(self.path))
 
   def test_an_account_from_before(self):
@@ -242,6 +243,30 @@ class LastTest(AccountCase):
     self.assertEqual((account.todo(), account.report()["total"]), (list(tasks), 17_425))
 
 
+class KitCheckTest(AccountCase):
+  """The kit's full check with the model of the second stage, on what was left."""
+
+  SCHEME = budget.SCHEMES["check"]
+
+  def test_one_item_that_the_kits_list_does_not_have(self):
+    tasks = budget.check_plan(dev_set(), shared=0, scheme=self.SCHEME)
+    self.assertEqual((tasks, set(tasks) & set(PLAN)), ({"kit-check": budget.Task("00", "checks", 3_000, 0)}, set()))
+    self.refused("bad_tasks", budget.check_plan, dev_set().replace("les-mesh-resolution", "another-task"), scheme=self.SCHEME)
+    account = Account.create(self.path, "check-01", "aistudio", self.SCHEME.model, tasks, shared=self.SCHEME.shared, judge=self.SCHEME.judge, total=self.SCHEME.total, clock=lambda: self.now)
+    account.begin("kit-check")
+    # 30 baht are US$0.75, and an answer of 64,000 tokens could cost 0.96 of them
+    self.refused("task_budget_exhausted", account.reserve, "kit-check", "solver", "r1", 10_000, 64_000)
+    self.assertEqual(account.reserve("kit-check", "solver", "r2", 10_000, 8_000), 150_000_000)
+    account.outcome("r2", "settled", {"prompt": 10_000, "cached": 6_000, "completion": 1_000})
+    self.assertEqual(account.report()["tasks"]["kit-check"]["solver"]["nano_usd"], 4_000 * 3_000 + 6_000 * 150 + 1_000 * 15_000)
+    self.refused("no_judge", account.reserve, "kit-check", "judge", "r3", 10, 10)
+
+  def test_its_price_ends_when_the_cache_gets_one(self):
+    day = lambda *d: datetime.datetime(*d, tzinfo=datetime.timezone.utc).timestamp()
+    self.assertEqual(budget.price_at("aistudio", self.SCHEME.model, day(2027, 1, 10)).prompt, 3_000)
+    self.refused("no_price", budget.price_at, "aistudio", self.SCHEME.model, day(2027, 1, 12))
+
+
 class PriceTest(AccountCase):
   """B02: rates, shared costs, missing prices, and money moved from the pool once."""
 
@@ -273,7 +298,7 @@ class PriceTest(AccountCase):
     self.refused("bad_rate", account.revalue, 4_000, 15_000)
 
   def test_no_price_no_request(self):
-    self.refused("no_price", budget.price_at, "aistudio", "gemini-4-neon", DECEMBER)
+    self.refused("no_price", budget.price_at, "aistudio", "gemini-helium", DECEMBER)
     self.refused("no_price", budget.price_at, "kaggle", "gemini-3.8-flash", DECEMBER)
     self.refused("no_price", budget.price_at, "aistudio", "gemini-3.8-flash", NEW_YEAR + 100 * 86_400)
     account = self.account()

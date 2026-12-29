@@ -123,6 +123,8 @@ class SettingsTest(unittest.TestCase):
 
   def test_the_second_stage_and_the_dev_runs(self):
     self.assertEqual(self.settings("claude-opus-5-5"), [18000, "high", "high", 64000, 48000, 600, 1750, 2630, 120, True, 2576, 18, 4000])
+    for model in ("gemini-4-neon", "google-cloud/gemini-4-neon", "gemini-helium"):  # pictures and cache as on the Gemini of the dev runs
+      self.assertEqual(self.settings(model), [18000, "xhigh", "xhigh", 64000, 48000, 600, 1750, 2630, 120, False, 1920, 12, 1500], model)
     for model in ("gemini-3.8-flash", "gemini-3.1-flash-lite", ""):
       self.assertEqual(self.settings(model), [1200, "medium", "medium", 32000, 24000, 120, 900, 230, 40, False, 1920, 12, 1500], model)
 
@@ -217,6 +219,11 @@ class ClaudeTest(RunTest):
     last = self.model.bodies[-1]["messages"]
     self.assertEqual([len(m.get("thinking_blocks") or []) for m in last if m["role"] == "assistant"], [1, 1])
     self.assertFalse(any(isinstance(m.get("content"), list) for m in last))
+
+  def test_a_thinking_level_that_gemini_refuses(self):
+    said = ValueError("Invalid value at 'generation_config.thinking_config.thinking_level' (ThinkingLevel), \"XHIGH\"")
+    self.assertEqual(self.drive(said, SHORT, BOTH, DONE, claude=Claude(enforce=False), CACHE_MARK=False, EFFORT="xhigh"), DONE)
+    self.assertEqual([body.get("reasoning_effort") for body in self.model.bodies], ["xhigh", None, None, None])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -29,7 +30,7 @@ from dev_budget import Account, Refused
 from test_budget_account import dev_set
 
 DECEMBER = 1_797_940_800
-MODEL, LITE = "gemini-3.8-flash", "gemini-3.1-flash-lite"
+MODEL, LITE, NEON = "gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-4-neon"
 PLAN = budget.plan()
 CHECKS, RUBRIC = "roof-deck-design", "les-mesh-resolution"
 SOLVER, JUDGE, MASTER, WORD = "sk-solver-0123456789", "sk-judge-0123456789", "sk-litellm-0123456789", "exit-0123456789abcd"
@@ -159,10 +160,10 @@ class GatewayCase(unittest.TestCase):
     self.addCleanup(self.folder.cleanup)
     self.account = Account.create(os.path.join(self.folder.name, "a.db"), "main-01", "aistudio", MODEL, PLAN, clock=lambda: DECEMBER)
 
-  def second(self):
+  def second(self, scheme="second"):
     """The account of a campaign whose judge is another model than its solver."""
-    s = budget.SCHEMES["second"]
-    self.account = Account.create(os.path.join(self.folder.name, "b.db"), "second-01", "aistudio", s.model, budget.plan(s), shared=s.shared,
+    s = budget.SCHEMES[scheme]
+    self.account = Account.create(os.path.join(self.folder.name, scheme + ".db"), scheme + "-01", "aistudio", s.model, budget.plan(s), shared=s.shared,
                                   clock=lambda: DECEMBER, judge=s.judge, total=s.total)
 
   def start(self, script=None, task=RUBRIC, by="payload", tries=1, number=True):
@@ -187,8 +188,11 @@ class GatewayCase(unittest.TestCase):
       return server.server_address[1]
     with socket.create_server(("127.0.0.1", 0)) as s:
       own = s.getsockname()[1]
-    config = os.path.join(self.folder.name, "litellm.yaml")
-    with open(os.path.join(rig.ROOT, "tools", "budget_proxy.yaml"), encoding="utf-8") as f, open(config, "w", encoding="utf-8") as g:
+    config, name = os.path.join(self.folder.name, "litellm.yaml"), "budget_proxy.yaml"
+    if self.desk.models["solver"] == NEON:  # with the kit's callback beside it, as in the workflow
+      name = "neon_proxy.yaml"
+      shutil.copy(os.path.join(os.environ["PLE_KIT"], "kit", "model_proxy", "effort_default.py"), self.folder.name)
+    with open(os.path.join(rig.ROOT, "tools", name), encoding="utf-8") as f, open(config, "w", encoding="utf-8") as g:
       g.write(f.read().replace(":4200", f":{port}"))
     env = {**os.environ, "LITELLM_KEY": MASTER, "EXIT_KEY": WORD, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
     process = subprocess.Popen([os.environ["PLE_LITELLM"], "--config", config, "--host", "127.0.0.1", "--port", str(own)], env=env,
@@ -257,8 +261,13 @@ class CountTest(GatewayCase):
     self.assertNotIn(gateway.NUMBER, sent["headers"], "the number is no business of Google's")
 
   def test_the_thinking_level_and_the_system_prompt_arrive(self):
-    with open(os.path.join(rig.ROOT, "tools", "budget_proxy.yaml"), encoding="utf-8") as f:
-      known = {m["model_name"]: m for m in yaml.safe_load(f)["model_list"]}
+    files = {}
+    for name in ("budget_proxy", "neon_proxy"):
+      with open(os.path.join(rig.ROOT, "tools", name + ".yaml"), encoding="utf-8") as f:
+        files[name] = yaml.safe_load(f)
+    known = {m["model_name"]: m for file in files.values() for m in file.pop("model_list")}
+    self.assertEqual(files["neon_proxy"]["litellm_settings"].pop("callbacks"), ["effort_default.instance"])
+    self.assertEqual(files["neon_proxy"], files["budget_proxy"], "nothing else is different")
     self.assertEqual(set(known), {m for s in budget.SCHEMES.values() for m in s[:2]})
     for name, m in known.items():
       self.assertEqual((m["model_info"], m["litellm_params"]), ({"supports_reasoning": True, "supports_system_messages": True},
@@ -280,6 +289,14 @@ class CountTest(GatewayCase):
     self.assertEqual(self.ask(messages=[{"role": "system", "content": "the rules"}, *HELLO["messages"]])[0], 200)
     sent = self.google.calls[-1]["body"]
     self.assertEqual((sent["system_instruction"], sent["contents"]), ({"parts": [{"text": "the rules"}]}, [{"role": "user", "parts": [{"text": "hello"}]}]))
+    if not os.environ.get("PLE_KIT"):
+      self.skipTest("needs the kit's callback for Gemini 4: PLE_KIT=<its folder>")
+    self.second("check")
+    self.start(whole(answer()), task="kit-check")
+    for asked in ({"reasoning_effort": "xhigh"}, {"reasoning_effort": "high"}, {"reasoning_effort": "medium"}, {}):
+      self.assertEqual(self.ask(model=NEON, **asked)[0], 200)
+      self.assertEqual(self.google.calls[-1]["body"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], asked.get("reasoning_effort", "xhigh"))
+    self.assertEqual(self.google.calls[-1]["path"], f"/v1beta/models/{NEON}:generateContent")
 
   def test_the_judge_has_its_own_line(self):
     self.start(whole(answer(1_000, 0, 20, 30)))
@@ -641,6 +658,17 @@ class SpentTest(GatewayCase):
     self.start(whole(answer()))
     self.assertEqual(self.ask_for_head(key=JUDGE, model=MODEL + "-judge"), (200, None))
 
+  def test_a_harness_as_in_the_second_stage_hears_nothing(self):
+    self.start(whole(answer(1_000, 0, 500, 0)))
+    self.desk.room = 8_000
+    self.assertEqual([self.ask_for_head(max_completion_tokens=n) for n in (64_000, 512)], [(200, None)] * 2)
+    self.assertEqual(self.ask_for_head(key=JUDGE, model=MODEL + "-judge", max_completion_tokens=64_000), (200, None))
+    self.assertEqual([c["body"]["generationConfig"]["max_output_tokens"] for c in self.google.calls], [8_000, 512, 64_000],
+                     "Google is told where to stop, and never for a judge")
+    for body in ({}, {"generationConfig": {}}, {"generationConfig": {"maxOutputTokens": 9_000}}):
+      gateway.shorten(body, 8_000)
+      self.assertEqual(body, {"generationConfig": {"maxOutputTokens": 8_000}})
+
 
 class JudgeTest(GatewayCase):
   """What a judge may send comes through. The kit lets one look at rendered pages,
@@ -774,6 +802,37 @@ class MockTest(unittest.TestCase):
         self.assertEqual(self.answer(text, tools=tools), "MOCK rehearsal answer: no model was called.")
 
 
+  # the kit's own small tasks (kit/check.py, Apache License 2.0)
+  WORD = ("Create a file named `hello.txt` in the current working directory (`/app`) whose entire content is the single line:\n\nHELLO\n\nDo not create any"
+          " other files. When the file exists, reply with the word done and stop.")
+  TOOL = ("The task's MCP server `apps` has a tool named `secret_word`. Call it, then create a file named `mcp.txt` in the current working directory (`/app`)"
+          " whose entire content is the single word the tool returns. Do not create any other files. When the file exists, reply with the word done and stop.")
+  LONG = ("Write a thorough design memo, at least 3000 words, on sizing the cooling plant of a 10 MW data hall, into `/app/memo.md`. Work in several steps"
+          " and check your numbers with shell commands as you go.")
+
+  def calls(self, text, *results, tools=("bash", "apps__secret_word")):
+    """The mock's next call in one of them, or its words."""
+    contents = [{"role": "user", "parts": [{"text": text}]}] + [{"role": "user", "parts": [{"functionResponse": {"response": {"result": r}}}]} for r in results]
+    _, (piece,) = gateway.rehearse({"contents": contents, "tools": [{"function_declarations": [{"name": t} for t in tools]}]}, 1)
+    part, = piece["candidates"][0]["content"]["parts"]
+    return (part["functionCall"]["name"], part["functionCall"]["args"].get("command")) if "functionCall" in part else part["text"]
+
+  def test_the_kits_own_small_tasks(self):
+    if os.environ.get("PLE_KIT"):
+      with open(os.path.join(os.environ["PLE_KIT"], "kit", "check.py"), encoding="utf-8") as f:
+        kit = {}
+        for name in ("SMOKE", "LONG", "MCP_TASK"):
+          kit[name] = eval(re.search(rf"^{name} = (\(.*?^\))", f.read(), re.DOTALL | re.MULTILINE)[1])  # pylint: disable=eval-used
+          f.seek(0)
+      self.assertEqual((kit["SMOKE"], kit["MCP_TASK"], kit["LONG"]), (self.WORD, self.TOOL, self.LONG))
+    said = "MOCK rehearsal answer: no model was called."
+    self.assertEqual([self.calls(self.WORD, *[""] * n) for n in range(2)], [("bash", "printf 'HELLO\\n' > hello.txt"), said])
+    self.assertEqual([self.calls(self.TOOL, *["MCP-0A1B2C3D", ""][:n]) for n in range(3)],
+                     [("apps__secret_word", None), ("bash", "printf 'MCP-0A1B2C3D\\n' > mcp.txt"), said])
+    self.assertEqual([self.calls(self.LONG, *[""] * n)[0] for n in range(8)], ["bash"] * 8, "two minutes of work: the kit cancels it after 45 s")
+    self.assertEqual((self.calls(self.LONG, *[""] * 8), self.calls(self.WORD, tools=()), self.calls(self.TOOL, tools=("bash",))), (said,) * 3)
+
+
 class WorkflowTest(unittest.TestCase):
   """The jobs `budget-tasks` and `budget` in ple-run.yml: what starts them, for
   which tasks, and who gets which key."""
@@ -841,8 +900,8 @@ class WorkflowTest(unittest.TestCase):
       with self.subTest(label=label):
         live, second = label.endswith(("-live", "-rest")), "-second" in label
         env = {k: self.told(v, label) for k, v in self.job["env"].items() if k != "TASK"}
-        self.assertEqual((env["LIVE"], env["SCHEME"]), ("--live" if live else "", "second" if second else "last"))
-        self.assertEqual(env["CAMPAIGN"], ("second-02" if second else "main-03") if live else "rehearsal-7", "a rehearsal never touches a live account, nor one campaign the other's")
+        self.assertEqual((env["LIVE"], env["SCHEME"]), ("--live" if live else "", "second" if second else "check"))
+        self.assertEqual(env["CAMPAIGN"], ("second-02" if second else "check-01") if live else "rehearsal-7", "a rehearsal never touches a live account, nor one campaign the other's")
         self.assertEqual(self.told(self.job["name"], label), f"PLE budget {'second ' if second else ''}{'live' if live else 'mock'} (a-task)")
     # in the shell it goes nowhere but down the gateway's pipe, and nothing starts before it is out of the environment
     lines = self.steps[holders[0]]["run"].splitlines()
@@ -865,7 +924,7 @@ class WorkflowTest(unittest.TestCase):
                                 PATH=os.path.join(folder, "tools") + ":" + os.environ["PATH"])
         self.assertEqual(code, 1 if label.endswith("-rest") else 0, said)
         if code == 0:
-          found, scheme = Account(os.path.join(folder, "account.db")).report(), budget.SCHEMES["second" if "-second" in label else "last"]
+          found, scheme = Account(os.path.join(folder, "account.db")).report(), budget.SCHEMES["second" if "-second" in label else "check"]
           self.assertEqual([found[k] for k in ("id", "mode", "model", "judge", "total", "shared", "rate")],
                            [env["CAMPAIGN"], "live" if label.endswith("-live") else "mock", *scheme[:4], 4_000])
           os.remove(os.path.join(folder, "account.db"))
@@ -874,8 +933,8 @@ class WorkflowTest(unittest.TestCase):
 
   def test_the_account_is_there_before_and_saved_after(self):
     names = [step.get("name") for step in self.job["steps"]]
-    order = ["Get the campaign's account", "Claim the task before any model call", "Start the budget gateway", "Watch the deliverables grow", "Run the task through the budget gateway",
-             "Write the account down", "Save the account", "Hold the results back if a key is in them", "Export the results (encrypted)", "Upload the encrypted results",
+    order = ["Get the campaign's account", "Claim the task before any model call", "Start the budget gateway", "Watch the deliverables grow", "Run the kit's full check through the budget gateway",
+             "Run the task through the budget gateway", "Write the account down", "Save the account", "Hold the results back if a key is in them", "Export the results (encrypted)", "Upload the encrypted results",
              "Grade the copies where a program grades"]
     self.assertEqual([n for n in names if n in order], order)
     for name in ("Write the account down", "Save the account"):
@@ -934,13 +993,13 @@ class WorkflowTest(unittest.TestCase):
     for name in ("run-ple-budget", "run-ple-budget-second"):
       first, = self.only[name + "-live"]
       self.assertEqual([self.told(self.job["env"]["STARTED"], name + end) for end in ("", "-live", "-rest")], ["", "", first])
-      self.assertEqual((len(self.only[name]), self.only[name + "-rest"]), (2, []), "which is for all that is left")
+      self.assertEqual((len(self.only[name]), self.only[name + "-rest"]), (2 if "-second" in name else 1, []), "which is for all that is left")
     self.assertEqual(PLAN[first].grading, "checks", "the second campaign begins with a task that needs no judge")
     self.assertEqual(self.job["strategy"]["matrix"], {"task": "${{ fromJSON(needs.budget-tasks.outputs.tasks) }}"})
     self.assertEqual((self.job["needs"], self.lister["outputs"]), ("budget-tasks", {"tasks": "${{ steps.list.outputs.tasks }}"}))
 
   def test_each_label_has_its_tasks(self):
-    for name, scheme in (("run-ple-budget", "last"), ("run-ple-budget-second", "second")):
+    for name, scheme in (("run-ple-budget", "check"), ("run-ple-budget-second", "second")):
       with self.subTest(name=name):
         folder, tasks = self.folder({}), budget.plan(budget.SCHEMES[scheme])
         account = Account.create(os.path.join(folder, "account.db"), "x-01", "aistudio", MODEL, tasks, clock=lambda: DECEMBER)
@@ -957,19 +1016,24 @@ class WorkflowTest(unittest.TestCase):
         first, other = *self.only[name + "-live"], "data-center-site-model"
         self.assertEqual(set(listed(name)), set(self.only[name]))
         self.assertEqual(listed(name + "-live"), [first])
-        for done in (first, other):
+        if scheme == "check":
+          self.assertEqual((self.only[name], list(tasks)), ([first], [first]))
+        for done in (first, other)[:len(tasks)]:
           account.begin(done)
           account.reserve(done, "solver", done, 100, 100)
           account.outcome(done, "settled", {"prompt": 100, "cached": 0, "completion": 10})
           account.end(done)
         self.assertIn("every task that was asked for has run", listed(name + "-live"), "it cannot run twice")
-        self.assertEqual(listed(name + "-rest"), [t for t in tasks if t not in (first, other)], "also after a stop")
+        if scheme == "check":
+          self.assertIn("every task that was asked for has run", listed(name + "-rest"), "and nothing else is left for it")
+        else:
+          self.assertEqual(listed(name + "-rest"), [t for t in tasks if t not in (first, other)], "also after a stop")
 
   def test_the_entry_runs_as_it_is_committed(self):
     self.assertEqual(self.job["steps"][0]["with"]["ref"], "${{ github.event.pull_request.head.sha }}", "the commit that the results name")
     self.assertNotIn("commit", self.steps["Check the entry as it is committed"]["run"])
     for tasks in self.only.values():
-      self.assertLessEqual(set(tasks), set(PLAN))
+      self.assertLessEqual(set(tasks), {*PLAN, *budget.OWN})
     names = list(self.steps)
     self.assertEqual([n for n, step in self.steps.items() if "submission.yaml" in str(step)], ["Name the second model in this copy of the entry"])
     self.assertEqual(self.steps["Name the second model in this copy of the entry"]["if"], "contains(github.event.label.name, '-second')")
@@ -1023,6 +1087,73 @@ class WorkflowTest(unittest.TestCase):
         with open(output, encoding="utf-8") as f:
           self.assertIn("graded=yes", f.read())
     self.assertEqual({s.judge for s in budget.SCHEMES.values()}, {budget.SCHEMES["main"].model}, "one judge for all")
+
+  def stubs(self, folder, *names):
+    """Programs that only write down how they were called. Returns the PATH that finds them first."""
+    os.makedirs(os.path.join(folder, "tools"), exist_ok=True)
+    for name in names:
+      path = os.path.join(folder, "tools", name)
+      with open(path, "w", encoding="utf-8") as f:
+        f.write(f"#!/bin/sh\necho \"{name} $* [$MODEL_PROXY_URL $MODEL_PROXY_KEY $JUDGE_API_KEY]\" >> \"$RUNNER_TEMP/called\"\nexit ${{STUB_EXIT:-0}}\n")
+      os.chmod(path, 0o755)
+    return os.path.join(folder, "tools") + ":" + os.environ["PATH"]
+
+  @staticmethod
+  def called(folder):
+    path = os.path.join(folder, "temp", "called")
+    with open(path, encoding="utf-8") as f:
+      told = f.read().splitlines()
+    os.remove(path)
+    return told
+
+  def test_what_the_kits_full_check_is_told(self):
+    check, run, watch = (self.steps[n] for n in ("Run the kit's full check through the budget gateway", "Run the task through the budget gateway", "Watch the deliverables grow"))
+    self.assertEqual([s["if"] for s in (check, run, watch)], ["matrix.task == 'kit-check'"] + ["matrix.task != 'kit-check'"] * 2, "one or the other")
+    self.assertNotIn("env", check, "no key of anybody's")
+    self.assertIn("steps.check.outputs.graded", self.steps["Write the account down"]["env"]["GRADED"])
+    self.assertLessEqual(check["timeout-minutes"], run["timeout-minutes"])
+    folder = self.folder({"results.json": "{}"})
+    path, output = self.stubs(folder, "uv"), os.path.join(folder, "temp", "output")
+    with open(os.path.join(folder, "temp", "run_keys"), "w", encoding="utf-8") as f:
+      f.write("the-solvers\nthe-judges\nx\ny\n")
+    for live, fails, more in (("", "0", "--cancel-test "), ("--live", "0", ""), ("--live", "1", "")):
+      with self.subTest(live=live, fails=fails):
+        with open(output, "w", encoding="utf-8"):
+          pass
+        code, said = self.shell(check, folder, PATH=path, LIVE=live, GITHUB_OUTPUT=output, STUB_EXIT=fails)
+        self.assertEqual(code, int(fails), said)
+        self.assertEqual(self.called(folder), [f"uv run python -m kit check {more}--work ../check ../entry [http://localhost:4000 the-solvers ]"])
+        with open(output, encoding="utf-8") as f:
+          self.assertEqual(f.read(), "" if fails == "1" else "graded=yes\n")
+
+  def test_the_full_check_runs_as_in_the_second_stage(self):
+    start = self.steps["Start the budget gateway"]
+    for task, config, room in (("kit-check", "proxy/neon_proxy.yaml", 8_000), ("a-task", "entry/tools/budget_proxy.yaml", 0)):
+      with self.subTest(task=task):
+        folder = self.folder({"results.json": "{}"})
+        os.makedirs(os.path.join(folder, "ple", "kit", "model_proxy"))
+        with open(os.path.join(folder, "ple", "kit", "model_proxy", "effort_default.py"), "w", encoding="utf-8") as f:
+          f.write("# the kit's")
+        path = self.stubs(folder, "uv", "python3", "curl")
+        # what it started has ended by the time that the step looks for it: the stand-ins write at once
+        code, said = self.shell({"run": start["run"].replace("> litellm.log 2>&1 < /dev/null &", "").replace("> gateway.log 2>&1 &", "").replace("echo $! >", "echo 0 >")},
+                                folder, PATH=path, TASK=task, LIVE="", PROVIDER_KEY="")
+        self.assertEqual(code, 0, said)
+        told = self.called(folder)
+        self.assertEqual([f"--config {config} --host 127.0.0.1 --port 4100" in line for line in told if line.startswith("uv")], [True], told)
+        self.assertEqual([f"serve --account account.db --task {task} --bound payload --room {room}" in line for line in told if line.startswith("python3")], [True], told)
+        self.assertTrue(os.path.exists(os.path.join(folder, config)))
+        self.assertEqual(os.path.exists(os.path.join(folder, "proxy", "effort_default.py")), task == "kit-check")
+
+  def test_the_full_checks_logs_are_kept(self):
+    folder = self.folder({"results.json": "{}"})
+    for name in ("check.json", "relay.log", "bundle/x.log", "bundle.tar"):
+      os.makedirs(os.path.dirname(os.path.join(folder, "check", name)), exist_ok=True)
+      with open(os.path.join(folder, "check", name), "w", encoding="utf-8") as f:
+        f.write("a log")
+    self.assertEqual(self.shell(self.steps["Hold the results back if a key is in them"], folder, PROVIDER_KEY="a log", HF_TOKEN="")[0], 1)
+    code, said = self.shell(self.steps["Export the results (encrypted)"], folder, TASK="kit-check")
+    self.assertEqual((code, sorted(os.listdir(os.path.join(folder, "temp", "stage", "check")))), (0, ["check.json", "relay.log"]), said)
 
   def test_the_shell_is_whole(self):
     for name, step in {**self.steps, "List": self.listing}.items():

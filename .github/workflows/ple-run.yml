@@ -56,7 +56,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PLE_REV: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+  PLE_REV: 40357c967e22240509792623c54ffd4a61e044d3
 
 jobs:
   preflight:
@@ -1473,7 +1473,7 @@ jobs:
   # request can cost aside before it leaves. The account goes from job to job as an
   # artifact; without it, or with a task that left none, nothing starts. The entry
   # runs as it is committed: its files are what the results stand for. The labels:
-  #   run-ple-budget       rehearses two tasks on a mock, without Google's key
+  #   run-ple-budget       rehearses on a mock, without Google's key
   #   run-ple-budget-live  the first task alone on Google
   #   run-ple-budget-rest  the tasks that have not run, once the owner is content
   #                        with the first; also to go on after a stop
@@ -1481,8 +1481,9 @@ jobs:
   # account of its own (the plan's section 5.3). SCHEMES in tools/dev_budget.py has
   # each campaign's tasks and money. Finished: main-01, all 29 tasks on one budget,
   # and second-01, the same with the smaller model; with the harness's next version
-  # main-02 on 12 of the tasks and second-02 on all. Now: main-03, four tasks that
-  # only the first live version has run. The smaller model has nothing left to run.
+  # main-02 on 12 of the tasks, second-02 on all and main-03 on four that only the
+  # first live version had run. Now: check-01, no dev task but the kit's full check
+  # with the model of the second stage. Nothing is left for the second three labels.
   budget-tasks:
     name: PLE budget (what is to do)
     if: >-
@@ -1498,14 +1499,14 @@ jobs:
       tasks: ${{ steps.list.outputs.tasks }}
     env:
       LIVE: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && '--live' || '' }}
-      SCHEME: ${{ contains(github.event.label.name, '-second') && 'second' || 'last' }}
+      SCHEME: ${{ contains(github.event.label.name, '-second') && 'second' || 'check' }}
       # The name of a live campaign stays the same until all its tasks are done: a
       # new name is a new budget, which only the owner gives. Each rehearsal has an
       # account of its own.
-      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && (contains(github.event.label.name, '-second') && 'second-02' || 'main-03') || format('rehearsal-{0}', github.run_number) }}
+      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && (contains(github.event.label.name, '-second') && 'second-02' || 'check-01') || format('rehearsal-{0}', github.run_number) }}
       # What must have run before. An account that does not know it is not the
       # newest, and with none nothing starts: a deleted artifact gives no money back.
-      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'data-hall-mep-routing' || github.event.label.name == 'run-ple-budget-second-rest' && 'data-hall-mep-routing-offset' || '' }}
+      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'kit-check' || github.event.label.name == 'run-ple-budget-second-rest' && 'data-hall-mep-routing-offset' || '' }}
       RATE: "40.00"
     steps:
       - &entry
@@ -1551,8 +1552,7 @@ jobs:
         id: list
         env:
           ONLY: >-
-            ${{ github.event.label.name == 'run-ple-budget' && 'cooling-water-flush-plan data-hall-device-takeoff'
-            || github.event.label.name == 'run-ple-budget-live' && 'data-hall-mep-routing'
+            ${{ (github.event.label.name == 'run-ple-budget' || github.event.label.name == 'run-ple-budget-live') && 'kit-check'
             || github.event.label.name == 'run-ple-budget-second' && 'roof-deck-design les-mesh-resolution'
             || github.event.label.name == 'run-ple-budget-second-live' && 'data-hall-mep-routing-offset' || '' }}
         run: |
@@ -1579,9 +1579,9 @@ jobs:
     timeout-minutes: 210
     env:  # as above, and the task
       LIVE: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && '--live' || '' }}
-      SCHEME: ${{ contains(github.event.label.name, '-second') && 'second' || 'last' }}
-      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && (contains(github.event.label.name, '-second') && 'second-02' || 'main-03') || format('rehearsal-{0}', github.run_number) }}
-      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'data-hall-mep-routing' || github.event.label.name == 'run-ple-budget-second-rest' && 'data-hall-mep-routing-offset' || '' }}
+      SCHEME: ${{ contains(github.event.label.name, '-second') && 'second' || 'check' }}
+      CAMPAIGN: ${{ contains(fromJSON('["run-ple-budget-live", "run-ple-budget-rest", "run-ple-budget-second-live", "run-ple-budget-second-rest"]'), github.event.label.name) && (contains(github.event.label.name, '-second') && 'second-02' || 'check-01') || format('rehearsal-{0}', github.run_number) }}
+      STARTED: ${{ github.event.label.name == 'run-ple-budget-rest' && 'kit-check' || github.event.label.name == 'run-ple-budget-second-rest' && 'data-hall-mep-routing-offset' || '' }}
       RATE: "40.00"
       TASK: ${{ matrix.task }}
     steps:
@@ -1650,12 +1650,18 @@ jobs:
           solver=$(openssl rand -hex 24) judge=$(openssl rand -hex 24) translator=$(openssl rand -hex 24) way_out=$(openssl rand -hex 24)
           for key in "$solver" "$judge" "$translator" "$way_out"; do echo "::add-mask::$key"; done
           printf '%s\n' "$solver" "$judge" "$translator" "$way_out" > "$RUNNER_TEMP/run_keys"
+          config=entry/tools/budget_proxy.yaml room=0
+          if [ "$TASK" = kit-check ]; then  # the entry runs as in the second stage: see --room in the gateway
+            mkdir proxy
+            cp entry/tools/neon_proxy.yaml ple/kit/model_proxy/effort_default.py proxy/
+            config=proxy/neon_proxy.yaml room=8000
+          fi
           LITELLM_LOCAL_MODEL_COST_MAP=True LITELLM_KEY=$translator EXIT_KEY=$way_out \
             uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
-            --config entry/tools/budget_proxy.yaml --host 127.0.0.1 --port 4100 > litellm.log 2>&1 < /dev/null &
+            --config "$config" --host 127.0.0.1 --port 4100 > litellm.log 2>&1 < /dev/null &
           echo $! > litellm.pid
           printf '%s\n' "$provider" | MODEL_PROXY_KEY=$solver JUDGE_PROXY_KEY=$judge LITELLM_KEY=$translator EXIT_KEY=$way_out \
-            python3 entry/tools/dev_budget_gateway.py serve --account account.db --task "$TASK" --bound payload $LIVE > gateway.log 2>&1 &
+            python3 entry/tools/dev_budget_gateway.py serve --account account.db --task "$TASK" --bound payload --room "$room" $LIVE > gateway.log 2>&1 &
           echo $! > gateway.pid
           for port in 4100 4000; do
             for _ in $(seq 90); do
@@ -1671,11 +1677,27 @@ jobs:
       # deliverables, for the plot of the score against the budget. It may fail, and
       # it ends when the harness has ended.
       - name: Watch the deliverables grow
+        if: matrix.task != 'kit-check'
         run: |
           (cd ple && exec uv run python ../entry/tools/dev_curve.py watch --task "$TASK" --out ../curve) > watch.log 2>&1 < /dev/null &
 
+      # What the organizers ask for before the hand-in: the kit builds and starts the
+      # entry, gives it two small tasks of its own and reviews artifacts/. The third one,
+      # which it cancels, is the dearest and tells nothing of the model: rehearsals only.
+      - name: Run the kit's full check through the budget gateway
+        id: check
+        if: matrix.task == 'kit-check'
+        timeout-minutes: 60
+        run: |
+          read -r solver < "$RUNNER_TEMP/run_keys"
+          cancel=--cancel-test
+          [ -z "$LIVE" ] || cancel=
+          (cd ple && MODEL_PROXY_URL=http://localhost:4000 MODEL_PROXY_KEY=$solver uv run python -m kit check $cancel --work ../check ../entry)
+          echo graded=yes >> "$GITHUB_OUTPUT"
+
       - name: Run the task through the budget gateway
         id: run
+        if: matrix.task != 'kit-check'
         timeout-minutes: 150
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -1707,7 +1729,7 @@ jobs:
         id: account
         if: always() && steps.claim.outcome == 'success'
         env:
-          GRADED: ${{ steps.run.outputs.graded || 'no' }}
+          GRADED: ${{ steps.run.outputs.graded || steps.check.outputs.graded || 'no' }}
         run: |
           for name in gateway litellm; do
             pid=$(cat "$name.pid" 2> /dev/null) || continue
@@ -1739,7 +1761,7 @@ jobs:
         run: |
           mkdir -p ple/runs
           printf '%s\n' "$PROVIDER_KEY" "$HF_TOKEN" | grep . > "$RUNNER_TEMP/all_keys" || true
-          if [ -s "$RUNNER_TEMP/all_keys" ] && grep -rqFf "$RUNNER_TEMP/all_keys" ple/runs $(ls -d account.json gateway.log litellm.log watch.log curve 2>/dev/null); then
+          if [ -s "$RUNNER_TEMP/all_keys" ] && grep -rqFf "$RUNNER_TEMP/all_keys" ple/runs $(ls -d account.json gateway.log litellm.log watch.log curve check 2>/dev/null); then
             echo "::error::a key is in the results: nothing is exported"
             exit 1
           fi
@@ -1760,6 +1782,7 @@ jobs:
               | xargs -0 -r cp --parents -t "$stage/run")
           fi
           for f in account.json gateway.log litellm.log watch.log curve/versions.json; do if [ -f "$f" ]; then cp "$f" "$stage/"; fi; done
+          if [ -d check ]; then find check -maxdepth 1 -type f \( -name '*.json' -o -name '*.log' \) -size -5M -exec cp --parents -t "$stage" {} +; fi
           tar -czf "$RUNNER_TEMP/trace.tgz" -C "$stage" .
           TRACE_PASS=$(openssl rand -hex 32)
           export TRACE_PASS

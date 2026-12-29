@@ -22,9 +22,10 @@ calling a tool. That answer becomes the final message. Calls go to the Chat
 Completions API, or to the Responses API for OpenAI's GPT-6 models
 (`RESPONSES_MODELS`).
 
-Optional environment variables: `TIME_CAP_SEC` (default `1200`, for Claude `18000`),
-`REASONING_EFFORT` (default `medium`, for Claude `high`), `MAX_OUTPUT_TOKENS` (default
-`32000`, for Claude `64000`), `COMPACT_AT_TOKENS` (default `100000`, for Claude `160000`),
+Optional environment variables, with a default for the dev runs' model and one for Claude
+and Gemini 4: `TIME_CAP_SEC` (`1200`, `18000`), `REASONING_EFFORT` (`medium`, `high` for
+Claude and `xhigh` for Gemini 4), `MAX_OUTPUT_TOKENS` (`32000`, `64000`) and
+`COMPACT_AT_TOKENS` (`100000`, `160000`). The same default for every model have
 `INPUT_POLICY` (default `compact`), `OPENING_PACK` (default `60000`), `TOKENS_CAP` (default
 `100000000`) and `VIEW_IMAGES` (default `1`, for gpt-oss `0`).
 """
@@ -61,20 +62,22 @@ import taskbridge
 import text_tools
 
 MODEL = os.environ.get("MODEL_NAME", "")
-# The dev runs take place on Gemini, with 20 minutes a task. The second stage runs on
-# Claude and allows a task six hours: there the harness takes five of them, reasons
-# more, and waits longer for a provider that is overloaded. All of that is chosen by
-# the model, so that one version of these files serves both.
+# The dev runs take place on Gemini 3.8 Flash, with 20 minutes a task. The second stage
+# allows a task six hours, on a larger model: Claude or one of the Gemini 4 family. There
+# the harness takes five of them, reasons more, and waits longer for a provider that is
+# overloaded. All of that is chosen by the model, so that one version of these files
+# serves both.
 CLAUDE = "claude" in MODEL.lower()
-# The model's highest reasoning level: max for Claude, GLM, GPT-6 and
-# DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
-# overrides it.
-MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
-# Set explicitly: the gateway's default is the model's highest level, which costs
-# the most. The fresh-context reviewer uses REVIEW_EFFORT (quick level: REVIEW_QUICK_EFFORT).
-EFFORT = os.environ.get("REASONING_EFFORT") or ("high" if CLAUDE else "medium")
+GEMINI_4 = bool(re.search(r"gemini-(?:[4-9]|[1-9]\d|helium)", MODEL.lower()))
+LARGE = CLAUDE or GEMINI_4
+# Set explicitly: the gateway's default is the model's highest level, which costs the
+# most. Gemini 4 gets just that, by name: every score that the organizers publish for it
+# was reached with it (ple-bench.com/leaderboard, read 28 Dec 2026), and the gateway makes
+# `high` of it for a model that knows no `xhigh`. The fresh-context reviewer uses
+# REVIEW_EFFORT (quick level: REVIEW_QUICK_EFFORT).
+EFFORT = os.environ.get("REASONING_EFFORT") or ("xhigh" if GEMINI_4 else "high" if CLAUDE else "medium")
 REVIEW_EFFORT = os.environ.get("REVIEW_EFFORT") or "high"
-MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS") or (64_000 if CLAUDE else 32_000))  # of one answer, the reasoning included
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS") or (64_000 if LARGE else 32_000))  # of one answer, the reasoning included; Gemini 4 takes 65,536
 # The quick review's reviewer call: a lower level, since "high" timed out (95 s).
 REVIEW_QUICK_EFFORT = os.environ.get("REVIEW_QUICK_EFFORT") or "medium"
 # The review after an early answer (designs/reviewer_plan_v3.md, quick level).
@@ -86,7 +89,7 @@ REVIEW_CAP_MIN, REVIEW_CAP_MAX = 60.0, 120.0  # the reviewer gets 0.08T within t
 REVIEW_FIX_MIN_SEC = 120.0  # the least time a fix round needs after the review
 REVIEW_CALL_MIN_SEC = 10.0  # the least time worth a reviewer call
 PUT_BACK_SEC = 15.0  # kept at the end for putting back a file a fix round broke
-REVIEW_FIX_REQUESTS = 120 if CLAUDE else 40  # model requests in a fix round before it must answer
+REVIEW_FIX_REQUESTS = 120 if LARGE else 40  # model requests in a fix round before it must answer
 # Fix rounds in a run (EVIDENCE_MODE=repair), at most. The first has all open points; a
 # further one follows only while the agent's own check counts fewer misses after each.
 FIX_ROUNDS = 3
@@ -114,7 +117,7 @@ SECOND_READER = (os.environ.get("SECOND_READER") or "1") != "0"
 READER_AT, READER_UNTIL = 0.65, 0.80
 READER_SEC = (60.0, 0.12, 1200.0)  # the call's time: at least, as a share of the run, at most
 READER_EFFORT = os.environ.get("READER_EFFORT") or EFFORT
-READER_TOKENS = 48_000 if CLAUDE else 24_000  # of its answer with the reasoning; half of it once half of the money is gone
+READER_TOKENS = 48_000 if LARGE else 24_000  # of its answer with the reasoning; half of it once half of the money is gone
 EVIDENCE_SOURCES = 200  # project files read for it, at most
 # In "repair" a run that hands in its work without having opened the project's
 # files gets their text instead, and works on (reading_note).
@@ -129,7 +132,7 @@ OPENING_PACK = int(os.environ.get("OPENING_PACK") or READ_PACK)
 OPENING_SEC = 30.0  # the most time for taking the text out
 # Our own cap on a task's time, within the evaluator's agent_timeout_sec, and
 # the longest one command may block.
-TIME_CAP_SEC = int(os.environ.get("TIME_CAP_SEC") or (18_000 if CLAUDE else 1_200))
+TIME_CAP_SEC = int(os.environ.get("TIME_CAP_SEC") or (18_000 if LARGE else 1_200))
 PAUSE_MAX_SEC = int(os.environ.get("PAUSE_MAX_SEC", "600"))
 # One JSON line per event in the harness's own log, which tools/trace_metrics.py
 # reads; TRACE=0 leaves them out. The files of a run say which settings it had.
@@ -191,9 +194,9 @@ CACHE_MARK = CLAUDE
 # 60,000 until 23 Dec 2026. In the 17 live runs of that day the documents then left the
 # conversation in the middle of the work, and what was written after that held
 # quotations and names that stand in none of them; the notes and what they broke of
-# the cache took 15% of the money. Claude reads what it has cached for a twentieth
-# of the price, and loses its earlier reasoning with every cut.
-COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS") or (160_000 if CACHE_MARK else 100_000))
+# the cache took 15% of the money. Claude and Gemini 4 Neon read what is cached for a
+# twentieth of the price, and Claude loses its earlier reasoning with every cut.
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS") or (160_000 if LARGE else 100_000))
 # When old tool results leave the conversation. Whatever a provider has cached of it
 # is lost from there on, and the next call pays the full price for the rest, about
 # ten times the cached one. In a run of 19 Dec 2026, 11 of 94 calls did so to be rid
@@ -209,7 +212,7 @@ NOTES_AT = 1.5  # times the limit: from there notes replace the older turns when
 CUT_UNTIL = 0.75
 NOTES_LEAST = 800  # characters: a shorter text beside a tool call is no note, only its announcement
 NOTES_AGAIN = 1.25  # times the prompt: after a call for notes that gave none, the next one waits until then
-NOTES_SEC = 600 if CLAUDE else 120
+NOTES_SEC = 600 if LARGE else 120
 NOTES_TOKENS = 16_000  # for notes that are asked for in a message of their own
 NOTES_CHARS = 150_000  # of the turns in that message
 TOOL_RESULT_CHARS = 8_000
@@ -261,7 +264,7 @@ give a Python 3 script instead that writes the file at that path:
 <the script>
 === END SCRIPT ===
 Take every value from what you have read and computed in this conversation. {open}"""
-RETRY_WAITS = (5, 15, 30, 60, 120) + ((300,) * 8 if CLAUDE else ())  # in seconds; on Claude 44 minutes in all
+RETRY_WAITS = (5, 15, 30, 60, 120) + ((300,) * 8 if LARGE else ())  # in seconds; 44 minutes in all on a large model
 # How answers are asked for: name, as one piece rather than a stream, with the
 # tools as text. The next form is tried when answers arrive empty (Agent.blank).
 FORMS = (("stream", False, False), ("whole", True, False), ("text", False, True), ("text, whole", True, True))
@@ -413,7 +416,7 @@ client = openai.AsyncOpenAI(
     base_url=os.environ.get("MODEL_BASE_URL"),
     api_key=os.environ.get("MODEL_API_KEY") or "none",
     max_retries=0,
-    timeout=1750 if CLAUDE else 900,  # the gateway may send nothing while Claude thinks, and gives up after 1800
+    timeout=1750 if LARGE else 900,  # the gateway may send nothing while a large model thinks, and gives up after 1800
 )
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
@@ -3993,7 +3996,8 @@ class Agent:
     """Stops sending `reasoning_effort` once an endpoint refuses it.
 
     A model without reasoning, or a server that does not know the parameter,
-    answers `400` naming it (`reasoning.effort` on the Responses API).
+    answers `400` naming it (`reasoning.effort` on the Responses API, and
+    `thinking_level`, which it becomes on the way to Gemini).
 
     Args:
       error: Error message string from a 400 `APIStatusError`.
@@ -4002,7 +4006,7 @@ class Agent:
       `True` if `reasoning_effort` was being sent and is now dropped.
     """
     if not self.effort or not re.search(
-        r"output_config|thinking\.|effort" if "extra_body" in self.effort else r"reasoning[._]effort", error):
+        r"output_config|thinking\.|effort" if "extra_body" in self.effort else r"reasoning[._]effort|thinking_?level", error, re.I):
       return False
     trace("effort_dropped", effort=str(self.effort)[:120])
     self.effort = {}

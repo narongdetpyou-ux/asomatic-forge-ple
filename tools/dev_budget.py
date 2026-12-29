@@ -117,6 +117,10 @@ class Scheme(NamedTuple):
 # `last` has four of the five tasks that only the first live version has run. One
 # of them left no file then, and the kit refuses it. 97% of the limits are what the
 # money that is left can cover.
+#
+# `check` runs no dev task but the kit's full check, with the model that is to run in
+# the second stage, on what was left after the others.
+OWN = {"kit-check": Task("00", "checks", 3_000, 0)}  # what is not on the kit's list of tasks
 SCHEMES = {
     "main": Scheme("gemini-3.8-flash", "gemini-3.8-flash", TOTAL, SHARED, 100, None, False),
     "again": Scheme("gemini-3.8-flash", "gemini-3.8-flash", 58_400, 0, 100, None, False, (
@@ -126,6 +130,7 @@ SCHEMES = {
     "last": Scheme("gemini-3.8-flash", "gemini-3.8-flash", 17_425, 0, 97, None, False, (
         "data-hall-mep-routing", "cooling-water-flush-plan", "data-center-site-model", "data-hall-device-takeoff")),
     "second": Scheme("gemini-3.1-flash-lite", "gemini-3.8-flash", 52_800, 0, 35, 300, True),
+    "check": Scheme("gemini-4-neon", "gemini-3.8-flash", 3_000, 0, 100, None, False, ("kit-check",)),
 }
 
 
@@ -140,13 +145,14 @@ class Price(NamedTuple):
   until: str
 
 
-# https://aistudio.google.com/docs/pricing, read 20 and 23 Dec 2026. The time zone
-# of the change on 1 January is not stated: the higher price counts as soon as it
-# is 1 January anywhere.
+# https://aistudio.google.com/docs/pricing, read 20, 23 and 29 Dec 2026. The time zone
+# of the changes in January is not stated: the higher price counts as soon as it is
+# that day anywhere. From 12 January on Gemini 4 takes a price for writing to its cache.
 PRICES = (
     Price("aistudio", "gemini-3.8-flash", 750, 75, 3_750, "2026-12-01T00:00:00+00:00", "2026-12-31T10:00:00+00:00"),
     Price("aistudio", "gemini-3.8-flash", 1_500, 150, 7_500, "2026-12-31T10:00:00+00:00", "2027-03-01T00:00:00+00:00"),
     Price("aistudio", "gemini-3.1-flash-lite", 250, 25, 1_500, "2026-12-01T00:00:00+00:00", "2027-03-01T00:00:00+00:00"),
+    Price("aistudio", "gemini-4-neon", 3_000, 150, 15_000, "2026-12-01T00:00:00+00:00", "2027-01-11T10:00:00+00:00"),
 )
 
 
@@ -168,7 +174,7 @@ def plan(scheme: Scheme = SCHEMES["main"]) -> dict[str, Task]:
       own = baht(judge)
       tasks[task] = Task(batch, grading, baht(solver) * scheme.percent // 100, own if scheme.judged is None or not own else scheme.judged)
   if scheme.tasks:
-    return {task: tasks[task] for task in scheme.tasks}
+    return {task: tasks[task] if task in tasks else OWN[task] for task in scheme.tasks}
   return dict(sorted(tasks.items(), key=lambda t: t[1].grading != "checks")) if scheme.checks_first else tasks
 
 
@@ -218,6 +224,8 @@ def check_plan(dev_set: str, rate: int = RATE, shared: int = 0, scheme: Scheme =
   if set(official) != set(every):
     raise Refused("bad_tasks", "the kit's list has other tasks: " + ", ".join(sorted(set(official) ^ set(every))))
   for name, t in tasks.items():
+    if name in OWN:
+      continue
     if official[name] not in ("checks", "rubric", "checks-judge") or (official[name] == "checks") != (t.grading == "checks"):
       raise Refused("bad_tasks", f"{name} is graded as {official[name]}, and the plan says {t.grading}")
     if (t.judge == 0) != (t.grading == "checks"):

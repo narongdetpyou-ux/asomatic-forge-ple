@@ -18,7 +18,7 @@ cut stream, and HTTP 402 when there is no money.
 
 Without --live a mock takes Google's place and nothing leaves the machine.
 
-  python3 tools/dev_budget_gateway.py serve --account account.db --task a [--bound payload] [--live]
+  python3 tools/dev_budget_gateway.py serve --account account.db --task a [--bound payload] [--room 8000] [--live]
 
 With --live Google's key comes in on standard input: the processes next to this
 one could read its environment. No call may be kept in the project's log at Google
@@ -31,6 +31,10 @@ What a call can cost at most:
                    not counted by its bytes again: a call that begins as an
                    earlier one did takes that one's tokens and the bytes that are
                    new. The first call that costs more stops the whole campaign.
+
+--room N is for a harness that should run as in the second stage, with little money:
+Google is told to stop each of the solver's answers at N tokens, and the harness hears
+of the end of an answer that this cut, but nothing of the limit or of the money.
 """
 
 import argparse
@@ -56,7 +60,7 @@ from dev_budget import TEMPLATE_TOKENS, Account, Refused
 from kaggle_proxy import CONNECT_SEC, MAX_ANSWER, MAX_BODY, READ_SEC
 
 GOOGLE, BASE = "generativelanguage.googleapis.com", "/v1beta"
-MAX_PROMPT, MAX_OUTPUT = 1_048_576, 65_536  # both of Gemini 3.8 Flash and of 3.1 Flash-Lite: https://ai.google.dev/gemini-api/docs/models
+MAX_PROMPT, MAX_OUTPUT = 1_048_576, 65_536  # of Gemini 3.8 Flash, 3.1 Flash-Lite and 4 Neon: https://ai.google.dev/gemini-api/docs/models
 IMAGE_TOKENS = 2_500  # for a picture, whatever its size: 2,240 at the finest, https://ai.google.dev/gemini-api/docs/media-resolution
 WAIT_SEC = 10  # for the solver's last calls to end once the judge asks
 NUMBER = "x-budget-id"
@@ -122,6 +126,13 @@ def media(messages: list[dict[str, Any]]) -> tuple[int, int, set[str]]:
   return pictures, size, extra
 
 
+def shorten(body: dict[str, Any], room: int) -> None:
+  """Has Google stop its answer at `room` tokens, or before, where the call says so."""
+  settings = body.setdefault("generationConfig", {})
+  name = "max_output_tokens" if "max_output_tokens" in settings else "maxOutputTokens"
+  settings[name] = min(settings.get(name) or room, room)
+
+
 def bound(body: dict[str, Any], size: int, by: str, steady: bool = True) -> tuple[int, int]:
   """The most tokens a call of `size` bytes to Google can take, as (prompt,
   output). `steady` as long as no bound was too low: a picture has its own then,
@@ -172,8 +183,9 @@ class Desk:
   """What front and exit share: the task's account and the requests that are out.
   The front speaks to it the way kaggle_proxy speaks to its ledger."""
 
-  def __init__(self, account: Account, task: str):
+  def __init__(self, account: Account, task: str, room: int = 0):
     self.account, self.name, self.lock = account, task, threading.Lock()
+    self.room = room  # the most tokens of a solver's answer, when the harness is to hear nothing of the money
     self.models = account.models()  # by role
     self.tickets: dict[str, Ticket] = {}
     self.counted: collections.deque[tuple[Outline, int]] = collections.deque(maxlen=KNOWN)
@@ -306,7 +318,7 @@ class Front(kaggle_proxy.Proxy):
 
   def tell(self, rid: str) -> dict[str, str]:
     gone = self.ledger.tickets[rid].gone
-    return {} if gone is None else {SPENT: f"{gone:.3f}"}
+    return {} if gone is None or self.ledger.room else {SPENT: f"{gone:.3f}"}
 
 
 class Exit(http.server.ThreadingHTTPServer):
@@ -339,6 +351,8 @@ class ExitHandler(kaggle_proxy.Handler):
     try:
       try:
         body = json.loads(data)
+        if desk.room and ticket.role == "solver":
+          shorten(body, desk.room)
         ticket.prompt, output = bound(body, len(data), server.by, desk.steady)
         if server.by == "payload":
           ticket.outline = Outline.of({**body, "model": path[1]})  # another model counts otherwise
@@ -441,6 +455,22 @@ class ExitHandler(kaggle_proxy.Handler):
 # --- the mock ---------------------------------------------------------------------
 
 
+def kit_check(asked: str, ran: list[str], tools: list[str]) -> dict[str, Any] | None:
+  """What to call next in one of the small tasks of the kit's own check, or None when
+  it is done or the task is another: write a word to a file, write what a tool of the
+  task's MCP server returns, and work until the kit cancels it."""
+  bash = lambda command: {"name": "bash", "args": {"command": command}}
+  if (long := re.search(r"into `([\w./-]+/memo\.md)`", asked)) and len(ran) < 8:
+    return bash(f"sleep 15; echo 'MOCK step {len(ran) + 1}' >> {long[1]}")
+  task = re.search(r"file named `([\w.-]+)`.{0,80}? whose entire content is the single (?:line:\s+(\w+)\s|word the tool returns)", asked, re.DOTALL)
+  if not task or len(ran) > (0 if task[2] else 1):
+    return None
+  if not task[2] and not ran:
+    return next(({"name": t, "args": {}} for t in tools if "secret_word" in t), None)
+  word = task[2] or next(iter(re.findall(r"MCP-[0-9A-F]{8}", ran[0])), "MOCK")
+  return bash(f"printf '{word}\\n' > {task[1]}")
+
+
 def rehearse(body: dict[str, Any], n: int) -> tuple[int, list[Any]]:
   """The mock's answer to the n-th call, in Google's form. Where a command can be
   run, the first two answers write the file that the task asks for (a zip file with
@@ -449,9 +479,12 @@ def rehearse(body: dict[str, Any], n: int) -> tuple[int, list[Any]]:
   parts = [p for m in body.get("contents") or [] for p in m.get("parts") or []]
   asked = " ".join(str(p.get("text") or "") for p in parts[:4])
   file = re.search(r"`(/[^`\s'\"$\\\\]+/(?:output|submission)/[^`\s/'\"$\\\\]+\.\w+)`", asked)
-  ran = sum("functionResponse" in p or "function_response" in p for p in parts)
-  part = {"text": "MOCK rehearsal answer: no model was called."}
-  if file and ran < 2 and '"bash"' in json.dumps(body.get("tools") or []):
+  results = [json.dumps(p) for p in parts if "functionResponse" in p or "function_response" in p]
+  tools = [f["name"] for t in body.get("tools") or [] for f in t.get("functionDeclarations") or t.get("function_declarations") or []]
+  ran, part = len(results), {"text": "MOCK rehearsal answer: no model was called."}
+  if "bash" in tools and (call := kit_check(asked, results, tools)):
+    part = {"functionCall": call}
+  elif file and ran < 2 and "bash" in tools:
     text = "PK\\005\\006" + "\\000" * 18 if file[1].endswith(".zip") else f"# MOCK rehearsal, version {ran + 1}: no model was called."
     part = {"functionCall": {"name": "bash", "args": {"command": f"sleep {10 * ran}; mkdir -p {shlex.quote(os.path.dirname(file[1]))} && printf '{text}' > {shlex.quote(file[1])}"}}}
   return 200, [{"candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
@@ -521,14 +554,14 @@ def serve(args: argparse.Namespace) -> None:
       raise Refused("bad_keys", "--live needs Google's key on standard input")
   else:
     key, connect = "mock", MockGoogle().connect
-  desk = Desk(account, args.task)
+  desk = Desk(account, args.task, args.room)
   way_out = Exit(args.exit_port, desk, args.bound, keys["EXIT_KEY"], key, connect)
   front = Front((args.host, args.port), {keys["MODEL_PROXY_KEY"]: "solver", keys["JUDGE_PROXY_KEY"]: "judge"}, desk, args.litellm_port, keys["LITELLM_KEY"])
   account.begin(args.task, again=args.again)
   threading.Thread(target=way_out.serve_forever, args=(0.2,), daemon=True).start()
   signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=front.shutdown).start())
   print(f"budget gateway for {args.task} on port {front.server_address[1]}, LiteLLM's way out on port {way_out.server_address[1]}, bound by {args.bound}, "
-        + ("LIVE on Google" if args.live else "MOCK: nothing leaves this machine"), flush=True)
+        + (f"answers of at most {args.room} tokens, " if args.room else "") + ("LIVE on Google" if args.live else "MOCK: nothing leaves this machine"), flush=True)
   front.serve_forever(0.2)
   front.server_close()
   way_out.shutdown()
@@ -543,6 +576,7 @@ def main(argv: list[str] | None = None) -> int:
   p.add_argument("--account", required=True)
   p.add_argument("--task", required=True)
   p.add_argument("--bound", choices=("model", "payload"), default="model")
+  p.add_argument("--room", type=int, default=0, metavar="N", help="stop the solver's answers at N tokens, and tell the harness nothing of the money")
   p.add_argument("--again", action="store_true", help="go on with a task whose process died, with the money it has left")
   p.add_argument("--host", default="0.0.0.0")  # the task containers come in over the Docker bridge
   p.add_argument("--port", type=int, default=4000)
