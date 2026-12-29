@@ -79,7 +79,7 @@ class K01Selection(ProxyTest):
     with open(WORKFLOW, encoding="utf-8") as f:
       self.assertNotRegex(f.read(), "(?i)kaggle")
     with open(os.path.join(rig.ROOT, "submission.yaml"), encoding="utf-8") as f:
-      self.assertEqual(yaml.safe_load(f)["model_api"], "google-cloud/gemini-3.8-flash", "the entry keeps its model")
+      self.assertEqual(yaml.safe_load(f)["model_api"], "google-cloud/gemini-4-neon", "the entry keeps its model")
 
 
 class K02Address(ProxyTest):

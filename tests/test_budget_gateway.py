@@ -1127,6 +1127,8 @@ class WorkflowTest(unittest.TestCase):
           self.assertEqual(f.read(), "" if fails == "1" else "graded=yes\n")
 
   def test_the_full_check_runs_as_in_the_second_stage(self):
+    with open(os.path.join(rig.ROOT, "submission.yaml"), encoding="utf-8") as f:
+      self.assertEqual(yaml.safe_load(f)["model_api"], "google-cloud/" + budget.SCHEMES["check"].model, "the gateway lets no other model through")
     start = self.steps["Start the budget gateway"]
     for task, config, room in (("kit-check", "proxy/neon_proxy.yaml", 8_000), ("a-task", "entry/tools/budget_proxy.yaml", 0)):
       with self.subTest(task=task):

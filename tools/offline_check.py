@@ -85,7 +85,7 @@ def settings(**env):
 def test_config():
   import yaml  # pylint: disable=g-import-not-at-top
   cfg = yaml.safe_load(open(os.path.join(ROOT, "submission.yaml")))
-  expect(cfg["model_api"] == "google-cloud/gemini-3.8-flash", "model is gemini-3.8-flash")
+  expect(cfg["model_api"] == "google-cloud/gemini-4-neon", "the model of the second stage is gemini-4-neon")
   expect("env" not in cfg, "no env block: the settings are the ones in harness.py")
   found = settings()
   expect(found == [1200, "repair", "compact", 100000, True, "medium"], f"the settings of the dev runs, without a variable: {found}")
