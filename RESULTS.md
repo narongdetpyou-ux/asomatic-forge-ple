@@ -38,6 +38,12 @@ One run a task and campaign, 1,200 seconds at most (`TIME_CAP_SEC`) and a money 
 - **Flash** is Gemini 3.8 Flash, **Flash-Lite** is Gemini 3.1 Flash-Lite. The cost is that of the harness's own calls: for Flash at the competition's locked prices, without the judge.
 - **[`artifacts/`](artifacts) holds the newest Flash run of each task**, better or worse, put there by the kit (`kit artifacts <entry> --from <run>`) and edited nowhere. `artifacts/manifest.json` names the run of each. The harness has changed since: the commit in the table is the one that made the files.
 
+## Where the points were lost, and what the money bought
+
+![Main cause of lost points in each of the 29 dev tasks, first harness, both models](docs/figures/failures.png)
+
+![Mean score of the saved files on the 12 tasks graded by code, against the money spent](docs/figures/curve.png)
+
 ## The five campaigns
 
 |Campaign|Model|Tasks|Made by|
