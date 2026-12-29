@@ -8,9 +8,11 @@ name: PLE run
 #   is never pushed. The competition accepts only google-cloud models, so the
 #   kit never reports such a run ready to submit, and its scores (judged by
 #   Typhoon as well) are not comparable to the leaderboard.
-# - aistudio: the model declared in submission.yaml (Gemini 3.8 Flash), served
-#   from Google AI Studio through tools/aistudio_proxy.yaml, with the key in the
-#   secret GEMINI_API_KEY_GEMMA (a paid project), else GEMINI_API_KEY.
+# - aistudio: the model declared in submission.yaml, served from Google AI Studio
+#   through tools/aistudio_proxy.yaml, with the key in the secret
+#   GEMINI_API_KEY_GEMMA (a paid project), else GEMINI_API_KEY. That proxy knows
+#   Gemini 3.8 Flash and not Gemini 4 Neon, which the entry names since 29 December
+#   2026: this route is closed, and the full check goes through the budget jobs.
 # - nvidia, gpt-oss: gpt-oss-120b, for local runs only (see the model input).
 # The labels that begin with run-ple-budget run dev tasks on Gemini in jobs of
 # their own (budget), where all tasks of a campaign share one budget.
@@ -43,6 +45,7 @@ on:
     paths:
       - .github/workflows/ple-run.yml
       - tools/aistudio_proxy.yaml
+      - tools/neon_proxy.yaml
       - submission.yaml
 
 permissions:
@@ -87,15 +90,15 @@ jobs:
 
           import yaml
 
+          # the kit's full check (run-ple-budget) runs the entry with the model it names
           root = Path("entry")
           submission = yaml.safe_load((root / "submission.yaml").read_text())
-          proxy = yaml.safe_load((root / "tools/aistudio_proxy.yaml").read_text())
+          proxy = yaml.safe_load((root / "tools/neon_proxy.yaml").read_text())
           namespace, model = submission["model_api"].split("/", 1)
           aliases = {item["model_name"] for item in proxy["model_list"]}
-          required = {model, f"{model}-judge"}
-          if namespace != "google-cloud" or not required <= aliases:
-              raise SystemExit(f"Submission requires Google model aliases {sorted(required)}")
-          print(f"Validated model aliases: {', '.join(sorted(required))}")
+          if namespace != "google-cloud" or model not in aliases:
+              raise SystemExit(f"tools/neon_proxy.yaml has to serve the entry's model {model}")
+          print(f"Validated model alias: {model}")
           PY
       # No model and no key: the checker, the recorder, the rescue, the
       # reminders and demands, and the time lines, on real bash (O1-O21).

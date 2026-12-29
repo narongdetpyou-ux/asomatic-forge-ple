@@ -874,6 +874,12 @@ class WorkflowTest(unittest.TestCase):
         f.write(text)
     return folder.name
 
+  def test_the_check_of_each_push(self):
+    [run] = [step["run"] for step in self.jobs["preflight"]["steps"] if step.get("name") == "Validate submission and proxy configuration"]
+    script, folder = re.search(r"<<'PY'\n(.*?)\nPY\n", run, re.DOTALL)[1], self.folder({})
+    done = subprocess.run([sys.executable, "-c", script], cwd=folder, capture_output=True, text=True, timeout=60, check=False)
+    self.assertEqual((done.returncode, done.stdout), (0, f"Validated model alias: {budget.SCHEMES['check'].model}\n"), done.stderr)
+
   def test_the_job_stands_apart(self):
     text = yaml.safe_dump(self.job)
     self.assertEqual(set(re.findall(r"secrets\.(\w+)", text)), {"GEMINI_API_KEY_GEMMA", "GEMINI_API_KEY", "HF_TOKEN"})
